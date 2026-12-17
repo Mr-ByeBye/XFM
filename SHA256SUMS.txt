@@ -1,0 +1,2 @@
+07eaeecc1c4e4352dd67edfdb8db2c2c9f4f29398e7c795b8a7c6ba63d856c95  XFM-Preview-5-v2026121618-Windows-x64.zip
+6613929d52d330c8e4c7933d77f0dd0dbd99e7f65fe69a8beecd7827ce6f95df  XFM-Preview-5-v2026121618-macOS-arm64.dmg
