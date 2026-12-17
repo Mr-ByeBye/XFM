@@ -1,0 +1,98 @@
+"use strict";
+const $=(s,p=document)=>p.querySelector(s), $$=(s,p=document)=>Array.from(p.querySelectorAll(s));
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const getPref=k=>{try{return localStorage.getItem('xfm.site.'+k)}catch{}};
+const savePref=(k,v)=>{try{localStorage.setItem('xfm.site.'+k,v)}catch{}};
+let en=getPref('language')==='en',dark=getPref('theme')==='dark';
+const t=(zh,eng)=>en?eng:zh;
+const repo='https://github.com/Mr-ByeBye/XFM';
+const paths={
+ globe:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>',
+ moon:'<path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>',
+ arrow:'<path d="M6 18 18 6M7 6h11v11"/>',next:'<path d="m9 6 6 6-6 6"/>',down:'<path d="m6 9 6 6 6-6"/>',
+ reset:'<path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/>', expand:'<path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/>',
+ shrink:'<path d="M9 3v6H3m12-6v6h6m0 6h-6v6M9 21v-6H3"/>',
+ pointer:'<path d="M4 3l16 8-7 2-3 7Z"/>', close:'<path d="m6 6 12 12M18 6 6 18"/>',
+ menu:'<path d="M3 6h18M3 12h18M3 18h18"/>',check:'<path d="m4 12 5 5L20 6"/>',
+ win:'<path stroke="none" fill="currentColor" d="M2 3.8 10.4 2.6v8.7H2zm9.6-1.4L22 1v10.3H11.6zM2 12.5h8.4v8.8L2 20zm9.6 0H22V23l-10.4-1.5Z"/>',
+ apple:'<path stroke="none" fill="currentColor" d="M17.1.6c.2 1.5-.5 3-1.4 4.1-1 1.1-2.4 1.8-3.8 1.7-.2-1.6.6-3 1.4-3.9C14.3 1.4 15.9.7 17.1.6ZM21 8.4c-.2.1-3.1 1.9-3.1 5.2 0 3.7 3.4 5 3.5 5.1-.3 1-1 2.4-2 3.7-1.1 1.4-2.1 1.8-3.3 1.4-1.4-.5-2.1-1-3.8-1-1.6 0-2.6.9-3.9 1-1.4.1-2.4-1-3.3-2.2C2.6 18 1 12 3.4 8.7a5.9 5.9 0 0 1 5-2.6c1.5 0 3 1 4 1 1 0 2.9-1.3 4.8-1.1A5.6 5.6 0 0 1 21 8.4Z" transform="translate(0 -.4) scale(.97)"/>',
+ github:'<path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.11.8-.25.8-.56v-2.18c-3.24.7-3.93-1.38-3.93-1.38-.52-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.16.08 1.78 1.2 1.78 1.2 1.04 1.8 2.74 1.28 3.4.98.1-.76.4-1.28.73-1.57-2.59-.29-5.31-1.29-5.31-5.74 0-1.27.46-2.3 1.2-3.12-.12-.29-.52-1.47.12-3.08 0 0 .98-.31 3.2 1.19a11.2 11.2 0 0 1 5.82 0c2.23-1.51 3.2-1.19 3.2-1.19.65 1.61.25 2.79.13 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.73 5.44-5.33 5.73.43.36.8 1.07.8 2.16v3.21c0 .31.21.68.81.56A11.6 11.6 0 0 0 12 .7Z"/>'
+};
+const svg=(name,n=17)=>`<svg width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
+const icon=(name,n=16)=>`<img class="glyph" draggable="false" width="${n}" height="${n}" alt="" src="icons/${name}.svg">`;
+function theme(){
+ document.documentElement.dataset.theme=dark?'dark':'light';
+ const b=$('#theme'); if(b){b.innerHTML=svg(dark?'moon':'sun',20);b.title=b.ariaLabel=dark?t('浅色模式','Light mode'):t('深色模式','Dark mode')}
+}
+function switchTheme(){dark=!dark;savePref('theme',dark?'dark':'light');theme();render()}
+function switchLang(){en=!en;savePref('language',en?'en':'zh');page();render()}
+const brand=`<a href="#top" class="brand">${icon('xfm',36)}XFM</a>`;
+let releases=cachedReleases;
+function downloadLink(a){return a?.browser_download_url?.startsWith(repo+'/releases/download/')?esc(a.browser_download_url):repo+'/releases'}
+function downloads(){
+ let r=releases[0];
+ $('#version').innerHTML=`<i></i>${esc(r.tag_name)} ${t('已发布','available')} ${svg('next',13)}`;
+ $('#downloads').innerHTML=['win','apple'].map((os,i)=>{
+ const a=r.assets.find(x=>x.name.endsWith(i?'macOS-arm64.dmg':'Windows-x64.zip'));
+ return `<a class="download ${os}" href="${downloadLink(a)}" title="${esc(a?.name||'Releases')}">${svg(os,21)}${i?t('下载 macOS 版','Get for macOS'):t('下载 Windows 版','Get for Windows')}</a>`
+ }).join('');
+}
+function notes(r){
+ const raw=r.body.replace(/\r/g,'').split(/\n---/)[0].split(/### What's new/i);
+ let part=raw.length===2?raw[en?1:0]:en?raw[0]:t('- 支持 Windows x64 和 Apple 芯片 Mac, 提供多语言界面及在线更新.','');
+ return part.split('\n').filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1')).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\x60/g,'')+'</li>').join('')
+}
+function historyView(){
+ $('#log').innerHTML=releases.map((r,i)=>`<details ${i?'':'open'}><summary>${esc(r.tag_name)} ${i?'':`<em>${t('最新版','Latest')}</em>`}<span>${r.tag_name.slice(1,5)}-${r.tag_name.slice(5,7)}-${r.tag_name.slice(7,9)}</span>${svg('down')}</summary>
+ <ul>${notes(r)}</ul><div class="files">${r.assets.map(a=>`<a href="${downloadLink(a)}" title="${esc(a.name+' '+(a.digest||''))}">${a.name.endsWith('.zip')?'Windows x64':a.name.endsWith('.dmg')?'macOS ARM64':'SHA256SUMS'} ${a.size>1024?' · '+(a.size/1048576).toFixed(1)+' MB':''} ${svg('arrow',13)}</a>`).join('')}</div></details>`).join('');
+}
+async function checkReleases(){
+ if(location.protocol==='file:')return;
+ try{
+ let response=await fetch('https://api.github.com/repos/Mr-ByeBye/XFM/releases?per_page=30',{signal:AbortSignal.timeout(6500)});
+ if(!response.ok)return;
+ const rows=(await response.json()).filter(r=>!r.draft&&/^v\d{10}$/.test(r.tag_name)&&typeof r.body==='string'&&['Windows-x64.zip','macOS-arm64.dmg','SHA256SUMS.txt'].every(s=>r.assets.some(a=>a.name.endsWith(s)&&a.browser_download_url.startsWith(repo+'/releases/download/'+r.tag_name+'/')))).sort((a,b)=>b.tag_name.localeCompare(a.tag_name));
+ if(rows.length&&rows[0].tag_name>=releases[0].tag_name){releases=rows;downloads();historyView()}
+ }catch{/* Use the packaged release list offline. */}
+}
+function page(){
+ document.documentElement.lang=en?'en':'zh-CN';
+ document.title='XFM · '+t('原生双栏文件管理器','Native dual-pane file manager');
+ const nav=[['try',t('在线体验','Live demo')],['features',t('功能特色','Features')],['releases',t('更新日志','Releases')],['faq',t('常见问题','FAQ')]];
+ const features=[
+ ['dual',t('双栏与工作区','Panes & workspaces'),t('左右对照, 或上下浏览. 把常用的标签组合保存为工作区, 下次一键切回.','Switch between side-by-side and stacked panes. Save your tabs together as a workspace.'),'workspace'],
+ ['tree',t('树形文件列表','Expandable folders'),t('在原地展开多层目录, 直接把另一栏的文件拖进子文件夹.','Expand nested folders in place and drag files straight into a subfolder.'),'tree'],
+ ['search',t('快速搜索','Fast search'),t('按文件名筛选当前目录、子目录或磁盘. 桌面版支持按需预加载索引.','Find names in a folder, its subfolders or across drives. The desktop app can preload indexes on demand.'),'search'],
+ ['collection',t('文件驿站','File Shelf'),t('从不同目录收集文件, 再一起拖到目标位置. 清空驿站不会删除原件.','Collect files from multiple folders and drop them together. Clearing the shelf keeps originals safe.'),'shelf'],
+ ['image',t('空格快速预览','Quick preview'),t('选中文件按空格查看内容, 用方向键继续浏览, 不用离开文件列表.','Press Space to peek inside a file and use the arrow keys to browse without leaving the list.'),'preview'],
+ ['settings',t('自定义工具栏','Custom toolbar'),t('拖动按钮调整顺序, 插入分隔线和弹性间隔, 排成适合你的布局.','Reorder actions, insert dividers and add flexible space to arrange the toolbar your way.'),'edit']];
+ const faq=[
+ [t('XFM 免费吗?','Is XFM free?'),t('当前预览版免费使用, 无需注册或登录. 可通过 GitHub Issues 反馈问题.','The preview is free to use. No account is required. You can send feedback via GitHub Issues.')],
+ [t('如何安装 Windows 版和 Mac 版?','How do I install XFM?'),t('Windows x64 用户请将 ZIP 完整解压到可写目录, 再打开 XFM.exe. Apple 芯片 Mac 用户请打开 DMG, 将 XFM 拖到应用程序目录. Mac 版使用本地签名, 暂未经过 Apple 公证, 请从官方 Releases 下载并核对 SHA-256.','On Windows x64, extract the ZIP to a writable folder and open XFM.exe. On Apple silicon, open the DMG and drag XFM to Applications. The Mac build is locally signed and not notarized by Apple. Download it from the official Releases page and verify its SHA-256.')],
+ [t('网页演示会访问我的文件吗?','Can the demo see my files?'),t('不会. 窗口使用虚拟目录和示例文件, 搜索和文件操作只在当前页面内生效. 刷新页面或重置演示即可还原.','No. The demo uses sample files. Search and file operations run inside the page. Reload or reset the demo to undo all changes.')],
+ [t('如何更新到新版本?','How do I update?'),t('在设置 > 关于 XFM 中检查更新. Windows 版在确认后的下次启动安装, Mac 版请退出后替换应用. 较早的版本如果无法自动更新, 请手动下载最新安装包.','Check for updates in Settings > About XFM. Windows installs a confirmed update at next launch. On Mac, quit and replace the app. If an old build cannot update, download the latest package manually.')]];
+ $('#site').innerHTML=`<header id="top"><div class="wrap head">${brand}<nav>${nav.map(([a,b])=>`<a href="#${a}">${b}</a>`).join('')}</nav>
+ <div class="preferences"><button id="lang" onclick="switchLang()">${svg('globe',18)} ${en?'中文':'EN'}</button><button id="theme" onclick="switchTheme()"></button><a href="${repo}" aria-label="GitHub" target="_blank" rel="noopener">${svg('github',22)}</a><button class="mobileMenu" aria-label="Menu" onclick="$('nav').classList.toggle('show')">${svg('menu',21)}</button></div></div></header>
+ <main><div class="intro"><div class="grid"></div><div class="hero wrap">
+ <div class="deco left"><img alt="" src="art/folder.svg"><i></i><i></i></div><div class="deco right"><img alt="" src="art/photos.svg"><i></i><i></i></div>
+ <a href="#releases" id="version"></a>
+ <h1>${t('文件管理, <span>随心所欲</span>','Your files, <span>your way.</span>')}</h1>
+ <p>${t('为 Windows 和 macOS 打造的轻量级原生双栏文件管理器','A lightweight, native dual-pane file manager for Windows and macOS.')}</p>
+ <div id="downloads"></div>
+ <div class="traits">${[t('免费使用','Free to use'),t('无广告','Ad-free'),t('无需登录','No account'),t('本地优先','Local-first')].map(x=>`<span>${x}</span>`).join('')}</div></div>
+ <section class="wrap" id="try"><div class="demoBar"><b>${svg('pointer',18)}${t('交互演示','Live demo')}</b><span>${t('试试拖放文件, 或选中文件按空格预览','Drag files or press Space to preview a selection')}</span>
+ <button onclick="resetDemo()">${svg('reset',15)}${t('重置','Reset')}</button><button id="zoom" onclick="zoomDemo()"></button></div>
+ <div id="window" tabindex="0" role="region" aria-label="XFM ${t('交互演示','interactive demo')}"></div></section></div>
+ <section class="wrap section" id="features"><h2>${t('功能特色','Explore XFM')}</h2><div class="features">${features.map(([i,a,b,k])=>`<button onclick="example('${k}')">${icon(i,31)}<strong>${a}${svg('arrow',18)}</strong><span>${b}</span></button>`).join('')}</div></section>
+ <section class="wrap metrics"><div><strong>100,000</strong>${t('个文件, 同一个目录','files in one directory')}</div>
+ <div><strong>84 ms</strong>${t('首批列表可见','to first list preview')}</div>
+ <div><strong>305 ms</strong>${t('目录读取就绪','until the directory was ready')}</div>
+ <small>${t('XFM v2026121801 原生应用单次实测 · Mac mini M4, 16 GB · 测试目录包含 10 万个空文件, 实际速度因设备和目录内容而异','XFM v2026121801 native app · One run on a Mac mini M4, 16 GB, with 100,000 empty files. Results vary by device and folder contents.')}</small></section>
+ <section class="wrap section narrow" id="releases"><h2>${t('更新日志','Release notes')}</h2><div id="log"></div></section>
+ <section class="wrap section narrow" id="faq"><h2>${t('常见问题','Frequently asked questions')}</h2>${faq.map(([a,b])=>`<details><summary>${a}${svg('down')}</summary><p>${b}</p></details>`).join('')}</section></main>
+ <footer><div class="wrap">${brand}<span>Mobius © <a href="https://mrx.la">mrx.la</a></span><a href="${repo}/issues">${t('反馈问题','Feedback')}</a><a href="${repo}">GitHub ${svg('arrow',14)}</a></div></footer>`;
+ theme();downloads();historyView();
+ $$('nav a').forEach(a=>a.onclick=()=>$('nav').classList.remove('show'))
+}
+page();checkReleases()

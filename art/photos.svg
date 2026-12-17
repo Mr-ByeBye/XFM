@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 265">
+<defs>
+ <linearGradient id="base" x2=".2" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e7efff"/></linearGradient>
+ <linearGradient id="sky" x2=".2" y2="1"><stop stop-color="#388eff"/><stop offset=".7" stop-color="#89dcff"/><stop offset="1" stop-color="#ddfdff"/></linearGradient>
+ <linearGradient id="hill" x2=".25" y2="1"><stop stop-color="#52e6be"/><stop offset="1" stop-color="#07a682"/></linearGradient>
+ <linearGradient id="tag" x2=".5" y2="1"><stop stop-color="#c3aeff"/><stop offset="1" stop-color="#7952ee"/></linearGradient>
+ <filter id="s" x="-50%" y="-50%" width="220%" height="230%"><feDropShadow dx="2" dy="11" stdDeviation="10" flood-color="#2659ab" flood-opacity=".26"/></filter>
+ <clipPath id="frame"><rect x="58" y="62" width="180" height="138" rx="13"/></clipPath>
+</defs>
+<g transform="rotate(-7 145 129)" filter="url(#s)"><rect x="40" y="51" width="203" height="167" rx="24" fill="#a1b9ec"/><rect x="40" y="47" width="203" height="167" rx="24" fill="url(#base)"/><rect x="52" y="57" width="179" height="142" rx="14" fill="url(#tag)"/></g>
+<g transform="rotate(12 148 125)" filter="url(#s)">
+<rect x="46" y="54" width="204" height="164" rx="24" fill="#b0c8f6"/>
+<rect x="46" y="49" width="204" height="164" rx="24" fill="url(#base)" stroke="white" stroke-width="2"/>
+<g clip-path="url(#frame)"><rect x="55" y="60" width="185" height="142" fill="url(#sky)"/>
+<circle cx="193" cy="98" r="20" fill="#ffed90"/><circle cx="193" cy="97" r="19" fill="#ffdf66"/>
+<path fill="#fff" opacity=".88" d="M52 102q15-16 25-9 10-26 32-5 12-1 18 14Z"/>
+<path fill="#4689ee" d="M42 179 110 110Q119 101 129 110L220 193V211H40Z"/>
+<path fill="#eff9ff" d="M92 128 110 110Q119 101 129 110L149 128 129 122 119 131 108 122Z"/>
+<path fill="url(#hill)" d="M74 219 182 137Q197 125 213 137L248 162V215Z"/>
+<path fill="#13b9b6" d="M42 146Q89 119 144 164L208 212H50Z"/>
+<path fill="#097ebb" opacity=".45" d="M48 174Q115 147 161 187L205 221H49Z"/>
+</g></g>
+<g transform="rotate(-10 73 198)" filter="url(#s)">
+<rect x="34" y="163" width="76" height="74" rx="20" fill="#6947cc"/><rect x="34" y="159" width="76" height="74" rx="20" fill="url(#tag)" stroke="#c3aaff" stroke-width="2"/>
+<path d="M59 207v-27l31-5v28" stroke="white" stroke-width="5" stroke-linejoin="round" fill="none"/><path d="M60 184l29-5" stroke="white" stroke-width="5"/>
+<g fill="#fff"><ellipse cx="54" cy="208" rx="8" ry="6"/><ellipse cx="85" cy="204" rx="8" ry="6"/></g></g></svg>

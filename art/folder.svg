@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 265">
+<defs>
+ <linearGradient id="back" x2=".1" y2="1"><stop stop-color="#ffc649"/><stop offset=".35" stop-color="#f8930b"/><stop offset="1" stop-color="#e26b00"/></linearGradient>
+ <linearGradient id="gold" x2=".25" y2="1"><stop stop-color="#fff198"/><stop offset=".22" stop-color="#ffda62"/><stop offset=".73" stop-color="#ffbc2e"/><stop offset="1" stop-color="#ffa417"/></linearGradient>
+ <linearGradient id="page" x2=".1" y2=".9"><stop stop-color="#fff"/><stop offset=".68" stop-color="#e6efff"/><stop offset="1" stop-color="#89aeeb"/></linearGradient>
+ <linearGradient id="blue" x2=".45" y2=".85"><stop stop-color="#85d4ff"/><stop offset="1" stop-color="#3688ff"/></linearGradient>
+ <filter id="s" x="-50%" y="-50%" width="200%" height="220%"><feDropShadow dx="0" dy="13" stdDeviation="11" flood-color="#426fc5" flood-opacity=".22"/></filter>
+ <filter id="edge" x="-40%" y="-50%" width="190%" height="220%"><feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#ae5c00" flood-opacity=".38"/></filter>
+</defs>
+<g filter="url(#s)"><g transform="rotate(-13 148 143)">
+<path fill="#eb8506" d="M45 85Q45 68 64 68H118Q126 68 132 75L146 88H232Q248 88 248 105V213Q248 229 230 229H62Q45 229 45 211Z"/>
+<path fill="url(#back)" stroke="#ffcc53" stroke-width="2" d="M45 80Q45 64 64 64H118Q126 64 132 71L146 84H232Q248 84 248 101V210Q248 226 230 226H62Q45 226 45 208Z"/>
+<g transform="rotate(19 138 134)" filter="url(#edge)"><rect x="77" y="42" width="144" height="145" rx="12" fill="url(#blue)"/><path stroke="#e0f6ff" stroke-width="2" opacity=".65" d="M80 47Q84 42 91 42H207Q218 42 220 53"/></g>
+<g transform="rotate(4 142 127)" filter="url(#edge)"><rect x="60" y="83" width="169" height="113" rx="10" fill="url(#page)"/></g>
+<g transform="rotate(11 144 120)" filter="url(#edge)"><rect x="83" y="58" width="144" height="140" rx="11" fill="url(#page)" stroke="#fff" stroke-width="2"/><path d="M101 78h61m-61 13h96m-96 13h74" stroke="#b1c9ef" stroke-linecap="round" stroke-width="5"/></g>
+<path fill="#ff9500" d="M45 211 32 127Q29 111 46 111H214Q232 111 235 126L248 207Q251 228 231 229H66Q48 229 45 211Z"/>
+<path fill="url(#gold)" stroke="#ffde66" stroke-width="2" d="M45 207 32 124Q29 108 46 108H214Q232 108 235 123L248 204Q251 225 231 225H66Q48 225 45 207Z"/>
+<path d="M33 125Q31 109 47 109H216Q231 109 234 124" stroke="#fff8bc" stroke-width="3" fill="none"/>
+<path d="M41 141 51 205Q53 218 66 218" stroke="#fffbd4" stroke-width="3" opacity=".38" fill="none"/>
+</g></g></svg>
