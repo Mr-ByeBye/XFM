@@ -4,7 +4,7 @@
 
 打发时间做的一款文件管理器, 支持 Windows x64 和搭载 M 系列芯片的 Mac. 使用 Rust 和 GPUI 开发.
 
-[下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
+[官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
 ![深色主题和线条图标](docs/screenshots/dark.png)
 

@@ -4,7 +4,7 @@ English · [简体中文](readme-zh-cn.md) · [繁體中文](readme-zh-tw.md)
 
 A file manager I built in my spare time for Windows x64 and Apple silicon Macs. Written in Rust with GPUI.
 
-[Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
+[Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
 ![XFM with two panes, tabs and the File Shelf](docs/screenshots/dual-pane.png)
 

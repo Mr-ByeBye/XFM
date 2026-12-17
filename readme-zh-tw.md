@@ -4,7 +4,7 @@
 
 打發時間做的一款檔案管理器, 支援 Windows x64 和搭載 M 系列晶片的 Mac. 使用 Rust 和 GPUI 開發.
 
-[下載 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [回報問題](https://github.com/Mr-ByeBye/XFM/issues)
+[官方網站](https://mr-byebye.github.io/XFM/) · [線上體驗](https://mr-byebye.github.io/XFM/#try) · [下載 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [回報問題](https://github.com/Mr-ByeBye/XFM/issues)
 
 ![雙欄、分頁和檔案驛站](docs/screenshots/traditional.png)
 
