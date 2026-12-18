@@ -6,6 +6,8 @@
 
 [官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
+[**v2026121817 · 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026121817) — 锁定双栏共用的预览窗格，浏览图片瀑布流，复制文字、表格选区或原始照片。Windows 还支持在 XFM 内浏览手机和平板，双向传输文件。
+
 ![深色主题和线条图标](docs/screenshots/dark.png)
 
 - 支持单栏、左右双栏和上下双栏. 用工作区保存标签页和布局, 按快捷键切换.

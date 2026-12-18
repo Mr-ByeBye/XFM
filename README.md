@@ -6,6 +6,8 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 [Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
+[**v2026121817 · What’s new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026121817) — Lock a shared preview pane, browse photo folders and copy text, spreadsheet ranges or original photos. On Windows, browse and transfer files on compatible phones and tablets.
+
 ![XFM with two panes, tabs and the File Shelf](docs/screenshots/dual-pane.png)
 
 - Browse in one pane or split the window horizontally or vertically. Save tabs and layouts as workspaces and switch with a shortcut.

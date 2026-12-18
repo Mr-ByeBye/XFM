@@ -6,6 +6,8 @@
 
 [官方網站](https://mr-byebye.github.io/XFM/) · [線上體驗](https://mr-byebye.github.io/XFM/#try) · [下載 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [回報問題](https://github.com/Mr-ByeBye/XFM/issues)
 
+[**v2026121817 · 更新內容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026121817) — 鎖定雙欄共用的預覽窗格，瀏覽相片瀑布流，複製文字、表格選取範圍或原始相片。Windows 也支援在 XFM 內瀏覽手機和平板，雙向傳輸檔案。
+
 ![雙欄、分頁和檔案驛站](docs/screenshots/traditional.png)
 
 - 支援單欄、左右雙欄和上下雙欄. 用工作區儲存分頁和配置, 按快速鍵切換.
