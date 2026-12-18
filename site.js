@@ -63,11 +63,13 @@ function page(){
  const features=[
  ['dual',t('双栏与工作区','Panes & workspaces'),t('左右对照, 或上下浏览. 把常用的标签组合保存为工作区, 下次一键切回.','Switch between side-by-side and stacked panes. Save your tabs together as a workspace.'),'workspace'],
  ['tree',t('树形文件列表','Expandable folders'),t('在原地展开多层目录, 直接把另一栏的文件拖进子文件夹.','Expand nested folders in place and drag files straight into a subfolder.'),'tree'],
- ['search',t('快速搜索','Fast search'),t('按文件名筛选当前目录、子目录或磁盘. 桌面版支持按需预加载索引.','Find names in a folder, its subfolders or across drives. The desktop app can preload indexes on demand.'),'search'],
+ ['search',t('快速搜索','Fast search'),t('键入名称前缀快速定位. 搜索当前目录、子目录或磁盘, 收起独立结果后保留搜索范围.','Jump by typing a name prefix. Search folders or drives and keep the selected scope when you close the results.'),'search'],
  ['collection',t('文件驿站','File Shelf'),t('从不同目录收集文件, 再一起拖到目标位置. 清空驿站不会删除原件.','Collect files from multiple folders and drop them together. Clearing the shelf keeps originals safe.'),'shelf'],
- ['image',t('空格快速预览','Quick preview'),t('选中文件按空格查看内容, 用方向键继续浏览, 不用离开文件列表.','Press Space to peek inside a file and use the arrow keys to browse without leaving the list.'),'preview'],
+ ['image',t('固定窗格与快速预览','Docked and quick previews'),t('锁定一个预览窗格, 或按空格打开独立窗口. 浏览图片瀑布流, 复制代码和表格选区.','Lock a preview pane or press Space for a separate window. Browse photo galleries and copy code or table selections.'),'preview'],
  ['settings',t('自定义工具栏','Custom toolbar'),t('拖动按钮调整顺序, 插入分隔线和弹性间隔, 排成适合你的布局.','Reorder actions, insert dividers and add flexible space to arrange the toolbar your way.'),'edit']];
  const faq=[
+ [t('怎样复制原始照片?','How do I copy the original photo?'),t('在桌面版的图片瀑布流中右键选择“复制图片文件”, 粘贴后保留原有格式、大小和元数据. 要把画面粘贴到绘图软件, 请选择“复制图像像素”.','In the desktop gallery, right-click a photo and choose Copy image file to preserve its format, size and metadata. Choose Copy image pixels to paste into a drawing app.')],
+ [t('如何在 Windows 上浏览手机和平板?','Can I browse a phone or tablet on Windows?'),t('使用支持数据传输的 USB 线, 解锁设备并允许文件传输. 在侧边栏的便携设备组打开设备, 可在 XFM 内预览和双向拖放文件. 设备上的删除是永久删除.','Connect a compatible device with a USB data cable, unlock it and allow file transfer. Open it under Portable devices to preview and drag files between panes in XFM. Deleting a file on the device is permanent.')],
  [t('XFM 免费吗?','Is XFM free?'),t('当前预览版免费使用, 无需注册或登录. 可通过 GitHub Issues 反馈问题.','The preview is free to use. No account is required. You can send feedback via GitHub Issues.')],
  [t('如何安装 Windows 版和 Mac 版?','How do I install XFM?'),t('Windows x64 用户请将 ZIP 完整解压到可写目录, 再打开 XFM.exe. Apple 芯片 Mac 用户请打开 DMG, 将 XFM 拖到应用程序目录. Mac 版使用本地签名, 暂未经过 Apple 公证, 请从官方 Releases 下载并核对 SHA-256.','On Windows x64, extract the ZIP to a writable folder and open XFM.exe. On Apple silicon, open the DMG and drag XFM to Applications. The Mac build is locally signed and not notarized by Apple. Download it from the official Releases page and verify its SHA-256.')],
  [t('网页演示会访问我的文件吗?','Can the demo see my files?'),t('不会. 窗口使用虚拟目录和示例文件, 搜索和文件操作只在当前页面内生效. 刷新页面或重置演示即可还原.','No. The demo uses sample files. Search and file operations run inside the page. Reload or reset the demo to undo all changes.')],
@@ -86,9 +88,9 @@ function page(){
  <div id="window" tabindex="0" role="region" aria-label="XFM ${t('交互演示','interactive demo')}"></div></section></div>
  <section class="wrap section" id="features"><h2>${t('功能特色','Explore XFM')}</h2><div class="features">${features.map(([i,a,b,k])=>`<button onclick="example('${k}')">${icon(i,31)}<strong>${a}${svg('arrow',18)}</strong><span>${b}</span></button>`).join('')}</div></section>
  <section class="wrap metrics"><div><strong>100,000</strong>${t('个文件, 同一个目录','files in one directory')}</div>
- <div><strong>84 ms</strong>${t('首批列表可见','to first list preview')}</div>
- <div><strong>305 ms</strong>${t('目录读取就绪','until the directory was ready')}</div>
- <small>${t('XFM v2026121801 原生应用单次实测 · Mac mini M4, 16 GB · 测试目录包含 10 万个空文件, 实际速度因设备和目录内容而异','XFM v2026121801 native app · One run on a Mac mini M4, 16 GB, with 100,000 empty files. Results vary by device and folder contents.')}</small></section>
+ <div><strong>204 ms</strong>${t('首批列表可见','to first list preview')}</div>
+ <div><strong>294 ms</strong>${t('目录读取就绪','until the directory was ready')}</div>
+ <small>${t('XFM v2026121817 原生应用单次实测 · Mac mini M4, 16 GB · 测试目录包含 10 万个空文件, 实际速度因设备和目录内容而异','XFM v2026121817 native app · One run on a Mac mini M4, 16 GB, with 100,000 empty files. Results vary by device and folder contents.')}</small></section>
  <section class="wrap section narrow" id="releases"><h2>${t('更新日志','Release notes')}</h2><div id="log"></div></section>
  <section class="wrap section narrow" id="faq"><h2>${t('常见问题','Frequently asked questions')}</h2>${faq.map(([a,b])=>`<details><summary>${a}${svg('down')}</summary><p>${b}</p></details>`).join('')}</section></main>
  <footer><div class="wrap">${brand}<span>Mobius © <a href="https://mrx.la">mrx.la</a></span><a href="${repo}/issues">${t('反馈问题','Feedback')}</a><a href="${repo}">GitHub ${svg('arrow',14)}</a></div></footer>`;
