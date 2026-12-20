@@ -32,20 +32,26 @@ let releases=cachedReleases;
 function downloadLink(a){return a?.browser_download_url?.startsWith(repo+'/releases/download/')?esc(a.browser_download_url):repo+'/releases'}
 function downloads(){
  let r=releases[0];
- $('#version').innerHTML=`<i></i>${esc(r.tag_name)} ${t('已发布','available')} ${svg('next',13)}`;
+ $('#version').innerHTML=`<i></i>${esc(r.tag_name)} ${r.prerelease?t('预览版','Pre-release'):t('已发布','available')} ${svg('next',13)}`;
  $('#downloads').innerHTML=['win','apple'].map((os,i)=>{
  const a=r.assets.find(x=>x.name.endsWith(i?'macOS-arm64.dmg':'Windows-x64.zip'));
  return `<a class="download ${os}" href="${downloadLink(a)}" title="${esc(a?.name||'Releases')}">${svg(os,21)}${i?t('下载 macOS 版','Get for macOS'):t('下载 Windows 版','Get for Windows')}</a>`
  }).join('');
 }
 function notes(r){
- const raw=r.body.replace(/\r/g,'').split(/\n---/)[0].split(/### What's new/i);
+ const raw=r.body.replace(/\r/g,'').split(/\n---/)[0].split(/^### What's new/im);
  let part=raw.length===2?raw[en?1:0]:en?raw[0]:t('- 支持 Windows x64 和 Apple 芯片 Mac, 提供多语言界面及在线更新.','');
- return part.split('\n').filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1')).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\x60/g,'')+'</li>').join('')
+ const groups=part.split(/^#### /m);
+ return groups.map((group,i)=>{
+  const lines=group.trim().split('\n');
+  const title=i?'<h3>'+esc(lines.shift())+'</h3>':'';
+  const items=lines.filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1')).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`/g,'')+'</li>').join('');
+  return items?title+'<ul>'+items+'</ul>':''
+ }).join('')
 }
 function historyView(){
- $('#log').innerHTML=releases.map((r,i)=>`<details ${i?'':'open'}><summary>${esc(r.tag_name)} ${i?'':`<em>${t('最新版','Latest')}</em>`}<span>${r.tag_name.slice(1,5)}-${r.tag_name.slice(5,7)}-${r.tag_name.slice(7,9)}</span>${svg('down')}</summary>
- <ul>${notes(r)}</ul><div class="files">${r.assets.map(a=>`<a href="${downloadLink(a)}" title="${esc(a.name+' '+(a.digest||''))}">${a.name.endsWith('.zip')?'Windows x64':a.name.endsWith('.dmg')?'macOS ARM64':'SHA256SUMS'} ${a.size>1024?' · '+(a.size/1048576).toFixed(1)+' MB':''} ${svg('arrow',13)}</a>`).join('')}</div></details>`).join('');
+ $('#log').innerHTML=releases.map((r,i)=>`<details ${i?'':'open'}><summary>${esc(r.tag_name)} ${i?'':`<em>${r.prerelease?t('预览版','Pre-release'):t('最新版','Latest')}</em>`}<span>${r.tag_name.slice(1,5)}-${r.tag_name.slice(5,7)}-${r.tag_name.slice(7,9)}</span>${svg('down')}</summary>
+ ${notes(r)}<div class="files">${r.assets.map(a=>`<a href="${downloadLink(a)}" title="${esc(a.name+' '+(a.digest||''))}">${a.name.endsWith('.zip')?'Windows x64':a.name.endsWith('.dmg')?'macOS ARM64':'SHA256SUMS'} ${a.size>1024?' · '+(a.size/1048576).toFixed(1)+' MB':''} ${svg('arrow',13)}</a>`).join('')}</div></details>`).join('');
 }
 async function checkReleases(){
  if(location.protocol==='file:')return;
@@ -61,13 +67,16 @@ function page(){
  document.title='XFM · '+t('原生双栏文件管理器','Native dual-pane file manager');
  const nav=[['try',t('在线体验','Live demo')],['features',t('功能特色','Features')],['releases',t('更新日志','Releases')],['faq',t('常见问题','FAQ')]];
  const features=[
- ['dual',t('双栏与工作区','Panes & workspaces'),t('左右对照, 或上下浏览. 把常用的标签组合保存为工作区, 下次一键切回.','Switch between side-by-side and stacked panes. Save your tabs together as a workspace.'),'workspace'],
+ ['dual',t('双栏与工作区','Panes & workspaces'),t('左右或上下同步浏览, 比较两栏文件差异. 把常用的标签组合保存为工作区','Link panes, compare folders side by side or stacked, and save tabs as a workspace'),'workspace'],
  ['tree',t('树形文件列表','Expandable folders'),t('在原地展开多层目录, 直接把另一栏的文件拖进子文件夹.','Expand nested folders in place and drag files straight into a subfolder.'),'tree'],
- ['search',t('快速搜索','Fast search'),t('键入名称前缀快速定位. 搜索当前目录、子目录或磁盘, 收起独立结果后保留搜索范围.','Jump by typing a name prefix. Search folders or drives and keep the selected scope when you close the results.'),'search'],
+ ['search',t('快速搜索','Fast search'),t('按名称, 拼音, 日期和大小组合搜索, 也可在本地文件中查找内容','Combine names, pinyin, dates and sizes, or search inside local files'),'search'],
  ['collection',t('文件驿站','File Shelf'),t('从不同目录收集文件, 再一起拖到目标位置. 清空驿站不会删除原件.','Collect files from multiple folders and drop them together. Clearing the shelf keeps originals safe.'),'shelf'],
- ['image',t('固定窗格与快速预览','Docked and quick previews'),t('锁定一个预览窗格, 或按空格打开独立窗口. 浏览图片瀑布流, 复制代码和表格选区.','Lock a preview pane or press Space for a separate window. Browse photo galleries and copy code or table selections.'),'preview'],
+ ['image',t('固定窗格与快速预览','Docked and quick previews'),t('按空格预览图片与文档, 查看照片 EXIF, 音视频 MediaInfo. Mac 可选系统 Quick Look','Preview documents, photo EXIF and audio or video MediaInfo. Choose Quick Look on Mac'),'preview'],
  ['settings',t('自定义工具栏','Custom toolbar'),t('拖动按钮调整顺序, 插入分隔线和弹性间隔, 排成适合你的布局.','Reorder actions, insert dividers and add flexible space to arrange the toolbar your way.'),'edit']];
  const faq=[
+ [t('XFM Copy Engine 怎么加快文件复制?','How does XFM Copy Engine speed up copies?'),t('我为 XFM 写了这套复制引擎, 根据磁盘条件和文件大小安排读写. 小文件分批复制, 大文件按条件分段传输, Mac 上支持文件克隆时优先尝试同卷克隆. 我手边没有本地机械硬盘 (HDD), 还需要更多 HDD 实测数据','I built XFM Copy Engine to batch small files, split larger transfers when appropriate and use same-volume cloning on supported Macs. I don\'t have a local HDD, so hard drive performance still needs more testing')],
+ [t('Windows 版的配置保存在哪里?','Where does Windows store my settings?'),t('新用户默认保存在 %LOCALAPPDATA%\\XFM. 如果程序旁的 config 目录已有会话, 备份或启动密码, 就会继续使用便携模式. 在设置 > 系统集成 > 配置存储中可以双向迁移','New installations use %LOCALAPPDATA%\\XFM. Existing portable profiles in the config folder are recognized. Switch modes under Settings > System Integration')],
+ [t('预览版可以撤销哪些操作?','Which file operations can I undo?'),t('每个窗口保留最近 32 批操作. 记录完整时可撤销新建, 复制, 改名, 移动和回收. 永久删除和被覆盖的旧内容无法依靠撤销恢复, 重要文件请先备份','Each window keeps up to 32 batches. With complete records you can undo creation, copying, renaming, moving and recycling. Back up important files first. Undo cannot recover permanent deletions or overwritten data')],
  [t('怎样复制原始照片?','How do I copy the original photo?'),t('在桌面版的图片瀑布流中右键选择“复制图片文件”, 粘贴后保留原有格式、大小和元数据. 要把画面粘贴到绘图软件, 请选择“复制图像像素”.','In the desktop gallery, right-click a photo and choose Copy image file to preserve its format, size and metadata. Choose Copy image pixels to paste into a drawing app.')],
  [t('如何在 Windows 上浏览手机和平板?','Can I browse a phone or tablet on Windows?'),t('使用支持数据传输的 USB 线, 解锁设备并允许文件传输. 在侧边栏的便携设备组打开设备, 可在 XFM 内预览和双向拖放文件. 设备上的删除是永久删除.','Connect a compatible device with a USB data cable, unlock it and allow file transfer. Open it under Portable devices to preview and drag files between panes in XFM. Deleting a file on the device is permanent.')],
  [t('XFM 免费吗?','Is XFM free?'),t('当前预览版免费使用, 无需注册或登录. 可通过 GitHub Issues 反馈问题.','The preview is free to use. No account is required. You can send feedback via GitHub Issues.')],
@@ -82,15 +91,20 @@ function page(){
  <h1>${t('文件管理, <span>随心所欲</span>','Your files, <span>your way.</span>')}</h1>
  <p>${t('为 Windows 和 macOS 打造的轻量级原生双栏文件管理器','A lightweight, native dual-pane file manager for Windows and macOS.')}</p>
  <div id="downloads"></div>
- <div class="traits">${[t('免费使用','Free to use'),t('无广告','Ad-free'),t('无需登录','No account'),t('本地优先','Local-first')].map(x=>`<span>${x}</span>`).join('')}</div></div>
+ <div class="traits">${[t('免费使用','Free to use'),t('无广告','Ad-free'),t('无需登录','No account'),t('本地优先','Local-first')].map(x=>`<span>${x}</span>`).join('')}</div>
+ <aside class="early-note" role="note">
+ <strong>${t('写给试用 XFM 的你','A note from the developer')}</strong>
+ <div>${t('XFM 还在早期开发阶段, 有些地方可能不尽如人意. 我会尽力把每个细节做得更好','XFM is still in early development. Some things may feel rough, and I am working to improve them')}</div>
+ <div>${t('如果哪里用着不顺手, 欢迎','If something gets in your way, ')}<a href="${repo}/issues">${t('告诉我','let me know')} ${svg('arrow',13)}</a></div>
+ </aside></div>
  <section class="wrap" id="try"><div class="demoBar"><b>${svg('pointer',18)}${t('交互演示','Live demo')}</b><span>${t('试试拖放文件, 或选中文件按空格预览','Drag files or press Space to preview a selection')}</span>
  <button onclick="resetDemo()">${svg('reset',15)}${t('重置','Reset')}</button><button id="zoom" onclick="zoomDemo()"></button></div>
  <div id="window" tabindex="0" role="region" aria-label="XFM ${t('交互演示','interactive demo')}"></div></section></div>
  <section class="wrap section" id="features"><h2>${t('功能特色','Explore XFM')}</h2><div class="features">${features.map(([i,a,b,k])=>`<button onclick="example('${k}')">${icon(i,31)}<strong>${a}${svg('arrow',18)}</strong><span>${b}</span></button>`).join('')}</div></section>
  <section class="wrap metrics"><div><strong>100,000</strong>${t('个文件, 同一个目录','files in one directory')}</div>
- <div><strong>204 ms</strong>${t('首批列表可见','to first list preview')}</div>
- <div><strong>294 ms</strong>${t('目录读取就绪','until the directory was ready')}</div>
- <small>${t('XFM v2026121817 原生应用单次实测 · Mac mini M4, 16 GB · 测试目录包含 10 万个空文件, 实际速度因设备和目录内容而异','XFM v2026121817 native app · One run on a Mac mini M4, 16 GB, with 100,000 empty files. Results vary by device and folder contents.')}</small></section>
+ <div><strong>99-102 ms</strong>${t('目录读取就绪','until directory ready')}</div>
+ <div><strong>254 ms</strong>${t('复制 2,000 个 4 KiB 文件','to copy 2,000 files of 4 KiB each')}</div>
+ <small>${t('XFM v2026122031 / Mac mini M4, 16 GB, 本地 SSD / 目录预读开启, 10 万个空文件两轮就绪时间, 不含启动. 复制为三轮中位数, HDD 性能待实测','XFM v2026122031 / Mac mini M4, 16 GB, local SSD / Two directory runs with prefetch and 100,000 empty files, excluding startup. Median of three copies. HDD testing pending')}</small></section>
  <section class="wrap section narrow" id="releases"><h2>${t('更新日志','Release notes')}</h2><div id="log"></div></section>
  <section class="wrap section narrow" id="faq"><h2>${t('常见问题','Frequently asked questions')}</h2>${faq.map(([a,b])=>`<details><summary>${a}${svg('down')}</summary><p>${b}</p></details>`).join('')}</section></main>
  <footer><div class="wrap">${brand}<span>Mobius © <a href="https://mrx.la">mrx.la</a></span><a href="${repo}/issues">${t('反馈问题','Feedback')}</a><a href="${repo}">GitHub ${svg('arrow',14)}</a></div></footer>`;

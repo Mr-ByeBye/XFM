@@ -18,3 +18,12 @@ body:has(.zoom){overflow:hidden}#try.zoom{position:fixed;inset:0;z-index:9;paddi
 .metrics div+div{border-left:1px solid var(--edge)}
 .metrics small{grid-column:1/-1;margin:18px 16px 0;font-size:12px}
 @media(max-width:650px){.metrics div{padding:0 6px;font-size:12px}.metrics{padding:16px 0}}
+
+.early-note{width:fit-content;max-width:min(570px,96%);margin:25px auto 0;padding:13px 20px;border:1px solid color-mix(in srgb,var(--blue) 16%,transparent);background:color-mix(in srgb,var(--paper) 78%,transparent);color:var(--muted);border-radius:12px;font-size:14px;line-height:1.7;text-wrap:balance}
+.hero p{text-wrap:balance}
+.early-note strong{display:block;color:var(--ink);font-size:15px;margin-bottom:3px}
+.early-note a{display:inline-flex;align-items:center;gap:2px;color:var(--blue);font-weight:600;white-space:nowrap}
+.early-note a:hover{text-decoration:underline}
+#log h3{font-size:16px;color:var(--ink);margin:20px 0 8px}
+#log li{overflow-wrap:anywhere}
+@media(max-width:760px){.early-note{padding:12px 14px;margin-top:19px;font-size:13px}.early-note strong{font-size:14px}.metrics strong{font-size:clamp(15px,4.5vw,24px)}}
