@@ -6,7 +6,7 @@
 
 [官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026121817 · 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026121817) — 锁定双栏共用的预览窗格，浏览图片瀑布流，复制文字、表格选区或原始照片。Windows 还支持在 XFM 内浏览手机和平板，双向传输文件。
+[**v2026122207 · 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122207) — 右键修改文件属性, 分栏浏览目录, 在预览里编辑 ZIP, 修复 Word 最大化后逐字换行的问题
 
 ![深色主题和线条图标](docs/screenshots/dark.png)
 
@@ -27,8 +27,12 @@ Windows 版解压到可写目录后运行 `XFM.exe`. Mac 版打开 DMG, 将 XFM 
 
 ## 下载与反馈
 
-本仓库用于发布 XFM, 提供在线更新和接收问题反馈. 后续源码在私有仓库中维护. 请在 [Releases](https://github.com/Mr-ByeBye/XFM/releases) 的 Assets 中选择 Windows x64 ZIP 或 macOS ARM64 DMG. GitHub 自动生成的 Source code 压缩包不含安装程序.
+请在 [Releases](https://github.com/Mr-ByeBye/XFM/releases) 下载完整的 Windows x64 ZIP 或 macOS ARM64 DMG
 
 [反馈问题](https://github.com/Mr-ByeBye/XFM/issues/new)时请注明 XFM 版本, 操作系统和复现步骤. 截图前请遮挡个人路径.
+
+## 从源码构建
+
+使用项目指定的 Rust 工具链和对应平台的原生构建工具, 运行 `cargo build -p xfm --release --locked`. 公开源码支持目录搜索. 全盘搜索引擎和索引实现保留在私有仓库, 发布的程序包含完整搜索功能
 
 此前公开的源码继续适用 [MIT 许可](LICENSE). 第三方组件沿用各自的许可.

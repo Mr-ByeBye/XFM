@@ -1,0 +1,24 @@
+[package]
+name = "xfm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "XFM"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+xfm-ui.workspace = true
+xfm-core.workspace = true
+xfm-filesystem.workspace = true
+xfm-platform.workspace = true
+xfm-preview.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+xfm-platform-windows = { path = "../platform-windows" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xfm-platform-macos = { path = "../platform-macos" }

@@ -1,0 +1,34 @@
+[package]
+name = "xfm-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+perf-probe = ["xfm-filesystem/perf-probe"]
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+xfm-core.workspace = true
+xfm-preview.workspace = true
+xfm-filesystem.workspace = true
+xfm-platform.workspace = true
+async-channel = "=2.5.0"
+chrono = "=0.4.46"
+futures-lite = "=2.7.0"
+image = { version = "=0.25.10", default-features = false }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+vt100 = "=0.18.1"
+raw-window-handle = "=0.6.2"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+resvg = { version = "=0.45.1", default-features = false }
+async_zip = { version = "=0.0.17", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+xfm-platform-windows = { path = "../platform-windows" }
+windows = { version = "=0.61.3", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+sha2 = "=0.11.3"

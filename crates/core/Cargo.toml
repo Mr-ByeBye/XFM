@@ -1,0 +1,13 @@
+[package]
+name = "xfm-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive", "rc"] }
+unicase = "=2.10.0"
+serde_json = "=1.0.157"
+regex = "=1.13.2"
+chrono = "=0.4.46"
+unicode-segmentation = "=1.14.0"

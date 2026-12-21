@@ -1,0 +1,32 @@
+[package]
+name = "xfm-preview"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+xfm-core.workspace = true
+xfm-filesystem.workspace = true
+xfm-platform.workspace = true
+base64 = "=0.22.1"
+async-channel = "=2.5.0"
+futures-lite = "=2.7.0"
+sha2 = "=0.11.3"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "bmp", "ico", "tiff", "gif", "webp"] }
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
+encoding_rs = "=0.8.44"
+markdown = "=1.0.0"
+regex = "=1.13.2"
+async_zip = { version = "=0.0.17", default-features = false, features = ["deflate"] }
+roxmltree = "=0.20.0"
+
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+vuio-media-info = { path = "../../vendor/vuio-media-info", version = "=0.1.8" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+xfm-platform-macos = { path = "../platform-macos" }
+
+[dev-dependencies]
+tempfile = "=3.27.0"

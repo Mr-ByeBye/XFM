@@ -1,0 +1,47 @@
+[package]
+name = "xfm-filesystem"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+perf-probe = []
+
+[dependencies]
+chrono = "=0.4.46"
+ring = "=0.17.14"
+regex = "=1.13.2"
+async-channel = "=2.5.0"
+notify = "=7.0.0"
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
+tempfile = "=3.27.0"
+xfm-core.workspace = true
+xfm-copy-engine.workspace = true
+xfm-platform.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sevenz-rust2 = { version = "=0.28.0", default-features = false }
+rars = { version = "=0.13.4", default-features = false }
+encoding_rs = "=0.8.44"
+async_zip = { version = "=0.0.17", default-features = false, features = ["deflate"] }
+futures-lite = "=2.7.0"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+crc32fast = "=1.5.6"
+
+serde = { version = "=1.0.230", features = ["derive"] }
+url = "=2.5.9"
+percent-encoding = "=2.3.2"
+roxmltree = "=0.20.0"
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.61.3", features = ["Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+xfm-platform-windows = { path = "../platform-windows" }
+windows = { version = "=0.61.3", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+xfm-platform-macos = { path = "../platform-macos" }

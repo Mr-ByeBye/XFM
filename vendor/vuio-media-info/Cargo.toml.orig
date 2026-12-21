@@ -1,0 +1,74 @@
+[workspace]
+members = [
+    "crates/mediainfo-gui",
+    ".",
+]
+default-members = [
+    ".",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.8"
+edition = "2024"
+rust-version = "1.97.0"
+authors = ["vyrti"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vuiodev/vuio-media-info"
+readme = "README.md"
+
+[workspace.dependencies]
+vuio-media-info = { path = ".", version = "0.1.8" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rayon = "1.12"
+jwalk = "0.9"
+
+# Tauri v2 Ecosystem (GUI)
+tauri = { version = "2.13", features = [] }
+tauri-build = { version = "2.8", features = [] }
+# The default gtk3 backend links gtk-sys 0.18 through rfd, which conflicts with the gtk 0.19
+# that tauri 2.13 links (only one gtk-3 link is allowed). The XDG portal backend avoids GTK;
+# it only affects Linux, and macOS/Windows use their native dialogs either way.
+tauri-plugin-dialog = { version = "2.8", default-features = false, features = ["xdg-portal"] }
+tauri-plugin-fs = "2.7"
+window-vibrancy = "0.8"
+
+[package]
+name = "vuio-media-info"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure Rust rewrite of MediaInfoLib: exhaustive media metadata inspection and reporting engine"
+repository.workspace = true
+readme.workspace = true
+keywords = ["mediainfo", "video", "audio", "metadata", "multimedia"]
+categories = ["multimedia::video", "multimedia::audio", "command-line-utilities"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+memmap2 = "0.9"
+clap = { version = "4.6", features = ["derive"] }
+rayon.workspace = true
+colored = "3.1"
+thiserror = "2.0"
+memchr = "2.8"
+jwalk.workspace = true
+
+[lib]
+name = "vuio_media_info"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vuio-media-info"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

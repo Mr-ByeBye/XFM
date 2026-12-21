@@ -1,0 +1,18 @@
+[package]
+name = "vuio-media-info"
+version = "0.1.8"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vuiodev/vuio-media-info"
+publish = false
+autobins = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+memmap2 = "0.9"
+thiserror = "2.0"
+memchr = "2.8"
+
+[workspace]

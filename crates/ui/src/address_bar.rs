@@ -1,0 +1,257 @@
+use std::path::Path;
+
+mod completion;
+mod navigation;
+pub(crate) use completion::Completion;
+
+use gpui::{App, Context, Div, Entity, Focusable, Subscription, Window, div, prelude::*, px};
+use gpui_component::{
+    Sizable,
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+
+use crate::{
+    commands,
+    icons::icon,
+    tab::path_title,
+    theme::{self, Palette},
+    window::{Pane, PaneId, Workspace, tool},
+};
+
+pub fn subscribe_filter(
+    id: PaneId,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<Workspace>,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, input, event, window, cx| match event {
+            InputEvent::Change => {
+                let value = input.read(cx).value();
+                this.update_filter(id, value.as_ref(), window, cx);
+            }
+            InputEvent::Focus => {
+                let search = &this.pane(id).tab().search;
+                let (scope, regex) = (search.scope, search.regex);
+                if this.leave_rename_before(window, cx, move |this, w, cx| {
+                    this.search_mode(id, scope, regex, w, cx)
+                }) {
+                    if let Some(edit) = this
+                        .operations
+                        .inline_rename(this.file_target(), this.pane(this.file_target()).tab().id)
+                    {
+                        edit.name.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    return;
+                }
+                this.panes[id.index()].editing_address = false;
+                this.panes[id.index()].completion = None;
+                this.activate_pane(id, window, cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                // 清空再输入时搜索框一直持有焦点, 重新显示结果不会再次触发 Focus.
+                this.activate_pane(id, window, cx);
+                this.pane(this.file_target()).list_focus.focus(window);
+            }
+            InputEvent::Blur => if !this.pane(id).tab().search.active() {},
+        },
+    )
+}
+
+impl Workspace {
+    pub(crate) fn edit_address(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_rename_before(window, cx, move |this, w, cx| this.edit_address(id, w, cx)) {
+            return;
+        }
+        self.cancel_inline_rename(cx);
+        self.activate_pane(id, window, cx);
+        let pane = &mut self.panes[id.index()];
+        pane.sync_address(window, cx);
+        pane.editing_address = true;
+        let input = pane.address.clone();
+        // 等地址输入框挂载到焦点树后再选择文本, 避免全选动作落到文件列表
+        window.on_next_frame(move |window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+            window.on_next_frame(move |window, cx| {
+                if input.read(cx).focus_handle(cx).is_focused(window) {
+                    window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+}
+
+pub fn new_input(path: &Path, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut input = InputState::new(window, cx).placeholder(xfm_core::tr("输入目录路径"));
+        input.set_value(path.to_string_lossy().into_owned(), window, cx);
+        input
+    })
+}
+
+pub fn subscribe(
+    id: PaneId,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<Workspace>,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, _, event, window, cx| match event {
+            InputEvent::Focus => {
+                this.activate_pane(id, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                this.accept_address(id, None, window, cx);
+            }
+            InputEvent::Blur => {
+                this.panes[id.index()].editing_address = false;
+                this.panes[id.index()].completion = None;
+                cx.notify();
+            }
+            InputEvent::Change => this.suggest_address(id, window, cx),
+        },
+    )
+}
+
+pub fn render(
+    id: PaneId,
+    workspace: &Workspace,
+    width: f32,
+    window: &Window,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let pane = workspace.pane(id);
+    let p = workspace.palette;
+    let bar = div()
+        .h(theme::ADDRESS)
+        .flex_shrink_0()
+        .px(theme::INSET)
+        .flex()
+        .items_center()
+        .bg(p.canvas)
+        .border_b_1()
+        .border_color(p.border)
+        .min_w_0();
+    if pane.editing_address {
+        return completion::editor(bar, id, pane, width, p, window, cx);
+    }
+    let (bar, width) = workspace.network_address(id, bar, width, cx);
+    let (bar, width) = if workspace.desktop.view.address_navigation {
+        let (buttons, used) = navigation::buttons(id, pane.tab(), width, p, cx);
+        (bar.child(buttons), width - used)
+    } else {
+        (bar, width)
+    };
+    #[cfg(windows)]
+    if let Some(page) = pane.tab().device() {
+        return bar.child(page.crumbs(id, width, p, cx));
+    }
+    let path = pane.tab().path();
+    let mut ancestors = path
+        .ancestors()
+        .filter(|entry| !entry.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    ancestors.reverse();
+    // 始终为编辑保留空白热区, 溢出的祖先目录放入省略菜单
+    let mut budget = width - 138.;
+    let mut start = ancestors.len().saturating_sub(1);
+    let cost = |path: &Path| {
+        42. + path_title(path)
+            .chars()
+            .map(|c| if c.is_ascii() { 7. } else { 13. })
+            .sum::<f32>()
+    };
+    budget -= cost(path);
+    while start > 1 && budget >= cost(ancestors[start - 1]) {
+        start -= 1;
+        budget -= cost(ancestors[start]);
+    }
+    let mut row = div().flex().min_w_0().overflow_hidden().items_center();
+    for (i, location) in ancestors.iter().enumerate() {
+        if i == 1 && start > 1 {
+            let hidden: Vec<_> = ancestors[1..start]
+                .iter()
+                .map(|p| p.to_path_buf())
+                .collect();
+            let weak = cx.weak_entity();
+            row = row.child(tool("more-crumbs", "down", None).xsmall().dropdown_menu(
+                move |menu, _, _| {
+                    hidden.iter().fold(menu, |menu, dest| {
+                        let weak = weak.clone();
+                        let path = dest.clone();
+                        menu.item(PopupMenuItem::new(path_title(dest)).on_click(
+                            move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.navigate(id, path.clone(), window, cx)
+                                });
+                            },
+                        ))
+                    })
+                },
+            ));
+        }
+        if i > 0 && i < start {
+            continue;
+        }
+        if i > 0 {
+            row = row.child(icon("chevron").size(px(11.)).text_color(p.muted));
+        }
+        let dest = location.to_path_buf();
+        let current = dest == path;
+        let label = path_title(location);
+        let mut short = label.clone();
+        if current && cost(location) > (width - 140.).max(100.) {
+            let keep = ((width - 194.) / 13.).max(3.) as usize;
+            short = format!("{}...", label.chars().take(keep).collect::<String>());
+        }
+        let symbol = if xfm_core::is_dashboard(pane.tab().path()) {
+            "dashboard"
+        } else if xfm_core::is_network(pane.tab().path()) {
+            "database"
+        } else if xfm_core::is_bin(pane.tab().path()) {
+            "trash"
+        } else if pane.tab().computer() {
+            "desktop"
+        } else if i == 0 {
+            "disk"
+        } else {
+            "folder"
+        };
+        // 两套图标共用尺寸和文字基线, 切换样式时路径不重新错位
+        use gpui_component::button::{Button, ButtonVariants};
+        let crumb = Button::new(("crumb", i))
+            .ghost()
+            .compact()
+            .child(icon(symbol).size(px(14.)))
+            .child(short);
+        row = row.child(
+            crumb
+                .tooltip(label)
+                .xsmall()
+                .when(current, |button| button.text_color(p.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if current {
+                        this.edit_address(id, window, cx)
+                    } else {
+                        this.navigate(id, dest.clone(), window, cx)
+                    }
+                })),
+        );
+    }
+    bar.child(row).child(
+        div()
+            .id("edit-path")
+            .flex_1()
+            .min_w(px(30.))
+            .h_full()
+            .cursor_text()
+            .on_click(cx.listener(move |this, _, window, cx| this.edit_address(id, window, cx))),
+    )
+}

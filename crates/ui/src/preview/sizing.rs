@@ -1,0 +1,328 @@
+//! 仅打开时按内容定尺寸. 解码期间手动调整过, 或开始连续切图后都不再改动.
+use super::*;
+use xfm_core::Kind;
+
+#[derive(Default)]
+pub(super) struct Sizing {
+    waiting: bool,
+    pub(super) audio_restore: Option<gpui::Size<Pixels>>,
+    opened: Option<gpui::Size<Pixels>>,
+    pub(super) automatic: Option<gpui::Size<Pixels>>,
+}
+
+fn fit(request: (f32, f32), screen: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    let w = request.0.min(f32::from(screen.width) * 0.85).max(400.);
+    let h = request.1.min(f32::from(screen.height) * 0.85).max(300.);
+    size(px(w.round()), px(h.round()))
+}
+
+fn picture(
+    source: (u32, u32),
+    scale: f32,
+    screen: gpui::Size<Pixels>,
+    icon: bool,
+) -> gpui::Size<Pixels> {
+    let (w, h) = (
+        source.0.max(1) as f32 / scale,
+        source.1.max(1) as f32 / scale,
+    );
+    let pad = if icon { (76., 124.) } else { (40., 80.) };
+    let k = ((f32::from(screen.width) * 0.85 - pad.0) / w)
+        .min((f32::from(screen.height) * 0.85 - pad.1) / h)
+        .clamp(0., 1.);
+    fit((w * k + pad.0, h * k + pad.1), screen)
+}
+
+fn dimensions(entry: &Entry) -> (f32, f32) {
+    if entry.kind == Kind::Directory {
+        return (700., 540.);
+    }
+    let ext = entry
+        .extension
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "ico" => (400., 300.),
+        "pdf" => (800., 900.),
+        "7z" | "rar" | "zip" | "jar" | "epub" | "cbz" | "apk" => (700., 540.),
+        "docx" | "xlsx" | "pptx" => (850., 650.),
+        _ if xfm_preview::is_image(entry) => (850., 610.),
+        _ if xfm_preview::document::supports(&ext) => (850., 650.),
+        _ => (480., 320.),
+    }
+}
+
+pub(super) fn folder_bounds(
+    saved: Option<WindowState>,
+    current: Bounds<Pixels>,
+    mut screens: impl Iterator<Item = Bounds<Pixels>>,
+) -> WindowBounds {
+    let Some(s) = saved.filter(|s| {
+        s.width >= 400.
+            && s.height >= 136.
+            && [s.x, s.y, s.width, s.height]
+                .into_iter()
+                .all(f32::is_finite)
+    }) else {
+        return WindowBounds::Windowed(Bounds::centered_at(
+            current.center(),
+            fit((700., 540.), current.size),
+        ));
+    };
+    // 优先恢复到原屏幕. 拔掉显示器或 DPI 改变后保持整个窗口可见.
+    let at = point(px(s.x), px(s.y));
+    let screen = screens.find(|b| b.contains(&(at + point(px(80.), px(16.)))));
+    let area = screen.unwrap_or(current);
+    let size = size(
+        px(s.width).min(area.size.width),
+        px(s.height).min(area.size.height),
+    );
+    let origin = if screen.is_some() {
+        point(
+            at.x.clamp(area.left(), area.right() - size.width),
+            at.y.clamp(area.top(), area.bottom() - size.height),
+        )
+    } else {
+        Bounds::centered_at(area.center(), size).origin
+    };
+    let b = Bounds::new(origin, size);
+    if s.maximized {
+        WindowBounds::Maximized(b)
+    } else {
+        WindowBounds::Windowed(b)
+    }
+}
+
+pub(super) fn initial(
+    entry: &Entry,
+    screen: Bounds<Pixels>,
+    saved: Option<WindowState>,
+) -> WindowBounds {
+    let target = fit(dimensions(entry), screen.size);
+    let center = saved
+        .map(|s| point(px(s.x + s.width / 2.), px(s.y + s.height / 2.)))
+        .filter(|pt| screen.contains(pt))
+        .unwrap_or_else(|| screen.center());
+    let at = point(
+        (center.x - target.width / 2.).clamp(
+            screen.left(),
+            (screen.right() - target.width).max(screen.left()),
+        ),
+        (center.y - target.height / 2.).clamp(
+            screen.top(),
+            (screen.bottom() - target.height).max(screen.top()),
+        ),
+    );
+    WindowBounds::Windowed(Bounds::new(at, target))
+}
+
+impl Sizing {
+    // Windows 在物理像素边界取整, 分数 DPI 和内容缩放反算时允许不足一个像素的偏差.
+    pub(super) fn at_target(&self, win: &Window) -> bool {
+        self.automatic.is_some_and(|target| {
+            let actual = win.viewport_size();
+            let diff = (actual.width - target.width)
+                .abs()
+                .max((actual.height - target.height).abs());
+            f32::from(diff) * win.scale_factor() <= 1.
+        })
+    }
+}
+impl Preview {
+    pub(super) fn expanded_audio_size(
+        &mut self,
+        current: gpui::Size<Pixels>,
+    ) -> gpui::Size<Pixels> {
+        let min_height = if current.width >= px(740.) {
+            320.
+        } else {
+            430.
+        };
+        if current.height >= px(min_height) {
+            return current;
+        }
+        let expanded = size(current.width, px(min_height));
+        self.sizing.audio_restore = Some(current);
+        self.sizing.automatic = Some(expanded);
+        expanded
+    }
+
+    pub(super) fn expand_audio(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if win.is_fullscreen() || win.is_maximized() {
+            return;
+        }
+        let current = win.viewport_size();
+        let target = self.expanded_audio_size(current);
+        if current != target {
+            self.resize_after_event(target, win, cx);
+        }
+    }
+
+    pub(super) fn watch_size(&mut self, win: &Window) {
+        self.sizing.opened = Some(win.viewport_size());
+        self.sizing.waiting = self.prefs.auto_size
+            && self.layout == Layout::Standard
+            && !win.is_maximized()
+            && !win.is_fullscreen()
+            && xfm_preview::is_image(&self.entry);
+    }
+
+    pub(super) fn resized(&mut self, win: &Window, cx: &mut Context<Self>) {
+        let size = win.viewport_size();
+        let changed = self
+            .sizing
+            .opened
+            .replace(size)
+            .is_some_and(|old| old != size);
+        if changed || win.is_maximized() {
+            self.sizing.waiting = false;
+        }
+        // 自动调整不覆盖用户在手动模式下保留的窗口尺寸.
+        if self.sizing.at_target(win) && !win.is_maximized() {
+            return;
+        }
+        if changed {
+            self.sizing.automatic = None;
+            self.sizing.audio_restore = None;
+        }
+        self.save_bounds(win, cx);
+    }
+
+    pub(super) fn fit_first_picture(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.sizing.waiting)
+            || !self.prefs.auto_size
+            || self.pane.is_some()
+            || win.is_maximized()
+            || win.is_fullscreen()
+        {
+            return;
+        }
+        let (Some(source), Some(display)) = (self.source, win.display(cx)) else {
+            return;
+        };
+        let screen = display.bounds().size;
+        #[cfg(windows)]
+        let screen = {
+            let zoom = self
+                .owner
+                .read_with(cx, |owner, _| {
+                    owner.desktop.view.zoom_percent() as f32 / 100.
+                })
+                .unwrap_or(1.);
+            size(screen.width / zoom, screen.height / zoom)
+        };
+        let target = picture(
+            source,
+            win.scale_factor(),
+            screen,
+            !self.icon_sizes.is_empty(),
+        );
+        if win.viewport_size() != target {
+            self.sizing.automatic = Some(target);
+            self.resize_after_event(target, win, cx);
+        }
+    }
+
+    pub(super) fn resize_after_event(
+        &self,
+        target: gpui::Size<Pixels>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        if let Some(hwnd) = crate::native_handle(win) {
+            let Ok(platform) = self
+                .owner
+                .read_with(cx, |owner, _| owner.browser.platform.clone())
+            else {
+                return;
+            };
+            let layout = self.layout;
+            let serial = self.serial;
+            let before = win.viewport_size();
+            let scale = win.scale_factor();
+            let auto = self.sizing.automatic;
+            // SetWindowPos 同步触发 WM_SIZE, 在事件结束后检查窗口仍属于同一个预览.
+            cx.spawn_in(win, async move |weak, cx| {
+                let valid = weak
+                    .update_in(cx, |this, win, _| {
+                        this.layout == layout
+                            && this.serial == serial
+                            && !win.is_maximized()
+                            && !win.is_fullscreen()
+                            && win.viewport_size() == before
+                            && win.scale_factor() == scale
+                            && this.sizing.automatic == auto
+                            && crate::native_handle(win) == Some(hwnd)
+                    })
+                    .unwrap_or(false);
+                if valid
+                    && let Err(e) = platform.resize_preview(
+                        hwnd,
+                        (
+                            f32::from(target.width) * scale,
+                            f32::from(target.height) * scale,
+                        ),
+                    )
+                {
+                    eprintln!("无法调整预览窗口: {e}");
+                }
+            })
+            .detach();
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
+        win.resize(target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn folder_restores_on_original_monitor_and_survives_disconnect() {
+        let primary = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        let left = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let state = WindowState {
+            x: -1600.,
+            y: 61.,
+            width: 1130.,
+            height: 806.,
+            maximized: true,
+        };
+        let both = folder_bounds(Some(state), primary, [primary, left].into_iter());
+        assert!(matches!(both, WindowBounds::Maximized(_)));
+        assert_eq!(
+            both.get_bounds(),
+            Bounds::new(point(px(-1600.), px(61.)), size(px(1130.), px(806.)))
+        );
+        let single = folder_bounds(Some(state), primary, [primary].into_iter()).get_bounds();
+        assert_eq!(single.center(), primary.center());
+        assert_eq!(single.size.height, px(720.));
+        let init = folder_bounds(None, primary, [primary].into_iter()).get_bounds();
+        assert_eq!(init.size, size(px(700.), px(540.)));
+    }
+    #[test]
+    fn tiny_icons_large_photos_and_hidpi_fit_their_display() {
+        let screen = size(px(1600.), px(1000.));
+        assert_eq!(
+            picture((16, 16), 1., screen, true),
+            size(px(400.), px(300.))
+        );
+        assert_eq!(
+            picture((640, 480), 1., screen, false),
+            size(px(680.), px(560.))
+        );
+        assert_eq!(
+            picture((1280, 960), 2., screen, false),
+            size(px(680.), px(560.))
+        );
+        let portrait = picture((3000, 5000), 1., screen, false);
+        assert_eq!(portrait.height, px(850.));
+        assert!(portrait.width < portrait.height);
+        assert_eq!(picture((6400, 2000), 1., screen, false).width, px(1360.));
+    }
+}

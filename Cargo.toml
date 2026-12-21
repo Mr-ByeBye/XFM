@@ -1,0 +1,52 @@
+[workspace]
+members = [
+    "crates/app",
+    "crates/ui",
+    "crates/preview",
+    "crates/core",
+    "crates/copy-engine",
+    "crates/filesystem",
+    "crates/platform",
+    "crates/platform-macos",
+    "crates/platform-windows",
+]
+default-members = ["crates/app"]
+exclude = ["vendor/vuio-media-info", "vendor/gpui-component", "vendor/gpui", "vendor/proc-macro-error2"]
+resolver = "3"
+
+[workspace.package]
+# 发布号 vYYYYMMDDNN, Cargo 使用 年.月日.当日序号
+version = "2026.1222.7"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+gpui = "=0.2.2"
+gpui-component = "=0.5.1"
+xfm-ui = { path = "crates/ui" }
+xfm-preview = { path = "crates/preview" }
+xfm-core = { path = "crates/core" }
+xfm-copy-engine = { path = "crates/copy-engine" }
+xfm-filesystem = { path = "crates/filesystem" }
+xfm-platform = { path = "crates/platform" }
+
+# 同时覆盖 gpui-component 引入的 GPUI, 避免重新启用 image 的全部默认格式
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+# 0.5.1 的 Windows 输入框刷新修正, 见 vendor/gpui-component/XFM.md
+gpui-component = { path = "vendor/gpui-component" }
+# GPUI 0.2 的 stacksafe 过程宏依赖. 保持锁定版本, 修正 proc_macro 重导出的可见性
+proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+
+# 用链接时优化压缩分发体积, 保持搜索,编解码与文件操作的速度优化
+[profile.release]
+lto = "thin"
+
+[profile.release.package.gpui]
+opt-level = "s"
+
+[profile.release.package.xfm-ui]
+opt-level = "s"
+
+[profile.release.package.gpui-component]
+opt-level = "s"

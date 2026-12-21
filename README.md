@@ -6,7 +6,7 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 [Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026121817 · What’s new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026121817) — Lock a shared preview pane, browse photo folders and copy text, spreadsheet ranges or original photos. On Windows, browse and transfer files on compatible phones and tablets.
+[**v2026122207 · What’s new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122207) — Edit file attributes, browse in columns, update ZIPs in preview and read Word documents in maximized windows
 
 ![XFM with two panes, tabs and the File Shelf](docs/screenshots/dual-pane.png)
 
@@ -27,8 +27,12 @@ Check for updates in **Settings > About XFM**. XFM verifies the download against
 
 ## Downloads and support
 
-This repository hosts XFM releases, update files and issue reports. Development continues in a private repository. In [Releases](https://github.com/Mr-ByeBye/XFM/releases), choose the Windows x64 ZIP or the macOS ARM64 DMG under Assets. The automatically generated source archives do not contain an installer.
+For the full app, choose the Windows x64 ZIP or macOS ARM64 DMG from [Releases](https://github.com/Mr-ByeBye/XFM/releases)
 
 When [reporting a problem](https://github.com/Mr-ByeBye/XFM/issues/new), include your XFM version, operating system and the steps to reproduce it. Remove personal paths from screenshots.
+
+## Building from source
+
+Use `cargo build -p xfm --release --locked` with the pinned Rust toolchain and native build tools for your platform. This source tree supports folder search. The disk-wide search engine and its index are private and included only in the release binaries
 
 Previously published source remains under its [MIT license](LICENSE). Third-party components retain their own licenses.

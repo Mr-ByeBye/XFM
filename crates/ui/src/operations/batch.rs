@@ -1,0 +1,513 @@
+mod view;
+use super::*;
+use gpui::{AnyWindowHandle, App, Task, TitlebarOptions, WeakEntity, WindowOptions, size};
+use gpui_component::Root;
+use std::sync::Arc;
+use xfm_core::rename::{Case, Mode, Preset, Rule};
+use xfm_filesystem::{BatchPlan, BatchSelection, BatchSnapshot, BatchSort, TaskControl};
+use xfm_platform::Platform;
+
+impl Workspace {
+    pub(super) fn open_batch(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let parent = window.window_handle();
+        cx.defer(move |cx| {
+            let Some(main) = owner.upgrade() else { return };
+            if main.read(cx).privacy.active() {
+                return;
+            }
+            if let Some(h) = main.read(cx).operations.batch
+                && h.update(cx, |_, w, _| w.activate_window()).is_ok()
+            {
+                return;
+            }
+            let platform = main.read(cx).browser.platform.clone();
+            let presets = main.read(cx).rename_presets.clone();
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some(xfm_core::tr("批量重命名 - XFM").into()),
+                    ..Default::default()
+                }),
+                window_bounds: Some(crate::session::child_bounds(
+                    main.read(cx),
+                    "batch",
+                    size(px(990.), px(655.)),
+                    cx,
+                )),
+                window_min_size: Some(size(px(780.), px(455.))),
+                ..Default::default()
+            };
+            let result = cx.open_window(options, move |window, cx| {
+                #[cfg(windows)]
+                crate::file_drag::setup_window(window, platform.as_ref());
+                let view = cx.new(|cx| {
+                    let mut subscriptions = vec![crate::session::track_child(
+                        "batch",
+                        owner.clone(),
+                        parent,
+                        window,
+                        cx,
+                    )];
+                    let preset_search = cx.new(|cx| {
+                        InputState::new(window, cx).placeholder(xfm_core::tr("搜索预设"))
+                    });
+                    subscriptions.push(cx.subscribe(
+                        &preset_search,
+                        |_: &mut Batch, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                cx.notify()
+                            }
+                        },
+                    ));
+                    let fields = Field::all()
+                        .iter()
+                        .map(|&(field, hint)| {
+                            let input = cx.new(|cx| {
+                                let state = InputState::new(window, cx).placeholder(hint);
+                                if field == Field::List {
+                                    state.multi_line(true).rows(3).soft_wrap(false)
+                                } else {
+                                    state
+                                }
+                            });
+                            subscriptions.push(cx.subscribe(
+                                &input,
+                                |this: &mut Batch, _, event, cx| {
+                                    if matches!(event, InputEvent::Change) {
+                                        this.schedule(cx)
+                                    }
+                                },
+                            ));
+                            input
+                        })
+                        .collect();
+                    let dir = paths.first().and_then(|p| p.parent());
+                    let location = if paths.iter().all(|p| p.parent() == dir) {
+                        dir.map(|d| d.display().to_string()).unwrap_or_default()
+                    } else {
+                        xfm_core::tr("多个目录, 悬停查看完整路径").into()
+                    };
+                    Batch {
+                        location,
+                        owner,
+                        parent,
+                        platform,
+                        selection: BatchSelection {
+                            order: (0..paths.len()).collect(),
+                            ..Default::default()
+                        },
+                        paths: Arc::new(paths),
+                        presets,
+                        preset_search,
+                        fields,
+                        _subscriptions: subscriptions,
+                        rule: Rule::default(),
+                        active: None,
+                        filter: Filter::All,
+                        visible: vec![],
+                        snapshot: None,
+                        plan: None,
+                        task: None,
+                        control: Arc::default(),
+                        running: false,
+                        message: None,
+                        failed: None,
+                        collapsed: false,
+                    }
+                });
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.upgrade().is_none_or(|v| !v.read(cx).running)
+                });
+                view.update(cx, |this, cx| {
+                    this.load(Rule::default(), None, window, cx);
+                    this.capture(cx);
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            main.update(cx, |this, cx| match result {
+                Ok(h) => this.operations.batch = Some(h),
+                Err(e) => this.shell_menu_feedback(
+                    &xfm_core::i18n::render("无法打开批量重命名: {e}", &[format!("{}", e)]),
+                    cx,
+                ),
+            });
+        });
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Find,
+    Replace,
+    Template,
+    Start,
+    Step,
+    Prefix,
+    Suffix,
+    Left,
+    Right,
+    List,
+}
+impl Field {
+    fn all() -> [(Self, &'static str); 10] {
+        [
+            (Self::Find, xfm_core::tr("要查找的文字")),
+            (Self::Replace, xfm_core::tr("留空删除匹配内容")),
+            (Self::Template, xfm_core::tr("例如 旅行_{n:3}")),
+            (Self::Start, xfm_core::tr("起始")),
+            (Self::Step, xfm_core::tr("步长")),
+            (Self::Prefix, xfm_core::tr("添加前缀")),
+            (Self::Suffix, xfm_core::tr("添加后缀")),
+            (Self::Left, "0"),
+            (Self::Right, "0"),
+            (
+                Self::List,
+                xfm_core::tr("在这里粘贴新名称, 每行一个, 按勾选顺序对应"),
+            ),
+        ]
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Changes,
+    Errors,
+}
+struct Batch {
+    owner: WeakEntity<Workspace>,
+    parent: AnyWindowHandle,
+    platform: Arc<dyn Platform>,
+    paths: Arc<Vec<PathBuf>>,
+    location: String,
+    presets: Vec<Preset>,
+    preset_search: Entity<InputState>,
+    active: Option<String>,
+    fields: Vec<Entity<InputState>>,
+    _subscriptions: Vec<Subscription>,
+    rule: Rule,
+    selection: BatchSelection,
+    filter: Filter,
+    visible: Vec<usize>,
+    snapshot: Option<Arc<BatchSnapshot>>,
+    plan: Option<Arc<BatchPlan>>,
+    task: Option<Task<()>>,
+    control: Arc<TaskControl>,
+    running: bool,
+    message: Option<String>,
+    failed: Option<String>,
+    collapsed: bool,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.control.cancel()
+    }
+}
+impl Batch {
+    fn field(&self, f: Field) -> &Entity<InputState> {
+        &self.fields[f as usize]
+    }
+    fn load(
+        &mut self,
+        r: Rule,
+        active: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active = active;
+        for (input, value) in self.fields.iter().zip([
+            r.find.clone(),
+            r.replacement.clone(),
+            r.template.clone(),
+            r.start.to_string(),
+            r.step.to_string(),
+            r.prefix.clone(),
+            r.suffix.clone(),
+            r.cut_start.to_string(),
+            r.cut_end.to_string(),
+            String::new(),
+        ]) {
+            input.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.rule = r;
+        self.selection.manual.clear();
+        self.focus(window, cx);
+        self.schedule(cx);
+    }
+    fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = match self.rule.mode {
+            Mode::Replace => Field::Find,
+            Mode::Text => Field::Prefix,
+            Mode::Template => Field::Template,
+            Mode::List => Field::List,
+        };
+        self.field(f).update(cx, |s, cx| s.focus(window, cx));
+    }
+    fn read_rule(&self, cx: &App) -> Result<Rule, String> {
+        // 预设只保存当前模式字段, 不把其他页面的草稿一并写入会话
+        let mut rule = Rule {
+            mode: self.rule.mode,
+            protect: self.rule.protect,
+            ..Rule::default()
+        };
+        let value = |f| self.field(f).read(cx).value().to_string();
+        let number = |f| {
+            value(f)
+                .parse::<u32>()
+                .map_err(|_| xfm_core::tr("请输入有效的非负整数").to_string())
+        };
+        if rule.mode == Mode::Replace {
+            rule.find = value(Field::Find);
+            rule.replacement = value(Field::Replace);
+            rule.regex = self.rule.regex;
+            rule.all = self.rule.all;
+            rule.sensitive = self.rule.sensitive;
+        }
+        if rule.mode == Mode::Template {
+            rule.template = value(Field::Template);
+            rule.start = number(Field::Start)?;
+            rule.step = number(Field::Step)?;
+        }
+        if rule.mode == Mode::Text {
+            rule.prefix = value(Field::Prefix);
+            rule.suffix = value(Field::Suffix);
+            rule.trim = self.rule.trim;
+            rule.collapse = self.rule.collapse;
+            rule.case = self.rule.case;
+            rule.cut_start = number(Field::Left)?;
+            rule.cut_end = number(Field::Right)?;
+        }
+        Ok(rule)
+    }
+    fn capture(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        let platform = self.platform.clone();
+        let control = self.control.clone();
+        let work = cx.background_spawn(async move {
+            let ops = platform
+                .file_ops()
+                .ok_or(xfm_core::tr("无法读取文件系统"))?;
+            BatchSnapshot::capture(ops, paths.as_ref().clone(), &control).map_err(|e| e.to_string())
+        });
+        self.task = Some(cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| match result {
+                Ok(snapshot) => {
+                    this.snapshot = Some(Arc::new(snapshot));
+                    this.schedule(cx);
+                }
+                Err(e) => {
+                    this.failed = Some(e);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.failed.is_some() {
+            return;
+        }
+        cx.notify();
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        self.control.cancel();
+        self.control = Arc::default();
+        self.task = None;
+        self.plan = None;
+        self.message = None;
+        self.refilter();
+        let r = match self.read_rule(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        let list = if r.mode == Mode::List {
+            self.field(Field::List).read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let control = self.control.clone();
+        let platform = self.platform.clone();
+        let selection = self.selection.clone();
+        let executor = cx.background_executor().clone();
+        self.task = Some(cx.spawn(async move |weak, cx| {
+            executor.timer(Duration::from_millis(125)).await;
+            let result = executor
+                .spawn(async move {
+                    let ops = platform
+                        .file_ops()
+                        .ok_or(xfm_core::tr("无法读取文件系统"))?;
+                    snapshot.preview(ops, &r, &list, &selection, &control)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match result {
+                    Ok(plan) => this.plan = Some(Arc::new(plan)),
+                    Err(e) => this.message = Some(e),
+                }
+                this.refilter();
+                cx.notify();
+            });
+        }));
+    }
+    fn sort_rows(&mut self, how: BatchSort, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        let mut order = self.selection.order.clone();
+        self.plan = None;
+        self.message = None;
+        self.control.cancel();
+        let sort = cx.background_spawn(async move {
+            snapshot.sort(&mut order, how);
+            order
+        });
+        self.task = Some(cx.spawn(async move |weak, cx| {
+            let order = sort.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.selection.order = order;
+                this.schedule(cx)
+            });
+        }));
+        cx.notify();
+    }
+    fn refilter(&mut self) {
+        self.visible = self
+            .selection
+            .order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.plan.as_ref().is_none_or(|p| match self.filter {
+                    Filter::All => true,
+                    Filter::Changes => p.rows()[i].changed,
+                    Filter::Errors => p.rows()[i].issue.is_some(),
+                })
+            })
+            .collect()
+    }
+    fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self
+            .plan
+            .clone()
+            .filter(|p| p.errors() == 0 && p.count() > 0 && !self.running)
+        else {
+            return;
+        };
+        let control = Arc::new(TaskControl::default());
+        let ready = self
+            .owner
+            .update(cx, |main, cx| {
+                if !main.operations.can_rename()
+                    || main.operations.edit.is_some()
+                    || main.privacy.active()
+                {
+                    return None;
+                }
+                control.watch_paths(main.marks.paths());
+                main.operations.batch_running = true;
+                main.operations.batch_dirs = self
+                    .paths
+                    .iter()
+                    .filter_map(|p| p.parent().map(Path::to_owned))
+                    .collect();
+                if main.operations.running.is_none() {
+                    main.operations.message = None;
+                }
+                cx.notify();
+                Some(main.operations.reserved_transfers())
+            })
+            .ok()
+            .flatten();
+        let Some(jobs) = ready else {
+            self.message = Some(xfm_core::tr("请先完成主窗口中的文件操作").into());
+            cx.notify();
+            return;
+        };
+        self.running = true;
+        self.control = control;
+        cx.notify();
+        let control = self.control.clone();
+        let platform = self.platform.clone();
+        let work = cx.background_spawn(async move {
+            let ops = platform
+                .file_ops()
+                .ok_or(xfm_core::tr("无法访问文件系统"))?;
+            if !jobs.is_empty() {
+                let guard = super::parallel_rename::Protected::new(jobs);
+                for (source, target) in plan.rename_paths() {
+                    guard.check(source, &target).map_err(|e| e.to_string())?;
+                }
+            }
+            plan.execute(ops, &control)
+        });
+        let executor = cx.background_executor().clone();
+        self.task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                executor.timer(Duration::from_millis(120)).await;
+                if !weak
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.running
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }));
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.running = false;
+                this.task = None;
+                let _ = this.parent.update(cx, |_, main_win, cx| {
+                    let _ = this.owner.update(cx, |main, cx| {
+                        let batch = this.control.take_undo();
+                        let committed = result.as_ref().copied().unwrap_or(batch.committed);
+                        let warning = main.operations.history.record(
+                            xfm_core::tr("批量重命名").into(),
+                            batch,
+                            committed,
+                        );
+                        main.update_marks(this.control.take_changes(), main_win, cx);
+                        main.operations.batch_running = false;
+                        main.operations.batch_dirs.clear();
+                        let notice = match &result {
+                            Ok(n) => FileNotice::finished(xfm_core::i18n::render(
+                                "已重命名 {n} 项",
+                                &[format!("{}", n)],
+                            )),
+                            Err(error) => FileNotice::error(
+                                xfm_core::tr("批量重命名未完成, 请查看重命名窗口").into(),
+                                format!("{} | {error}", xfm_core::tr("批量重命名未完成")),
+                            ),
+                        };
+                        main.publish_file_notice(notice.with_history_warning(warning), cx);
+                        main.refresh_renamed(&this.paths, main_win, cx);
+                        main.next_transfer(main_win, cx);
+                        cx.notify();
+                    });
+                });
+                match result {
+                    Ok(_) => window.remove_window(),
+                    Err(e) => {
+                        this.failed = Some(e);
+                        cx.notify()
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}

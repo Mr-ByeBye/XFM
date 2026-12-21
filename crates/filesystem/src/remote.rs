@@ -1,0 +1,369 @@
+//! 明确连接才启动传输, 列表和凭据只留在当前页. 只允许单层枚举和下载单个普通文件
+use percent_encoding::percent_decode_str;
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tempfile::NamedTempFile;
+use url::Url;
+#[cfg(windows)]
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+mod dav;
+mod sftp;
+
+const MAX_ITEMS: usize = 10000;
+const LIMIT: u64 = 8 * 1024 * 1024;
+const BLOCK: usize = 64 * 1024;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+fn text(s: &str) -> io::Result<String> {
+    percent_decode_str(s)
+        .decode_utf8()
+        .map(|s| s.into_owned())
+        .map_err(|_| invalid())
+}
+fn component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 1024
+        && !s.contains(['/', '\\'])
+        && !matches!(s, "." | "..")
+        && !s.chars().any(char::is_control)
+}
+#[cfg(windows)]
+fn system() -> io::Result<std::path::PathBuf> {
+    let mut path = [0u16; 1024];
+    // SAFETY: Windows 只在调用期间借用缓冲区, 失败或截断时不使用结果
+    let n = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    if n == 0 || n >= path.len() {
+        return Err(invalid());
+    }
+    Ok(std::ffi::OsString::from_wide(&path[..n]).into())
+}
+#[derive(Clone, Default)]
+pub struct Progress {
+    cancelled: Arc<AtomicBool>,
+    bytes: Arc<AtomicU64>,
+}
+enum Completion {
+    Http,
+    SftpClose,
+}
+impl Progress {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+    fn advance(&self, bytes: u64) {
+        self.bytes.store(bytes, Ordering::Relaxed);
+    }
+    fn check(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+    // 每项任务只有一个子进程, 定期检查取消和停滞, 在返回前回收进程和管道
+    fn run<T: Send>(
+        &self,
+        cmd: &mut Command,
+        completion: Completion,
+        process: impl FnOnce(std::process::ChildStdin, std::process::ChildStdout) -> io::Result<T>
+        + Send,
+    ) -> io::Result<T> {
+        self.check()?;
+        ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 3).then_some(n + 1)
+            })
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let _permit = Permit;
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = child.stdin.take().ok_or_else(invalid)?;
+        let output = child.stdout.take().ok_or_else(invalid)?;
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("xfm-remote-io".into())
+                .spawn_scoped(scope, move || process(input, output));
+            let worker = match worker {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            };
+            let mut clock = Instant::now();
+            let mut count = self.bytes();
+            let mut stopped = false;
+            while !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(50));
+                if count != self.bytes() {
+                    count = self.bytes();
+                    clock = Instant::now();
+                }
+                if self.check().is_err() || clock.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    stopped = true;
+                    break;
+                }
+            }
+            let result = worker.join().map_err(|_| invalid()).and_then(|r| r);
+            let start = Instant::now();
+            while child.try_wait()?.is_none() {
+                if result.is_err() || start.elapsed() >= Duration::from_secs(2) {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let status = child.wait()?;
+            self.check()?;
+            if stopped {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let res = result?;
+            // 某些 SFTP 服务器完成 CLOSE 后直接关闭子系统, 没有 SSH exit-status.
+            // Windows OpenSSH 此时返回 -1. 只在全部数据和 SSH_FX_OK 已验证后接受该状态
+            let closed = matches!(completion, Completion::SftpClose) && status.code() == Some(-1);
+            if !status.success() && !closed {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            Ok(res)
+        })
+    }
+}
+
+struct Login {
+    user: String,
+    password: String,
+}
+
+#[derive(Clone)]
+pub struct Location {
+    url: Url,
+    auth: Arc<Login>,
+    depth: usize,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    pub bytes: Option<u64>,
+}
+impl Location {
+    pub fn parse(address: &str, user: &str, password: String) -> io::Result<Self> {
+        if address.len() > 4096
+            || user.len() + password.len() > 1024
+            || (user.is_empty() && !password.is_empty())
+            || [address, user, &password]
+                .iter()
+                .any(|s| s.chars().any(char::is_control))
+            || address.contains('\\')
+            || user.contains(':')
+        {
+            return Err(invalid());
+        }
+        let mut url = Url::parse(address.trim()).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "https" | "sftp")
+            || url
+                .host_str()
+                .is_none_or(|s| s.starts_with('-') || s.contains('%'))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        if url.scheme() == "sftp"
+            && (!password.is_empty()
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        {
+            return Err(invalid());
+        }
+        for s in url.path().split('/').filter(|s| !s.is_empty()) {
+            if !component(&text(s)?) {
+                return Err(invalid());
+            }
+        }
+        if !url.path().ends_with('/') {
+            url.path_segments_mut().map_err(|_| invalid())?.push("");
+        }
+        Ok(Self {
+            url,
+            auth: Arc::new(Login {
+                user: user.into(),
+                password,
+            }),
+            depth: 0,
+        })
+    }
+    pub fn address(&self) -> String {
+        text(self.url.as_str()).unwrap_or_else(|_| self.url.to_string())
+    }
+    pub fn secure_shell(&self) -> bool {
+        self.url.scheme() == "sftp"
+    }
+    pub fn parent(&self) -> Option<Self> {
+        if self.depth == 0 {
+            return None;
+        }
+        let mut up = self.clone();
+        up.url
+            .path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .pop()
+            .push("");
+        up.depth -= 1;
+        Some(up)
+    }
+    pub fn child(&self, item: &Entry) -> io::Result<Self> {
+        if !component(&item.name) || self.depth >= 128 || self.url.as_str().len() > 16000 {
+            return Err(invalid());
+        }
+        let mut next = self.clone();
+        next.url
+            .path_segments_mut()
+            .map_err(|_| invalid())?
+            .pop_if_empty()
+            .push(&item.name);
+        if item.folder {
+            next.url
+                .path_segments_mut()
+                .map_err(|_| invalid())?
+                .push("");
+        }
+        next.depth += 1;
+        Ok(next)
+    }
+    pub fn list(&self, progress: &Progress) -> io::Result<Vec<Entry>> {
+        let mut items = if self.secure_shell() {
+            sftp::list(self, progress)?
+        } else {
+            dav::list(self, progress)?
+        };
+        items.sort_unstable_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
+        if items.windows(2).any(|w| w[0].name == w[1].name) {
+            return Err(invalid());
+        }
+        Ok(items)
+    }
+    pub fn download(&self, item: &Entry, dir: &Path, progress: &Progress) -> io::Result<()> {
+        progress.check()?;
+        if item.folder || !dir.is_absolute() {
+            return Err(invalid());
+        }
+        crate::validate_component(std::ffi::OsStr::new(&item.name))?;
+        let target = dir.join(&item.name);
+        if target.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let child = self.child(item)?;
+        save(&target, item.bytes, progress, |out| {
+            if child.secure_shell() {
+                sftp::get(&child, out, item.bytes, progress)
+            } else {
+                dav::get(&child, out, item.bytes, progress)
+            }
+        })
+    }
+}
+fn save(
+    target: &Path,
+    expected: Option<u64>,
+    progress: &Progress,
+    fetch: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    progress.check()?;
+    let mut tmp = NamedTempFile::new_in(target.parent().ok_or_else(invalid)?)?;
+    fetch(tmp.as_file_mut())?;
+    tmp.as_file_mut().flush()?;
+    let n = tmp.as_file().metadata()?.len();
+    if expected.is_some_and(|size| size != n) || n != progress.bytes() {
+        return Err(invalid());
+    }
+    tmp.as_file().sync_all()?;
+    progress.check()?;
+    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_origins_and_file_names() {
+        assert!(Location::parse("https://host/", "", "secret".into()).is_err());
+        for bad in [
+            "http://example.org/",
+            "https://u:p@host",
+            "https://host/%2Fbad",
+            "sftp://-oProxyCommand=foo/",
+            "ftp://host/",
+            "https://example.org/x?token=1",
+        ] {
+            assert!(Location::parse(bad, "", String::new()).is_err(), "{bad}");
+        }
+        for root in ["https://example.org/目录/", "sftp://example.org/"] {
+            let base = Location::parse(root, "test", String::new()).unwrap();
+            let mut entry = Entry {
+                name: "test #% 中文".into(),
+                folder: true,
+                bytes: None,
+            };
+            let sub = base.child(&entry).unwrap();
+            assert_eq!(sub.parent().unwrap().url, base.url);
+            assert!(base.parent().is_none());
+            for name in ["..", "a/b", r"a\b", "a\n"] {
+                entry.name = name.into();
+                assert!(base.child(&entry).is_err());
+            }
+        }
+    }
+    #[test]
+    fn never_install_a_cancelled_short_or_conflicting_download() -> io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("download");
+        let p = Progress::default();
+        p.advance(1);
+        assert!(save(&path, Some(2), &p, |f| f.write_all(b"a")).is_err());
+        assert!(!path.exists());
+        save(&path, Some(1), &p, |f| f.write_all(b"a"))?;
+        assert!(save(&path, None, &p, |f| f.write_all(b"b")).is_err());
+        assert_eq!(std::fs::read(path)?, b"a");
+        p.cancel();
+        assert!(save(&d.path().join("cancelled"), None, &p, |_| Ok(())).is_err());
+        assert_eq!(d.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+}

@@ -1,0 +1,6 @@
+[package]
+name = "xfm-copy-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "XFM Copy Engine"

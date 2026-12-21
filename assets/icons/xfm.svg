@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#323941"/><stop offset="1" stop-color="#12161e"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".1" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#798493"/><stop offset="0.5" stop-color="#515b69"/><stop offset="1" stop-color="#384655"/></linearGradient>
+    <linearGradient id="blue" x1=".2" y1="0" x2=".8" y2="1">
+      <stop stop-color="#70e4ff"/><stop offset="1" stop-color="#22a6ff"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".2" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#c9d8e4"/>
+    </linearGradient>
+    <linearGradient id="fold" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#2d73ef"/><stop offset="1" stop-color="#0b3e95"/></linearGradient>
+  </defs>
+<path fill="url(#rim)" transform="translate(128 128) scale(1) translate(-128 -128)" d="M128 2C172 2 194 2 213 11Q236 21 245 44C254 63 254 86 254 128S254 193 245 212Q236 235 213 245C194 254 172 254 128 254S62 254 43 245Q20 235 11 212C2 193 2 170 2 128S2 63 11 44Q20 21 43 11C62 2 84 2 128 2Z"/><path fill="#141d2b" transform="translate(128 128) scale(0.953) translate(-128 -128)" d="M128 2C172 2 194 2 213 11Q236 21 245 44C254 63 254 86 254 128S254 193 245 212Q236 235 213 245C194 254 172 254 128 254S62 254 43 245Q20 235 11 212C2 193 2 170 2 128S2 63 11 44Q20 21 43 11C62 2 84 2 128 2Z"/><path fill="url(#shell)" transform="translate(128 128) scale(0.941) translate(-128 -128)" d="M128 2C172 2 194 2 213 11Q236 21 245 44C254 63 254 86 254 128S254 193 245 212Q236 235 213 245C194 254 172 254 128 254S62 254 43 245Q20 235 11 212C2 193 2 170 2 128S2 63 11 44Q20 21 43 11C62 2 84 2 128 2Z"/>
+<path fill="url(#fold)" d="M130 55H192Q213 55 213 72H144Z"/>
+<path fill="url(#paper)" d="M30 73Q30 52 51 52H88Q99 52 106 60L128 83H144L109 203H54Q30 203 30 179Z"/>
+<path fill="url(#blue)" d="M158 83H206Q226 83 226 103V181Q226 203 204 203H123Z"/>
+<path fill="url(#blue)" d="M124 51H191Q210 51 213 67H139Z"/>
+<path fill="#1a2634" d="M57 107H107A6.5 6.5 0 0 1 107 120H57A6.5 6.5 0 0 1 57 107ZM57 137H87A6.5 6.5 0 0 1 87 150H57A6.5 6.5 0 0 1 57 137Z"/>
+<path fill="#162939" d="M164 117Q169 112 174 117L196 139Q200 143 196 147L174 169Q169 174 164 169Q159 164 164 159L180 143 164 127Q159 122 164 117Z"/>
+</svg>

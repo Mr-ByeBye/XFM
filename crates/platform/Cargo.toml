@@ -1,0 +1,11 @@
+[package]
+name = "xfm-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+xfm-copy-engine.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
