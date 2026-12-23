@@ -1149,6 +1149,21 @@ pub trait Platform: Send + Sync {
     }
 
     #[cfg(windows)]
+    fn cursor_over_window(&self, _handle: std::num::NonZeroIsize) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    fn pick_paths(
+        &self,
+        _owner: std::num::NonZeroIsize,
+        _start: Option<&std::path::Path>,
+        _folders: bool,
+    ) -> io::Result<Vec<PathBuf>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(windows)]
     fn receive_files(
         &self,
         _handle: std::num::NonZeroIsize,

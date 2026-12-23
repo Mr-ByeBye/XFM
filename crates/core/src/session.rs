@@ -402,6 +402,7 @@ pub struct DesktopPreferences {
     #[cfg_attr(windows, serde(rename = "windows"))]
     pub view: ViewOptions,
     pub delete_mode: DeleteMode,
+    pub delete_with_enter: bool,
     pub zip_save_mode: ZipSaveMode,
     pub verify_copy: bool,
     pub transfer_notifications: bool,
@@ -890,6 +891,9 @@ pub struct ViewOptions {
     pub color_icons: bool,
     pub ui_scale: u16,
     pub hide_lnk_extension: bool,
+    pub computer_exclusive: bool,
+    pub check_updates: bool,
+    pub auto_install: bool,
     pub remember_files: bool,
     pub restore_windows: bool,
     pub window_generation: u64,
@@ -951,6 +955,9 @@ impl Default for ViewOptions {
             color_icons: true,
             ui_scale: 100,
             hide_lnk_extension: false,
+            computer_exclusive: false,
+            check_updates: true,
+            auto_install: false,
             remember_files: false,
             restore_windows: false,
             window_generation: 0,
@@ -1336,6 +1343,7 @@ impl Default for DesktopPreferences {
             terminal_blink: true,
             terminal_direct: true,
             delete_mode: DeleteMode::Recycle,
+            delete_with_enter: false,
             zip_save_mode: ZipSaveMode::default(),
             verify_copy: false,
             transfer_notifications: true,
@@ -1946,4 +1954,32 @@ mod native_path {
             Ok(Option::<Owned>::deserialize(deserializer)?.map(|path| path.0))
         }
     }
+}
+
+#[test]
+fn legacy_layout_and_update_defaults() {
+    let view: ViewOptions = serde_json::from_str("{}").unwrap();
+    let home: DashboardPreferences = serde_json::from_str("{}").unwrap();
+    assert!(view.check_updates);
+    assert!(!view.auto_install && !view.computer_exclusive && !home.exclusive);
+    let custom: ViewOptions =
+        serde_json::from_str(r#"{"auto_install":true,"computer_exclusive":true}"#).unwrap();
+    assert!(custom.auto_install && custom.computer_exclusive);
+    assert_eq!(
+        serde_json::from_slice::<ViewOptions>(&serde_json::to_vec(&custom).unwrap()).unwrap(),
+        custom
+    );
+}
+
+#[test]
+fn permanent_confirmation_is_opt_in_and_survives_restart() {
+    let mut prefs: DesktopPreferences = serde_json::from_str("{}").unwrap();
+    assert!(!prefs.delete_with_enter);
+    prefs.delete_with_enter = true;
+    let saved = serde_json::to_vec(&prefs).unwrap();
+    assert!(
+        serde_json::from_slice::<DesktopPreferences>(&saved)
+            .unwrap()
+            .delete_with_enter
+    );
 }

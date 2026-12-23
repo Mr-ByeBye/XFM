@@ -81,6 +81,16 @@ enum Completion {
     Http,
     SftpClose,
 }
+// 仅在协议处理完整返回后区分 SSH 退出异常. 255 同样可能表示断线, 不能算作成功
+#[derive(Debug)]
+struct UncertainSftpExit;
+impl std::fmt::Display for UncertainSftpExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SFTP response received but SSH exited with 255")
+    }
+}
+impl std::error::Error for UncertainSftpExit {}
+
 impl Progress {
     // 每个批量上传子任务独立记录实际使用的分片会话. 普通文件不分配记录.
     fn remember_upload(&self, token: [u8; 32]) {
@@ -188,6 +198,12 @@ impl Progress {
             // 某些 SFTP 服务器完成 CLOSE 后直接关闭子系统, 没有 SSH exit-status.
             // Windows OpenSSH 此时返回 -1. 只在全部数据和 SSH_FX_OK 已验证后接受该状态
             let closed = matches!(completion, Completion::SftpClose) && status.code() == Some(-1);
+            if matches!(completion, Completion::SftpClose) && status.code() == Some(255) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    UncertainSftpExit,
+                ));
+            }
             if !status.success() && !closed {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }

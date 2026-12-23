@@ -9,6 +9,10 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::{MacInstall, prepare_mac};
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
@@ -94,7 +98,7 @@ fn latest(bytes: &[u8], current: &str) -> io::Result<Option<Release>> {
     let releases = data.as_array().ok_or_else(invalid)?;
     let Some((tag, entry)) = releases
         .iter()
-        .filter(|r| r["draft"] == false)
+        .filter(|r| r["draft"] == false && r["prerelease"] != true)
         .filter_map(|r| {
             let tag = r["tag_name"].as_str()?;
             (valid_tag(tag) && tag > current).then_some((tag, r))
@@ -285,6 +289,8 @@ mod tests {
             {"name":format!("XFM-Preview-5-{tag}-{PLATFORM}"),"size":3,"digest":format!("sha256:{}",hash(b"abc"))}
         ]}]);
         let find = |data: &Value| latest(data.to_string().as_bytes(), "v2026121617");
+        assert!(find(&data).unwrap().is_none());
+        data[1]["prerelease"] = json!(false);
         let r = find(&data).unwrap().unwrap();
         assert!(r.verify(b"abc").is_ok());
         assert!(r.verify(b"abd").is_err());

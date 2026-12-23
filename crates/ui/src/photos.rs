@@ -238,6 +238,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let dual = self.dual_visible();
         let prefs = &self.desktop.preview;
         let policy = (
             prefs.network_folders,
@@ -254,7 +255,7 @@ impl Workspace {
                 && tab.preview.is_none()
                 && tab.listing.as_ref().is_some_and(|l| l.branches.is_none());
             if !enabled
-                || (!self.dual && self.active != id)
+                || (!dual && self.active != id)
                 || (self.tools.visible && self.tools.maximized)
             {
                 if !enabled {

@@ -24,7 +24,7 @@ use navigation::Group;
 use restore::Confirm;
 mod preview;
 mod toolbar;
-mod update;
+pub(crate) mod update;
 mod view_keys;
 mod visibility;
 
@@ -139,7 +139,10 @@ enum Change {
     TreeDefault(PaneId, bool),
     View(visibility::OptionKey, bool),
     TrayIcon(bool),
+    #[cfg(windows)]
+    LoginTray(bool),
     DeleteMode(xfm_core::DeleteMode),
+    DeleteWithEnter(bool),
     ZipSaveMode(xfm_core::ZipSaveMode),
     VerifyCopy(bool),
     TransferNotifications(bool),
@@ -206,7 +209,6 @@ pub struct Settings {
     last_title: Option<(&'static str, &'static str)>,
     header_choice: Option<xfm_core::SortKey>,
     sidebar_expanded: std::collections::HashSet<&'static str>,
-    update: update::State,
     #[cfg(windows)]
     migration: profile::State,
     nav: navigation::Navigation,
@@ -339,7 +341,6 @@ impl Workspace {
                         last_title: None,
                         header_choice: None,
                         sidebar_expanded: ["network"].into_iter().collect(),
-                        update: Default::default(),
                         #[cfg(windows)]
                         migration: Default::default(),
                         nav: navigation::Navigation::new(window, cx),
@@ -703,6 +704,7 @@ impl Settings {
                     Change::TreeDefault(id, enabled) => {
                         workspace.set_tree_default(id, false, enabled, main, cx);
                     }
+                    Change::DeleteWithEnter(value) => workspace.desktop.delete_with_enter = value,
                     Change::DeleteMode(value) => workspace.desktop.delete_mode = value,
                     Change::ZipSaveMode(mode) => workspace.desktop.zip_save_mode = mode,
                     Change::VerifyCopy(value) => workspace.desktop.verify_copy = value,
@@ -721,7 +723,19 @@ impl Settings {
                     Change::SeparateExtension(value) => {
                         workspace.desktop.separate_extension = value
                     }
+                    #[cfg(windows)]
+                    Change::LoginTray(value) => {
+                        workspace.desktop.view.external.start_hidden = value;
+                        if value {
+                            workspace.desktop.tray_icon = true;
+                            workspace.sync_tray(main, cx);
+                        }
+                    }
                     Change::TrayIcon(value) => {
+                        #[cfg(windows)]
+                        if !value {
+                            workspace.desktop.view.external.start_hidden = false;
+                        }
                         workspace.desktop.tray_icon = value;
                         workspace.sync_tray(main, cx);
                     }

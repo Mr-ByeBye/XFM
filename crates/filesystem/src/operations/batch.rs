@@ -7,6 +7,7 @@ use std::{
 use xfm_core::rename::{Rule, Source};
 use xfm_platform::{FileId, FileNameRules};
 
+#[derive(Clone)]
 struct Origin {
     parent: usize,
     stamp: FileStamp,
@@ -31,7 +32,7 @@ impl BatchDirectory {
 }
 pub struct BatchSnapshot {
     paths: Vec<PathBuf>,
-    dirs: Vec<BatchDirectory>,
+    dirs: Vec<Arc<BatchDirectory>>,
     origins: Vec<std::result::Result<Origin, String>>,
     now: SystemTime,
 }
@@ -81,11 +82,37 @@ impl BatchSnapshot {
     }
     // 只在打开窗口时捕获身份, 修改规则或切换主窗口目录都不更新源文件
     pub fn capture(ops: &dyn FileOps, paths: Vec<PathBuf>, control: &TaskControl) -> Result<Self> {
+        Self::rebuild(ops, paths, control, None)
+    }
+
+    // 增减行时保留已有项目的原始身份和规则时间, 防止同名替换的文件被当作原对象
+    pub fn rebuild(
+        ops: &dyn FileOps,
+        paths: Vec<PathBuf>,
+        control: &TaskControl,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let saved: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|s| s.paths.iter().zip(&s.origins))
+            .collect();
+        let mut reused = HashMap::new();
         let mut parents = HashMap::new();
         let mut dirs = vec![];
         let mut origins = Vec::with_capacity(paths.len());
         for path in &paths {
             control.check(path)?;
+            if let (Some(old), Some(origin)) = (previous, saved.get(path)) {
+                let mut origin = (*origin).clone();
+                if let Ok(item) = &mut origin {
+                    item.parent = *reused.entry(item.parent).or_insert_with(|| {
+                        dirs.push(old.dirs[item.parent].clone());
+                        dirs.len() - 1
+                    });
+                }
+                origins.push(origin);
+                continue;
+            }
             let read = (|| -> Result<Origin> {
                 let parent = path
                     .parent()
@@ -98,11 +125,11 @@ impl BatchSnapshot {
                         .file_name_rules(&dir.path)
                         .at(xfm_core::tr("无法识别文件系统"), parent)?;
                     let id = dirs.len();
-                    dirs.push(BatchDirectory {
+                    dirs.push(Arc::new(BatchDirectory {
                         case_sensitive: ops.case_sensitive_names(&dir.path),
                         dir,
                         rules,
-                    });
+                    }));
                     parents.insert(parent.to_owned(), id);
                     id
                 };
@@ -128,7 +155,7 @@ impl BatchSnapshot {
             origins,
             dirs,
             paths,
-            now: SystemTime::now(),
+            now: previous.map_or_else(SystemTime::now, |s| s.now),
         })
     }
 

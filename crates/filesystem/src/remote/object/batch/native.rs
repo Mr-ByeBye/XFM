@@ -4,7 +4,79 @@ use execute::{Created, ensure_directory};
 use files::Session;
 use scan::checked_key;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpUploadCheck {
+    MetadataMatched,
+    Unconfirmed,
+}
+impl std::fmt::Display for SftpUploadCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SFTP upload check: {self:?}")
+    }
+}
+impl std::error::Error for SftpUploadCheck {}
+
+fn uncertain_exit(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|v| v.is::<crate::remote::UncertainSftpExit>())
+}
 impl Plan {
+    pub(super) fn execute_files(mut self, m: &Meter) -> io::Result<Option<Self>> {
+        let c = self.connection.clone();
+        let mut acknowledged = false;
+        let outcome = c.with_files(&m.signal, |s| {
+            let failures = self.apply_files(s, m)?;
+            acknowledged = failures.is_none();
+            Ok(failures)
+        });
+        match outcome {
+            Ok(None) => Ok(None),
+            Ok(Some(failures)) => {
+                self.sheet = failures;
+                Ok(Some(self))
+            }
+            Err(e) if self.kind == Kind::Upload && uncertain_exit(&e) => {
+                // 仅在每个写入和最终改名都已确认时回查. 不重放清单, 不重读文件内容
+                let matched = acknowledged && self.check_uploads(m);
+                m.signal.check()?;
+                let state = if matched && c.connected() {
+                    SftpUploadCheck::MetadataMatched
+                } else {
+                    SftpUploadCheck::Unconfirmed
+                };
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, state))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_uploads(&mut self, m: &Meter) -> bool {
+        let c = &self.connection;
+        let count = self.count();
+        if count == 0 || !c.connected() || m.signal.is_cancelled() {
+            return false;
+        }
+        let result = c.with_files(&m.signal, |session| {
+            let mut reader = self.sheet.reader()?;
+            for _ in 0..count {
+                m.signal.check()?;
+                if !c.connected() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match read(&mut reader)? {
+                    Step::Put(_, key, len, ..) => {
+                        session.check_uploaded(&key, Some(len), &m.signal)?
+                    }
+                    Step::Folder(key) => session.check_uploaded(&key, None, &m.signal)?,
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(())
+        });
+        // 第二次退出异常仍然只报告已收到的元数据, 不能把它转换成传输成功
+        result.is_ok() || result.is_err_and(|e| uncertain_exit(&e))
+    }
+
     pub(super) fn prepare_files(
         &mut self,
         changes: impl Iterator<Item = Change>,
@@ -123,11 +195,7 @@ impl Plan {
         let mapped = download::relative(rel)?;
         self.append(Step::Fetch(o, mapped), m)
     }
-    pub(super) fn apply_files(
-        mut self,
-        s: &mut dyn Session,
-        m: &Meter,
-    ) -> io::Result<Option<Self>> {
+    fn apply_files(&mut self, s: &mut dyn Session, m: &Meter) -> io::Result<Option<Sheet>> {
         // 整批开始前只枚举一次当前目录, 避免传输大文件后才发现明确的名称冲突
         if matches!(self.kind, Kind::Upload | Kind::Folder | Kind::Rename) {
             let existing: HashSet<_> = s
@@ -267,8 +335,7 @@ impl Plan {
             return Ok(None);
         }
         failures.file.flush()?;
-        self.sheet = failures;
-        Ok(Some(self))
+        Ok(Some(failures))
     }
 }
 

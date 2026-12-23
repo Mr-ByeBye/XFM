@@ -262,7 +262,17 @@ impl Settings {
                             cx.notify()
                         })),
                 ))
-                .child(setting_row(
+                .child(child_setting(
+                    xfm_core::tr("静默启动到系统托盘"),
+                    xfm_core::tr("仅登录自启时生效, 开启后自动显示托盘图标"),
+                    p,
+                    Switch::new("login-tray")
+                        .small()
+                        .checked(edit.draft.login && main.desktop.tray_icon && opts.start_hidden)
+                        .disabled(disabled || !edit.draft.login)
+                        .on_click(cx.listener(|this, v, w, cx| this.apply(Change::LoginTray(*v), w, cx))),
+                ))
+.child(setting_row(
                     xfm_core::tr("应用到 Windows"),
                     if edit.busy {
                         xfm_core::tr("正在读取或更新系统设置...")

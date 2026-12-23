@@ -203,6 +203,18 @@ fn verb(context: &IContextMenu, command: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&text[..length]).to_ascii_lowercase())
 }
 
+// SHObjectProperties 需要 Windows 的本地化页名, 与 XFM 当前界面语言无关
+fn customize_page(language: u16) -> &'static str {
+    match language {
+        0x0404 | 0x0c04 | 0x1404 => "自訂",
+        _ => match language & 0x03ff {
+            0x04 => "自定义",
+            0x11 => "カスタマイズ",
+            _ => "Customize",
+        },
+    }
+}
+
 fn context_for(
     hwnd: HWND,
     directory: &Path,
@@ -466,15 +478,35 @@ fn show(
             ..Default::default()
         };
         host::before_invoke()?;
-        context.InvokeCommand(
-            (&invocation as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>(),
-        )?;
-        Ok(if selected_verb.as_deref() == Some("properties") {
-            ShellMenuAction::Properties
+        // 背景视图命令依赖 Explorer 的活动视图. 在本次独立 STA 宿主中直接打开目录属性页,
+        // 保持目录缓冲区到调用返回, 并沿用现有属性窗口的等待和前台激活流程
+        if paths.is_empty() && selected_verb.as_deref() == Some("viewcustomwizard") {
+            use windows::Win32::{
+                Globalization::GetUserDefaultUILanguage,
+                UI::Shell::{SHOP_FILEPATH, SHObjectProperties},
+            };
+            let page = HSTRING::from(customize_page(GetUserDefaultUILanguage()));
+            SHObjectProperties(Some(hwnd), SHOP_FILEPATH, PCWSTR(cwd.as_ptr()), &page).ok()?;
+            return Ok(ShellMenuAction::Properties);
+        }
+        let invoke = || {
+            context.InvokeCommand(
+                (&invocation as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>(),
+            )
+        };
+        if opens_property_sheet(selected_verb.as_deref()) {
+            invoke()?;
+            Ok(ShellMenuAction::Properties)
         } else {
-            ShellMenuAction::Invoked
-        })
+            host::invoke_with_refs(invoke)?;
+            Ok(ShellMenuAction::Invoked)
+        }
     }
+}
+
+// "还原以前的版本" 也会异步创建属性窗口. 让 STA 宿主继续处理消息直到窗口关闭
+fn opens_property_sheet(verb: Option<&str>) -> bool {
+    matches!(verb, Some("properties" | "previousversions"))
 }
 
 fn prepare_items(
@@ -611,6 +643,23 @@ fn insert_xfm_items(
 mod tests {
     use super::*;
     use windows::{Win32::UI::WindowsAndMessaging::AppendMenuW, core::w};
+
+    #[test]
+    fn property_commands_keep_the_menu_host_alive() {
+        assert!(opens_property_sheet(Some("previousversions")));
+        assert!(opens_property_sheet(Some("properties")));
+        assert!(!opens_property_sheet(Some("link")));
+        assert!(!opens_property_sheet(None));
+    }
+
+    #[test]
+    fn folder_customization_uses_the_shell_language() {
+        assert_eq!(customize_page(0x0804), "自定义");
+        assert_eq!(customize_page(0x1004), "自定义");
+        assert_eq!(customize_page(0x0404), "自訂");
+        assert_eq!(customize_page(0x0411), "カスタマイズ");
+        assert_eq!(customize_page(0x0409), "Customize");
+    }
 
     #[test]
     fn shell_parses_mixed_directory_separators() {

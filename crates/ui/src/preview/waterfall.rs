@@ -313,6 +313,14 @@ impl Preview {
                 "0" => self.zoom_to(None, win, cx),
                 _ => return false,
             }
+        } else if wall.grid() && matches!(key, "space" | "escape") {
+            if !e.is_held {
+                if self.pane.is_some() {
+                    self.close_photo_pane(win, cx);
+                } else {
+                    win.remove_window();
+                }
+            }
         } else if wall.grid() {
             let grid = &mut wall.layout;
             let top = match key {

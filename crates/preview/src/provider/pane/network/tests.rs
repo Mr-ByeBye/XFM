@@ -4,7 +4,6 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::atomic::AtomicUsize,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use xfm_platform::{FileId, FileOps, FileStamp, InspectedFile, Place};
 
@@ -153,6 +152,7 @@ fn type_size_and_manual_loading_are_independent() {
 
 // 使用临时普通文件替代远端句柄. 所有路径访问均经过这个探针, 不接触真实共享.
 struct Share {
+    _root: tempfile::TempDir,
     path: PathBuf,
     locations: AtomicUsize,
     queried: AtomicUsize,
@@ -164,18 +164,13 @@ struct Share {
 
 impl Share {
     fn new() -> Self {
-        let serial = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("xfm-pane-network-{}-{serial}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let path = path.join("sample.png");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.png");
         DynamicImage::new_rgba8(5, 6)
             .write_to(&mut File::create_new(&path).unwrap(), ImageFormat::Png)
             .unwrap();
         Self {
+            _root: root,
             path,
             locations: AtomicUsize::new(0),
             queried: AtomicUsize::new(0),
@@ -197,13 +192,6 @@ impl Share {
             },
             metadata,
         }
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        fs::remove_file(&self.path).unwrap();
-        fs::remove_dir(self.path.parent().unwrap()).unwrap();
     }
 }
 

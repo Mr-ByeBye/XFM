@@ -38,6 +38,9 @@ impl Drop for WindowsMenus {
 }
 
 impl WindowsMenus {
+    pub(crate) fn showing(&self) -> bool {
+        self.open.is_some() || self.native.is_some()
+    }
     pub(crate) fn showing_drive_menu(&self) -> bool {
         self.native.is_some() || self.open.as_ref().is_some_and(|popup| popup.drive)
     }

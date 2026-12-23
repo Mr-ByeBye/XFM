@@ -101,6 +101,26 @@ impl Preview {
         }
     }
 
+    // 收起会读取并释放当前预览实体, 等键盘事件结束后再操作, 防止关闭已切换的新内容
+    pub(super) fn close_photo_pane(&self, win: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner.clone();
+        let viewer = cx.weak_entity();
+        let serial = self.serial;
+        win.defer(cx, move |w, cx| {
+            let _ = owner.update(cx, |ws, cx| {
+                if ws.toolbar_settings.preview_pane.visible
+                    && viewer.upgrade().is_some_and(|v| {
+                        ws.pane_preview_item(cx).is_some_and(|current| {
+                            std::ptr::eq(current, v.read(cx)) && current.serial == serial
+                        })
+                    })
+                {
+                    ws.toggle_preview_pane(w, cx);
+                }
+            });
+        });
+    }
+
     // 拖选正文或点击 PDF 后才接收键盘操作. 不在主窗绑定独立预览的关闭键.
     pub(super) fn pane_key(
         &mut self,
@@ -134,7 +154,11 @@ impl Preview {
         }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        if key == "escape" && mods == Default::default() {
+        if key == "space" && mods == Default::default() && xfm_preview::is_image(&self.entry) {
+            if !event.is_held {
+                self.close_photo_pane(win, cx);
+            }
+        } else if key == "escape" && mods == Default::default() {
             self.return_to_list(win, cx);
         } else if key == "c"
             && (mods.control || (cfg!(target_os = "macos") && mods.platform))

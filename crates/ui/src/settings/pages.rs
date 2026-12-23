@@ -347,45 +347,30 @@ impl Settings {
                     xfm_core::tr("关闭时隐藏到菜单栏"),
                 )
             };
-            let rows = rows
-                .child(setting_row(
-                    icon_label,
-                    xfm_core::tr("单击恢复窗口, 右键可退出 XFM"),
-                    p,
-                    Switch::new("tray-icon")
-                        .small()
-                        .checked(tray)
-                        .on_click(cx.listener(|this, value, window, cx| {
-                            this.apply(Change::TrayIcon(*value), window, cx)
-                        })),
-                ))
-                .child(divider(p))
-                .child(child_setting(
-                    close_label,
-                    xfm_core::tr("关闭图标后, 关闭窗口将退出"),
-                    p,
-                    Switch::new("close-to-tray")
-                        .small()
-                        .checked(tray && close)
-                        .disabled(!tray)
-                        .on_click(cx.listener(|this, value, window, cx| {
-                            this.apply(Change::CloseToTray(*value), window, cx)
-                        })),
-                ));
-            #[cfg(windows)]
-            let rows = rows.child(divider(p)).child(child_setting(
-                xfm_core::tr("启动后最小化到系统托盘"),
-                xfm_core::tr("仅登录自启时生效, 需开启托盘图标"),
+            rows.child(setting_row(
+                icon_label,
+                xfm_core::tr("单击恢复窗口, 右键可退出 XFM"),
                 p,
-                Switch::new("login-tray")
+                Switch::new("tray-icon")
                     .small()
-                    .checked(tray && prefs.view.external.start_hidden)
-                    .disabled(!tray)
-                    .on_click(cx.listener(|this, v, w, cx| {
-                        this.edit_external(w, cx, |o| o.start_hidden = *v)
+                    .checked(tray)
+                    .on_click(cx.listener(|this, value, window, cx| {
+                        this.apply(Change::TrayIcon(*value), window, cx)
                     })),
-            ));
-            rows
+            ))
+            .child(divider(p))
+            .child(child_setting(
+                close_label,
+                xfm_core::tr("关闭图标后, 关闭窗口将退出"),
+                p,
+                Switch::new("close-to-tray")
+                    .small()
+                    .checked(tray && close)
+                    .disabled(!tray)
+                    .on_click(cx.listener(|this, value, window, cx| {
+                        this.apply(Change::CloseToTray(*value), window, cx)
+                    })),
+            ))
         })
     }
     pub(super) fn page_link(&self, page: Category, cx: &Context<Self>) -> Div {
@@ -422,7 +407,8 @@ impl Settings {
                         })),
                 ))
                 .child(divider(p))
-            .child(self.tree_defaults(main,p,cx))
+            .when(cfg!(windows),|r|r.child(self.view_switch(xfm_core::tr("此电脑独占显示"),xfm_core::tr("双栏时占满文件区域, 离开后恢复原布局"),visibility::OptionKey::ComputerExclusive,main.desktop.view.computer_exclusive,p,cx)).child(divider(p)))
+.child(self.tree_defaults(main,p,cx))
             .child(divider(p))
                 .child(setting_row(
                     xfm_core::tr("主目录"),
@@ -694,6 +680,17 @@ impl Settings {
                                     .child(if cfg!(windows) {xfm_core::tr("适用于 Delete 键, 工具栏和右键菜单\n永久删除和快速删除都会跳过回收站, 执行前需要确认")} else {xfm_core::tr("适用于 Command + Delete, 工具栏和右键菜单\n永久删除和快速删除都会跳过废纸篓, 执行前需要确认")}),
                             );
                         let rows = rows.child(group).child(divider(p));
+                        let rows = rows.child(setting_row(
+                            xfm_core::tr("永久删除确认键"),
+                            xfm_core::tr("适用于永久删除和快速删除, Esc 取消"),
+                            p,
+                            RadioGroup::horizontal("permanent-confirm-key")
+                                .children([xfm_core::tr("空格"), xfm_core::tr("回车")])
+                                .selected_index(Some(usize::from(owner.read(cx).desktop.delete_with_enter)))
+                                .on_click(cx.listener(|this, index, w, cx| {
+                                    this.apply(Change::DeleteWithEnter(*index == 1), w, cx);
+                                })),
+                        )).child(divider(p));
                         let rows = rows.child(setting_row(
                             xfm_core::tr("移动前确认"),
                             xfm_core::tr(if cfg!(windows) {"关闭后本窗口发起的移动直接排队, 同名冲突仍会提示"} else {"关闭后本窗口发起的移动直接排队, 外部剪切和同名冲突仍会提示"}),

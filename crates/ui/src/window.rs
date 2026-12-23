@@ -348,6 +348,9 @@ pub fn new_root(
             probe::start(root, window, cx);
         }
         this.sync_tray(window, cx);
+        if !measure && this.session_writer.is_some() && this.desktop.view.check_updates {
+            this.check_update(true, cx);
+        }
         #[cfg(windows)]
         this.receive_files(window, cx);
         #[cfg(windows)]
@@ -688,6 +691,8 @@ pub struct Workspace {
     pub(crate) quick_look: crate::preview::quick_look::QuickLook,
     preview_pane: preview_pane::PaneState,
     pub(crate) preview_handle: Option<gpui::WindowHandle<Root>>,
+    pub(crate) update: crate::settings::update::State,
+    pub(crate) update_dismissed: bool,
     pub(crate) settings: Option<gpui::WindowHandle<Root>>,
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
@@ -985,6 +990,8 @@ impl Workspace {
 
             photo_engines: Default::default(),
             thumbnails,
+            update: Default::default(),
+            update_dismissed: false,
             settings: None,
             popup_windows,
             dialog_offsets: crate::operations::dialog_drag::install(dialog_offsets, window, cx),
@@ -1808,7 +1815,7 @@ impl Workspace {
         let view = &self.desktop.view;
         let vertical = view.vertical_tabs;
         let right = match view.tab_sides[id.index()] {
-            xfm_core::TabSide::Auto => self.dual && !self.stacked && id == PaneId::Right,
+            xfm_core::TabSide::Auto => self.dual_visible() && !self.stacked && id == PaneId::Right,
             xfm_core::TabSide::Left => false,
             xfm_core::TabSide::Right => true,
         };
@@ -2061,13 +2068,56 @@ impl Workspace {
             })
     }
 }
+impl Workspace {
+    pub(crate) fn dual_visible(&self) -> bool {
+        if !self.dual {
+            return false;
+        }
+        let tab = self.pane(self.active).tab();
+        if tab.analysis.is_some() {
+            return true;
+        }
+        #[cfg(windows)]
+        if tab.device().is_some() {
+            return true;
+        }
+        !exclusive_page(
+            tab.path(),
+            self.desktop.dashboard.enabled && self.desktop.dashboard.exclusive,
+            self.desktop.view.computer_exclusive,
+        )
+    }
+}
+fn exclusive_page(path: &std::path::Path, home: bool, computer: bool) -> bool {
+    (home && xfm_core::is_dashboard(path)) || (computer && xfm_core::is_computer(path))
+}
+#[test]
+fn exclusive_layout_follows_only_the_selected_page() {
+    use std::path::Path;
+    let home = Path::new(xfm_core::DASHBOARD);
+    assert!(exclusive_page(home, true, false));
+    assert!(!exclusive_page(home, false, true));
+    assert!(!exclusive_page(Path::new(xfm_core::NETWORK), true, true));
+    assert!(!exclusive_page(Path::new("folder"), true, true));
+    #[cfg(windows)]
+    {
+        let pc = Path::new(xfm_core::COMPUTER);
+        assert!(exclusive_page(pc, false, true));
+        assert!(!exclusive_page(pc, true, false));
+    }
+}
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dual = self.dual_visible();
+        if !dual {
+            self.list_bounds[self.active.other().index()].set(None);
+            self.stack_bounds.set(None);
+        }
         #[cfg(windows)]
         self.update_taskbar_progress(window, cx);
         if !self.privacy.active() {
             self.sync_columns(self.active, cx);
-            if self.dual {
+            if dual {
                 self.sync_columns(self.active.other(), cx)
             }
         }
@@ -2127,7 +2177,7 @@ impl Render for Workspace {
         let height = f32::from(window.viewport_size().height - toolbar_height) - 70.;
         let mut dock = self.tools.geometry(
             &self.toolbar_settings,
-            self.dual,
+            dual,
             self.stacked,
             content_width,
             height,
@@ -2140,20 +2190,16 @@ impl Render for Workspace {
                 self.toolbar_settings.preview_pane,
                 dock.center,
                 height,
-                self.dual && !self.stacked && !full,
-                self.dual && self.stacked && !full,
+                dual && !self.stacked && !full,
+                dual && self.stacked && !full,
                 self.sidebar_visible && self.sidebar_right(),
                 dock.slots.map(|slot| !full && slot.is_some()),
             );
             let (width, height) = frame.remaining(content_width, height);
             dock_width = width;
-            dock = self.tools.geometry(
-                &self.toolbar_settings,
-                self.dual,
-                self.stacked,
-                width,
-                height,
-            );
+            dock = self
+                .tools
+                .geometry(&self.toolbar_settings, dual, self.stacked, width, height);
             Some(frame)
         } else {
             if !self.zip_pane_pending(cx) {
@@ -2162,7 +2208,7 @@ impl Render for Workspace {
             None
         };
         let room = dock.center.clamp(0., content_width);
-        let [left, right] = split::widths(room, self.dual && !self.stacked, self.split);
+        let [left, right] = split::widths(room, dual && !self.stacked, self.split);
         self.sync_photos(
             [
                 self.tab_widths(PaneId::Left, left).2,
@@ -2179,7 +2225,7 @@ impl Render for Workspace {
         if self.tools.visible && self.tools.maximized {
             self.list_bounds[0].set(None);
             self.list_bounds[1].set(None);
-        } else if self.dual && self.stacked {
+        } else if dual && self.stacked {
             let bounds = self.stack_bounds.clone();
             files = files.child(
                 div()
@@ -2220,7 +2266,7 @@ impl Render for Workspace {
                         .mt(-theme::DIVIDER * 0.5),
                     ),
             );
-        } else if self.dual {
+        } else if dual {
             files = files
                 .relative()
                 .child(self.panel(PaneId::Left, left, window, cx))
@@ -2655,6 +2701,7 @@ impl Render for Workspace {
                     .text_color(p.muted)
                     .text_size(theme::SMALL_TEXT)
                     .children(self.privacy_footer(cx))
+                    .children(self.update_notice(cx))
                     .when(!self.desktop.view.hide_collection, |d| {
                         d.child(self.collection_button(cx))
                     })

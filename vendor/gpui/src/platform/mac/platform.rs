@@ -711,11 +711,23 @@ impl Platform for MacPlatform {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths_in(None, options)
+    }
+
+    fn prompt_for_paths_in(
+        &self,
+        directory: Option<PathBuf>,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
                 unsafe {
                     let panel = NSOpenPanel::openPanel(nil);
+                    if let Some(path) = directory.as_deref().and_then(Path::to_str) {
+                        let url = NSURL::fileURLWithPath_isDirectory_(nil, ns_string(path), true.to_objc());
+                        let _: () = msg_send![panel, setDirectoryURL: url];
+                    }
                     panel.setCanChooseDirectories_(options.directories.to_objc());
                     panel.setCanChooseFiles_(options.files.to_objc());
                     panel.setAllowsMultipleSelection_(options.multiple.to_objc());

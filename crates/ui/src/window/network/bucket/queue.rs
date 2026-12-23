@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::{WindowExt, dialog::DialogButtonProps};
 use object::{
     Change,
-    batch::{Kind, Meter, Plan},
+    batch::{Kind, Meter, Plan, SftpUploadCheck},
 };
 use std::time::Instant;
 
@@ -524,6 +524,23 @@ impl Workspace {
                         }
                         ws.refresh_dirty_bucket(id, cx);
                     }
+                }
+                if let Err(e) = &result
+                    && let Some(state) = e
+                        .get_ref()
+                        .and_then(|v| v.downcast_ref::<SftpUploadCheck>())
+                {
+                    let note = tr(match state {
+                        SftpUploadCheck::MetadataMatched => {
+                            "SSH 退出异常, 远端目标类型和大小一致, 未校验内容, 请勿重复上传"
+                        }
+                        SftpUploadCheck::Unconfirmed => {
+                            "SSH 退出异常, 上传结果不确定, 请核对远端文件后再操作"
+                        }
+                    });
+                    ws.show_file_error(format!("{} | {note}", label(op)), cx);
+                    cx.notify();
+                    return;
                 }
                 match result {
                     Ok(None) => ws

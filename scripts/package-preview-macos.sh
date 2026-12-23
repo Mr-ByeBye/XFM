@@ -98,6 +98,9 @@ cmp "$mount/安装说明.txt" "packaging/macos/安装说明.txt"
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 hdiutil detach "$mount" -quiet
 trap - EXIT
+if [[ "$arch" == arm64 ]]; then
+    XFM_TEST_DMG="$dmg" rustup run "$toolchain" cargo test -p xfm-filesystem --lib --locked --target "$target" packaged_mac_update -- --ignored
+fi
 printf 'Mounted image verified: XFM.app, Applications, installation guide\n'
 printf 'Disk image: %s\n' "$dmg"
 printf 'XFM_PREVIEW_BEGIN %s %s %s %s\n' "$tag" "$arch" "$(stat -f %z "$dmg")" "$(shasum -a 256 "$dmg" | cut -d' ' -f1)"

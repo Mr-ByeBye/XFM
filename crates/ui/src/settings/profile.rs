@@ -83,8 +83,11 @@ impl Settings {
             && !self.integration.busy
             && !self.pending_drafts(&main.desktop.backup, cx)
             && !matches!(
-                self.update,
-                update::State::Downloading | update::State::Confirm(_) | update::State::Scheduled
+                main.update,
+                update::State::Checking
+                    | update::State::Downloading
+                    | update::State::Confirm(_)
+                    | update::State::Scheduled
             )
             && !main.collection_busy()
             && !main.has_active_console()

@@ -4,7 +4,7 @@ use crate::{icons::icon, theme::Palette};
 use gpui::{ClickEvent, FontWeight, Render, uniform_list};
 use gpui_component::{
     Selectable,
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     tooltip::Tooltip,
 };
 use std::ops::Range;
@@ -336,7 +336,7 @@ impl Batch {
                     .text_color(p.muted)
                     .min_w_0()
                     .truncate()
-                    .child(xfm_core::tr("拖动排序, 双击新名称单独编辑")),
+                    .child(xfm_core::tr("拖入追加, 拖动排序, 双击新名称编辑")),
             );
         let head = line()
             .bg(p.header)
@@ -368,8 +368,13 @@ impl Batch {
                         let path = this.paths.get(i)?;
                         let original = path.file_name()?.to_string_lossy().into_owned();
                         let row = this.plan.as_ref().and_then(|plan| plan.rows().get(i));
-                        let name = row.map(|r| r.name.clone()).unwrap_or_default();
                         let excluded = this.selection.excluded.contains(&i);
+                        let name = if excluded {
+                            "-".into()
+                        } else {
+                            row.map(|r| r.name.clone()).unwrap_or_default()
+                        };
+                        let owner = cx.weak_entity();
                         let (color, status) = if excluded {
                             (p.muted, xfm_core::tr("已跳过"))
                         } else if let Some(r) = row {
@@ -405,9 +410,34 @@ impl Batch {
                                 .w_full()
                                 .h(theme::MENU)
                                 .px(theme::INSET)
-                                .bg(if idx % 2 == 0 { p.canvas } else { p.alternate })
-                                .hover(move |d| d.bg(p.hover))
-                                .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                                        this.list_focus.focus(w);
+                                        this.picks.select(
+                                            i,
+                                            e.modifiers.control || e.modifiers.platform,
+                                            e.modifiers.shift,
+                                            &this.visible,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .bg(if this.picks.rows.contains(&i) {
+                                    p.selected
+                                } else if idx % 2 == 0 {
+                                    p.canvas
+                                } else {
+                                    p.alternate
+                                })
+                                .when(!this.picks.rows.contains(&i), |d| {
+                                    d.hover(move |d| d.bg(p.hover))
+                                })
+                                .when(this.menu.is_none(), |d| {
+                                    d.tooltip(move |w, cx| {
+                                        Tooltip::new(tooltip.clone()).build(w, cx)
+                                    })
+                                })
                                 .child(Checkbox::new(("check", i)).checked(!excluded).on_click(
                                     cx.listener(move |this, v: &bool, _, cx| {
                                         if *v {
@@ -441,12 +471,44 @@ impl Batch {
                                         order.insert(b, item);
                                         this.schedule(cx)
                                     }
-                                })),
+                                }))
+                                .context_menu(move |menu, w, cx| {
+                                    let popup = cx.entity();
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.menu = Some(cx.subscribe(
+                                            &popup,
+                                            |this, _, _: &gpui::DismissEvent, cx| {
+                                                this.menu = None;
+                                                cx.notify();
+                                            },
+                                        ));
+                                        cx.notify();
+                                        if !this.picks.rows.contains(&i) {
+                                            this.picks.select(i, false, false, &this.visible);
+                                            cx.notify();
+                                        }
+                                        this.list_focus.focus(w);
+                                    });
+                                    use ListAction::*;
+                                    [Toggle, Remove, Up, Down, All, Files, Folders, Clear]
+                                        .into_iter()
+                                        .fold(menu, |menu, cmd| {
+                                            let weak = owner.clone();
+                                            menu.item(PopupMenuItem::new(cmd.label()).on_click(
+                                                move |_, w, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.action(cmd, w, cx)
+                                                    });
+                                                },
+                                            ))
+                                        })
+                                }),
                         )
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(self.scroll.clone())
         .flex_1()
         .min_h_0()
         .w_full();
@@ -457,11 +519,22 @@ impl Batch {
             .min_h_0()
             .child(filters)
             .child(head)
-            .child(list)
+            .child(
+                div()
+                    .id("batch-items")
+                    .track_focus(&self.list_focus)
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .flex_1()
+                    .child(list),
+            )
     }
 }
 impl Render for Batch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        self.drop_ready.set(self.editable(window, cx));
         let p = Palette::new(gpui_component::Theme::global(cx).is_dark());
         let root = div()
             .size_full()
@@ -558,6 +631,29 @@ impl Render for Batch {
                     )),
             )
             .child(cell().text_color(p.muted).child(self.location.clone()));
+        let mut top = top;
+        use ListAction::*;
+        for (id, cmd) in [
+            ("add-files", Files),
+            ("add-folders", Folders),
+            ("remove-rows", Remove),
+            ("clear-rows", Clear),
+            ("move-up", Up),
+            ("move-down", Down),
+        ] {
+            let disabled = match cmd {
+                Remove | Up | Down => self.picks.rows.is_empty(),
+                Clear => total == 0,
+                _ => false,
+            };
+            top = top.child(
+                button(id, cmd.label())
+                    .ghost()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, w, cx| this.action(cmd, w, cx))),
+            );
+        }
+        let root = root.capture_key_down(cx.listener(Self::key));
         let body = div()
             .flex()
             .flex_1()
@@ -575,7 +671,9 @@ impl Render for Batch {
         let count = self.plan.as_ref().map_or(0, |p| p.count());
         let errors = self.plan.as_ref().map_or(0, |p| p.errors());
         let status = self.message.clone().unwrap_or_else(|| {
-            if self.snapshot.is_none() {
+            if total == 0 {
+                xfm_core::tr("添加文件或文件夹, 也可以直接拖入").into()
+            } else if self.snapshot.is_none() {
                 xfm_core::tr("正在读取原项目").into()
             } else if self.plan.is_none() {
                 xfm_core::tr("正在检查新名称").into()
@@ -630,6 +728,13 @@ impl Render for Batch {
                     .disabled(count == 0 || errors > 0)
                     .on_click(cx.listener(|this, _, w, cx| this.execute(w, cx))),
             );
+        #[cfg(target_os = "macos")]
+        let body = body.id("batch-file-drop").on_drop(cx.listener(
+            |this, files: &gpui::ExternalPaths, w, cx| {
+                cx.stop_propagation();
+                this.append(files.paths().to_vec(), w, cx);
+            },
+        ));
         root.child(top)
             .child(body)
             .child(footer)

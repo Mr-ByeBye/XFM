@@ -32,6 +32,7 @@ pub struct HomePath(#[serde(with = "native_path")] pub PathBuf);
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct DashboardPreferences {
+    pub exclusive: bool,
     pub enabled: bool,
     pub order: Vec<HomeSection>,
     pub hidden: Vec<HomeSection>,
@@ -48,6 +49,7 @@ pub struct DashboardPreferences {
 impl Default for DashboardPreferences {
     fn default() -> Self {
         Self {
+            exclusive: false,
             enabled: true,
             order: HomeSection::ALL.to_vec(),
             hidden: vec![],

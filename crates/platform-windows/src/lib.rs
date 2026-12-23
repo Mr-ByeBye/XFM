@@ -3,6 +3,7 @@
 mod bucket_key;
 mod cloud;
 mod network;
+mod picker;
 use std::{
     ffi::OsString,
     fs::Metadata,
@@ -642,6 +643,26 @@ impl Platform for Windows {
     }
     fn disable_native_file_drop(&self, handle: std::num::NonZeroIsize) -> io::Result<()> {
         window::disable_native_file_drop(handle).map_err(io::Error::other)
+    }
+
+    fn cursor_over_window(&self, handle: std::num::NonZeroIsize) -> bool {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint},
+        };
+        let mut pos = POINT::default();
+        // 窗口所属 UI 线程只比较命中句柄, 不访问其他窗口数据
+        unsafe {
+            GetCursorPos(&mut pos).is_ok() && WindowFromPoint(pos) == HWND(handle.get() as *mut _)
+        }
+    }
+    fn pick_paths(
+        &self,
+        owner: std::num::NonZeroIsize,
+        start: Option<&Path>,
+        folders: bool,
+    ) -> io::Result<Vec<PathBuf>> {
+        picker::open(HWND(owner.get() as *mut _), start, folders).map_err(io::Error::other)
     }
 
     fn receive_files(

@@ -12,6 +12,9 @@ pub(super) enum OptionKey {
     #[cfg(windows)]
     Multiple,
     RestoreWindows,
+    ComputerExclusive,
+    CheckUpdates,
+    AutoInstall,
     RememberFiles,
     Lines,
     AddressNewTab,
@@ -60,6 +63,25 @@ impl OptionKey {
                         .as_micros() as u64;
                 }
                 opts.restore_windows = checked;
+            }
+            Self::ComputerExclusive => opts.computer_exclusive = checked,
+            Self::CheckUpdates => {
+                opts.check_updates = checked;
+                if !checked {
+                    opts.auto_install = false;
+                    #[cfg(target_os = "macos")]
+                    update::cancel_mac(workspace, cx);
+                    if matches!(workspace.update, update::State::Available(_)) {
+                        workspace.update = update::State::Ready;
+                    }
+                }
+            }
+            Self::AutoInstall => {
+                opts.auto_install = checked && opts.check_updates;
+                #[cfg(target_os = "macos")]
+                if !checked {
+                    update::cancel_mac(workspace, cx);
+                }
             }
             Self::RememberFiles => opts.remember_files = checked,
             Self::Lines => opts.hide_lines = !checked,

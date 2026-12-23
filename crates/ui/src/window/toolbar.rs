@@ -832,7 +832,7 @@ impl Workspace {
                 .selected(self.linked_browsing())
                 .on_click(cx.listener(|this, _, _, cx| this.link_browse(cx))),
             "single" | "dual" | "stacked" => b
-                .selected(if !self.dual {
+                .selected(if !self.dual_visible() {
                     id == "single"
                 } else if self.stacked {
                     id == "stacked"

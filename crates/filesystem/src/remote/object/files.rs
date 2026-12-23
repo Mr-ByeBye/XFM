@@ -24,6 +24,9 @@ pub(in crate::remote) trait Session {
         p: &Progress,
     ) -> io::Result<()>;
     fn put(&mut self, key: &str, file: File, size: u64, p: &Progress) -> io::Result<()>;
+    fn check_uploaded(&mut self, _key: &str, _size: Option<u64>, _p: &Progress) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn mkdir(&mut self, key: &str, p: &Progress) -> io::Result<()>;
     fn rename(&mut self, key: &str, to: &str, version: &str, p: &Progress) -> io::Result<()>;
     fn remove(&mut self, key: &str, version: &str, p: &Progress) -> io::Result<()>;

@@ -854,7 +854,12 @@ impl Workspace {
                     mode,
                     parent,
                     summary,
-                    (paths.len(), cloud, removable),
+                    delete_dialog::Options {
+                        count: paths.len(),
+                        cloud,
+                        removable,
+                        enter: this.desktop.delete_with_enter,
+                    },
                     window,
                     cx,
                 );

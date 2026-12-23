@@ -1123,6 +1123,16 @@ impl App {
         self.platform.prompt_for_paths(options)
     }
 
+    /// Opens the Mac file picker at the supplied directory.
+    #[cfg(target_os = "macos")]
+    pub fn prompt_for_paths_in(
+        &self,
+        directory: Option<PathBuf>,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.platform.prompt_for_paths_in(directory, options)
+    }
+
     /// Displays a platform modal for selecting a new path where a file can be saved.
     ///
     /// The provided directory will be used to set the initial location.

@@ -22,12 +22,16 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 
-// 弹窗可能在鼠标没有移动时打开, 已排队的路径提示不能盖住凭据输入框.
+// 在渲染时检查, 右键或更多菜单打开前已排队的提示也必须隐藏
 struct HomeTip(gpui::AnyView);
 
 impl gpui::Render for HomeTip {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().when(!w.has_active_dialog(cx), |d| d.child(self.0.clone()))
+        let blocked = w.has_active_dialog(cx)
+            || w.context_stack()
+                .iter()
+                .any(|context| context.contains("PopupMenu"));
+        div().when(!blocked, |d| d.child(self.0.clone()))
     }
 }
 

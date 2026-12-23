@@ -100,6 +100,15 @@ impl<W: Write, R: Read> Session for Ssh<'_, W, R> {
         self.verify(key, tag, p)?;
         Ok(())
     }
+    fn check_uploaded(&mut self, key: &str, size: Option<u64>, p: &Progress) -> io::Result<()> {
+        let path = self.path(key, p)?;
+        let (bytes, mode, _) = self.stat(&path)?;
+        match size {
+            None if mode == 0o040000 => Ok(()),
+            Some(_) if mode == 0o100000 && bytes == size => Ok(()),
+            _ => Err(invalid()),
+        }
+    }
     fn mkdir(&mut self, key: &str, p: &Progress) -> io::Result<()> {
         let mut b = field(self.absent(key, p)?.as_bytes());
         b.extend(0u32.to_be_bytes());
@@ -196,6 +205,42 @@ mod tests {
     }
     fn root() -> Location {
         Location::parse("sftp://localhost/", "", String::new()).unwrap()
+    }
+    #[test]
+    fn upload_recheck_only_stats_exact_files_and_folders() {
+        let loc = root();
+        for (reply, expected, ok) in [
+            (stat(0o100000), Some(3), true),
+            (stat(0o100000), Some(0), false),
+            (stat(0o100000), None, false),
+            (stat(0o040000), None, true),
+            (stat(0o040000), Some(3), false),
+            (stat(0o120000), Some(3), false),
+            (status(2), Some(3), false),
+            (status(3), None, false),
+        ] {
+            let mut s = fixture(&loc, &[reply]);
+            let key = if expected.is_none() {
+                "target/"
+            } else {
+                "target"
+            };
+            assert_eq!(
+                s.check_uploaded(key, expected, &Progress::default())
+                    .is_ok(),
+                ok
+            );
+            // SSH_FXP_LSTAT, 一次只读查询, 不允许重放 PUT 或 RENAME
+            assert_eq!(s.c.input[4], 7);
+            assert_eq!(s.c.serial, 4);
+        }
+        let mut s = fixture(&loc, &[stat(0o120000)]);
+        let p = Progress::default();
+        assert!(s.check_uploaded("dir/target", Some(3), &p).is_err());
+        assert_eq!(s.c.serial, 4);
+        p.cancel();
+        assert!(s.check_uploaded("target", Some(3), &p).is_err());
+        assert_eq!(s.c.serial, 4);
     }
     #[test]
     fn lists_root_and_rejects_parent_link() {

@@ -13,6 +13,7 @@ use std::{
 };
 mod execute;
 mod native;
+pub use native::SftpUploadCheck;
 mod preflight;
 mod scan;
 pub(super) use scan::flat;
@@ -316,7 +317,7 @@ impl Plan {
         m.counters.found.store(this.count(), Ordering::Relaxed);
         m.counters.size.store(this.size(), Ordering::Relaxed);
         if c.is_files() {
-            return c.with_files(&m.signal, |s| this.apply_files(s, m));
+            return this.execute_files(m);
         }
         run(Some(&c), &m.signal, async {
             let client = Client::new(&c)?;

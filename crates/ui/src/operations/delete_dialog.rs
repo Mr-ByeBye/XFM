@@ -4,8 +4,15 @@ use std::{cell::Cell, rc::Rc};
 use xfm_core::{DeleteMode, tr};
 use xfm_filesystem::DeletePlan;
 
-fn confirm_key(key: &str, held: bool, plain: bool) -> bool {
-    key == "space" && !held && plain
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub count: usize,
+    pub cloud: bool,
+    pub removable: bool,
+    pub enter: bool,
+}
+fn confirm_key(key: &str, enter: bool, held: bool, plain: bool) -> bool {
+    !held && plain && key == if enter { "enter" } else { "space" }
 }
 
 pub(super) fn open(
@@ -13,10 +20,16 @@ pub(super) fn open(
     mode: DeleteMode,
     parent: PathBuf,
     summary: String,
-    (count, cloud, removable): (usize, bool, bool),
+    options: Options,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let Options {
+        count,
+        cloud,
+        removable,
+        enter,
+    } = options;
     let view = cx.weak_entity();
     let focus = cx.focus_handle();
     let initial = focus.clone();
@@ -24,6 +37,7 @@ pub(super) fn open(
         xfm_core::i18n::render("{} ({} 项)", &[mode.label().to_string(), count.to_string()]);
     let fast = mode == DeleteMode::Fast;
     let recycle = mode == DeleteMode::Recycle;
+    let enter = enter && !recycle;
     let (key, width, height) = if fast {
         ("fast-delete", 440., 264.)
     } else {
@@ -53,7 +67,7 @@ pub(super) fn open(
         let p = theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
         let submit = confirm.clone();
         let click = confirm.clone();
-        // 只在此对话框持有焦点时接收独立按下的空格. 复用已核验的删除计划
+        // 只在此对话框持有焦点时接收独立按下的确认键. 复用已核验的删除计划
         let header = div()
             .id("delete-title")
             .track_focus(&focus)
@@ -62,13 +76,14 @@ pub(super) fn open(
                 if !window.is_window_active() || !window.has_active_dialog(cx) {
                     return;
                 }
-                if key == "escape" || key == "space" {
+                if matches!(key.as_str(), "escape" | "space") || (!recycle && key == "enter") {
                     cx.stop_propagation();
                     window.prevent_default();
                     if key == "escape" {
                         window.close_dialog(cx);
                     } else if confirm_key(
                         key,
+                        enter,
                         e.is_held,
                         e.keystroke.modifiers == Default::default(),
                     ) {
@@ -78,18 +93,19 @@ pub(super) fn open(
                 }
             })
             .child(title.clone());
-        let label = if fast {
-            tr("快速永久删除 (空格)").to_owned()
+        let action = if fast {
+            tr("快速永久删除")
         } else {
-            format!("{} ({})", mode.label(), tr("空格"))
+            mode.label()
         };
+        let label = format!("{} ({})", action, tr(if enter { "回车" } else { "空格" }));
         let buttons = DialogButtonProps::default()
             .ok_text(label)
             .cancel_text(tr("取消 (Esc)"));
         let dialog = position
             .place(dialog, window, header, px(width), px(height))
             .confirm()
-            // 仅回收站沿用组件的 Enter 确认, 永久删除仍需明确点击或单按空格.
+            // 仅回收站沿用组件的 Enter 确认, 永久删除仅接受明确点击或指定确认键.
             .keyboard(recycle)
             .button_props(if recycle {
                 buttons
@@ -133,7 +149,10 @@ pub(super) fn open(
                                                 DeleteMode::Permanent,
                                                 parent.clone(),
                                                 summary.clone(),
-                                                (count, cloud, false),
+                                                Options {
+                                                    removable: false,
+                                                    ..options
+                                                },
                                                 w,
                                                 cx,
                                             );
@@ -174,10 +193,13 @@ pub(super) fn open(
 mod tests {
     use super::*;
     #[test]
-    fn delete_only_accepts_fresh_unmodified_space() {
-        assert!(confirm_key("space", false, true));
-        assert!(!confirm_key("space", true, true));
-        assert!(!confirm_key("space", false, false));
-        assert!(!confirm_key("enter", false, true));
+    fn permanent_delete_only_accepts_one_fresh_unmodified_key() {
+        for (enter, expected, other) in [(false, "space", "enter"), (true, "enter", "space")] {
+            assert!(confirm_key(expected, enter, false, true));
+            assert!(!confirm_key(expected, enter, true, true));
+            assert!(!confirm_key(expected, enter, false, false));
+            assert!(!confirm_key(other, enter, false, true));
+            assert!(!confirm_key("escape", enter, false, true));
+        }
     }
 }

@@ -134,7 +134,7 @@ impl Workspace {
                 (available
                     && !self.tools.maximized
                     && self.operations.can_transfer()
-                    && (self.dual || id == self.active)
+                    && (self.dual_visible() || id == self.active)
                     && (tab.listing.is_some() || tab.device().is_some() || self.accepts_upload(id))
                     && tab.preview.is_none()
                     && tab.navigation.pending().is_none())
@@ -732,7 +732,7 @@ impl Workspace {
         }
         if drag.source.pane == PaneId::Results
             && let Some(target) = [PaneId::Left, PaneId::Right].into_iter().find(|id| {
-                (self.dual || self.active == *id)
+                (self.dual_visible() || self.active == *id)
                     && self.list_bounds[id.index()]
                         .get()
                         .is_some_and(|b| b.contains(&cursor))
@@ -776,6 +776,12 @@ impl Workspace {
             && cursor.x < viewport.width
             && cursor.y < viewport.height
         {
+            // 批量窗口可覆盖在主窗口客户区上方, 不必先把指针移出主窗口
+            #[cfg(windows)]
+            if !self.over_batch(cx) {
+                return;
+            }
+            #[cfg(not(windows))]
             return;
         }
         let Some(drag) = &mut self.file_drag else {
@@ -1228,7 +1234,7 @@ impl Workspace {
         }
         for id in [drag.source.pane, drag.target.pane] {
             if id != PaneId::Results
-                && (self.dual || id == self.active)
+                && (self.dual_visible() || id == self.active)
                 && self.pane(id).tab().columns_active()
                 && let Some(target) = self
                     .pane(id)
@@ -1252,7 +1258,7 @@ impl Workspace {
             .into_iter()
             .find(|&id| {
                 id != PaneId::Results
-                    && (self.dual || id == self.active)
+                    && (self.dual_visible() || id == self.active)
                     && self.list_bounds[id.index()].get().is_some_and(|b| {
                         b.contains(&cursor) && (!cfg!(windows) || cursor.x < b.right() - px(12.))
                     })
@@ -1290,7 +1296,7 @@ impl Workspace {
             || self.file_drag.is_some()
             || !self.operations.can_transfer()
             || window.has_active_dialog(cx)
-            || (!self.dual && pane != self.active)
+            || (!self.dual_visible() && pane != self.active)
             || self.pane(pane).tab().id != tab
             || self.drag_location(pane).is_none()
         {
@@ -1363,13 +1369,13 @@ impl Workspace {
         cursor: Point<Pixels>,
     ) -> Option<(String, String)> {
         if self.tools.maximized
-            || (!self.dual && drag.source.pane != PaneId::Results)
+            || (!self.dual_visible() && drag.source.pane != PaneId::Results)
             || self.drag_location(drag.source.pane)? != drag.source
         {
             return None;
         }
         let pane = drag.target.pane;
-        if self.tab_location(pane) != drag.target || (!self.dual && self.active != pane) {
+        if self.tab_location(pane) != drag.target || (!self.dual_visible() && self.active != pane) {
             return None;
         }
         let page = self.pane(pane).tab().device()?;

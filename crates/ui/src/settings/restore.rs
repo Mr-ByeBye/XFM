@@ -35,6 +35,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
                 d.shortcuts
                     .retain(|id, _| !crate::commands::views::is_view(id));
             }
+            v.computer_exclusive = source.computer_exclusive;
             v.tab_close = source.tab_close;
             v.vertical_tabs = source.vertical_tabs;
             v.tab_sides = source.tab_sides;
@@ -82,6 +83,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             d.direct_folder = defaults.direct_folder;
             d.separate_extension = defaults.separate_extension;
             d.delete_mode = defaults.delete_mode;
+            d.delete_with_enter = defaults.delete_with_enter;
             d.zip_save_mode = defaults.zip_save_mode;
             d.verify_copy = defaults.verify_copy;
             d.transfer_notifications = defaults.transfer_notifications;
@@ -121,7 +123,10 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             }
             d.view_keys = defaults.view_keys;
         }
-        Category::Dashboard => d.dashboard.reset_layout(),
+        Category::Dashboard => {
+            d.dashboard.exclusive = false;
+            d.dashboard.reset_layout()
+        }
         Category::Backup => d.backup = defaults.backup,
         // 索引需要调用 Workspace 的切换逻辑,不能提前改偏好.
         Category::Search | Category::Toolbar | Category::About => {}

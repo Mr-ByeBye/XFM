@@ -10,6 +10,7 @@ pub(super) enum Edit {
     Move(HomeSection, isize),
     Limit(HomeSection, usize),
     Remember(bool),
+    Exclusive(bool),
 }
 impl Edit {
     pub(super) fn apply(self, h: &mut DashboardPreferences) {
@@ -25,6 +26,7 @@ impl Edit {
             Self::Move(s, delta) => h.move_section(s, delta),
             Self::Limit(s, n) => h.limits[s as usize] = n,
 
+            Self::Exclusive(v) => h.exclusive = v,
             Self::Remember(v) => {
                 h.remember_dirs = v;
                 if !v {
@@ -56,17 +58,31 @@ impl Settings {
     ) -> Div {
         let h = &main.desktop.dashboard;
         let page = div().child(self.section(Group::HomeMain, p, cx, || {
-            setting_row(
-                tr("启用首页"),
-                tr("关闭后隐藏入口, 已打开的首页切换到主目录, 保留布局和固定项"),
-                p,
-                Switch::new("enable-dashboard")
-                    .small()
-                    .checked(h.enabled)
-                    .on_click(cx.listener(|this, v, w, cx| {
-                        this.apply(Change::DashboardEnabled(*v), w, cx)
-                    })),
-            )
+            div()
+                .child(setting_row(
+                    tr("启用首页"),
+                    tr("关闭后隐藏入口, 已打开的首页切换到主目录, 保留布局和固定项"),
+                    p,
+                    Switch::new("enable-dashboard")
+                        .small()
+                        .checked(h.enabled)
+                        .on_click(cx.listener(|this, v, w, cx| {
+                            this.apply(Change::DashboardEnabled(*v), w, cx)
+                        })),
+                ))
+                .child(divider(p))
+                .child(child_setting(
+                    tr("首页独占显示"),
+                    tr("双栏时占满文件区域, 离开后恢复原布局"),
+                    p,
+                    Switch::new("dashboard-exclusive")
+                        .small()
+                        .checked(h.exclusive)
+                        .disabled(!h.enabled)
+                        .on_click(cx.listener(|this, v, w, cx| {
+                            this.apply(Change::Dashboard(Edit::Exclusive(*v)), w, cx)
+                        })),
+                ))
         }));
         if !h.enabled {
             return page.when(!self.nav.shows(Group::HomeMain), |d| {

@@ -295,6 +295,39 @@ fn property_window() -> Option<HWND> {
     found
 }
 
+// 独立宿主只执行一次已授权的 Shell 命令. 某些扩展 (例如图片旋转) 即使指定
+// NOASYNC 仍会在 InvokeCommand 返回后继续写文件. 引用计数必须活到最后一次 Release
+static SHELL_REFS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(super) fn invoke_with_refs(invoke: impl FnOnce() -> Result<()>) -> Result<()> {
+    use windows::Win32::UI::Shell::{SHCreateThreadRef, SHSetInstanceExplorer, SHSetThreadRef};
+    // 仅在菜单进程主 STA 安装. 局部 COM 引用持有到撤销两个注册之后
+    unsafe {
+        let mut reference = None;
+        SHCreateThreadRef(SHELL_REFS.as_ptr(), &mut reference)?;
+        SHSetThreadRef(reference.as_ref())?;
+        SHSetInstanceExplorer(reference.as_ref());
+        let result = invoke();
+        SHSetInstanceExplorer(None);
+        let cleared = SHSetThreadRef(None);
+        result.and(cleared)
+    }
+}
+
+fn wait_for_shell_refs() -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    if SHELL_REFS.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    // 仅已获授权的宿主等待, 主窗口仍可操作. 不因超时中断正在写文件的命令
+    wait_with_messages(|| {
+        while SHELL_REFS.load(Ordering::Acquire) != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        Ok(())
+    })
+}
+
 fn wait_for_properties(labels: Vec<String>) -> io::Result<()> {
     use std::time::{Duration, Instant};
     // 等待期间 STA 继续处理 COM 和窗口消息. 只限制等待创建的时间,
@@ -345,7 +378,10 @@ fn run(request: Request) -> io::Result<bool> {
             priority: request.priority,
             pins: &request.pins,
         },
-    )?;
+    );
+    // 菜单对象先释放, 避免等待扩展自己持有的引用. 即使命令报错也不截断已启动的工作
+    wait_for_shell_refs()?;
+    let action = action?;
     if matches!(action, ShellMenuAction::Properties) {
         wait_for_properties(catalog::observed())?;
         return Ok(false);

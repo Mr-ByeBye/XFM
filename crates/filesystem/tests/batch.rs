@@ -352,3 +352,87 @@ fn batch_preview_timing() {
         println!("preview {:?}", start.elapsed());
     }
 }
+
+#[test]
+fn editing_list_does_not_adopt_a_replacement_file() {
+    let d = tempdir().unwrap();
+    let c = TaskControl::default();
+    let a = d.path().join("a");
+    let b = d.path().join("b");
+    fs::write(&a, "original").unwrap();
+    let first = BatchSnapshot::capture(&Host, vec![a.clone()], &c).unwrap();
+    fs::rename(&a, d.path().join("old")).unwrap();
+    fs::write(&a, "replacement").unwrap();
+    fs::write(&b, "appended").unwrap();
+    let next = Arc::new(
+        BatchSnapshot::rebuild(&Host, vec![a.clone(), b.clone()], &c, Some(&first)).unwrap(),
+    );
+    let rule = Rule {
+        mode: Mode::List,
+        protect: false,
+        ..Default::default()
+    };
+    let plan = next
+        .preview(
+            &Host,
+            &rule,
+            "third\nfourth",
+            &BatchSelection::default(),
+            &c,
+        )
+        .unwrap();
+    assert!(plan.execute(&Host, &c).is_err());
+    assert_eq!(fs::read_to_string(a).unwrap(), "replacement");
+    assert_eq!(fs::read_to_string(b).unwrap(), "appended");
+}
+
+#[test]
+fn edited_list_renames_files_and_folder_across_directories_without_numbering_exclusions() {
+    let d = tempdir().unwrap();
+    let c = TaskControl::default();
+    let a = d.path().join("a.jpg");
+    let b = d.path().join("b.jpg");
+    let folder = d.path().join("folder");
+    let other = d.path().join("other");
+    let image = other.join("a.jpg");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(folder.join("keep.txt"), "child").unwrap();
+    for path in [&a, &b, &image] {
+        fs::write(path, "picture").unwrap();
+    }
+    let first = BatchSnapshot::capture(&Host, vec![a.clone(), b.clone()], &c).unwrap();
+    let next = Arc::new(
+        BatchSnapshot::rebuild(
+            &Host,
+            vec![a.clone(), b.clone(), folder, image],
+            &c,
+            Some(&first),
+        )
+        .unwrap(),
+    );
+    let selection = BatchSelection {
+        order: vec![3, 1, 0, 2],
+        excluded: [1].into(),
+        ..Default::default()
+    };
+    let plan = next
+        .preview(
+            &Host,
+            &Rule {
+                mode: Mode::Template,
+                template: "{n:3}".into(),
+                ..Default::default()
+            },
+            "",
+            &selection,
+            &c,
+        )
+        .unwrap();
+    assert_eq!(plan.count(), 3);
+    assert_eq!(plan.execute(&Host, &c).unwrap(), 3);
+    assert!(other.join("001.jpg").exists());
+    assert!(b.exists());
+    assert!(d.path().join("002.jpg").exists());
+    assert!(d.path().join("003/keep.txt").exists());
+}

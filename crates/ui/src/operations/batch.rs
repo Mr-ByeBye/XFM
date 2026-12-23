@@ -1,13 +1,25 @@
+mod items;
 mod view;
 use super::*;
 use gpui::{AnyWindowHandle, App, Task, TitlebarOptions, WeakEntity, WindowOptions, size};
 use gpui_component::Root;
+use items::{ListAction, Picks};
 use std::sync::Arc;
 use xfm_core::rename::{Case, Mode, Preset, Rule};
 use xfm_filesystem::{BatchPlan, BatchSelection, BatchSnapshot, BatchSort, TaskControl};
 use xfm_platform::Platform;
 
 impl Workspace {
+    #[cfg(windows)]
+    pub(crate) fn over_batch(&self, cx: &App) -> bool {
+        self.operations
+            .batch
+            .and_then(|h| h.read(cx).ok())
+            .and_then(|root| root.view().clone().downcast::<Batch>().ok())
+            .and_then(|view| view.read(cx).handle)
+            .is_some_and(|handle| self.browser.platform.cursor_over_window(handle))
+    }
+
     pub(super) fn open_batch(
         &mut self,
         paths: Vec<PathBuf>,
@@ -17,6 +29,8 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
+        #[cfg(windows)]
+        let main_handle = crate::title_bar::native_handle(window);
         let owner = cx.weak_entity();
         let parent = window.window_handle();
         cx.defer(move |cx| {
@@ -24,8 +38,27 @@ impl Workspace {
             if main.read(cx).privacy.active() {
                 return;
             }
-            if let Some(h) = main.read(cx).operations.batch
-                && h.update(cx, |_, w, _| w.activate_window()).is_ok()
+            #[cfg(windows)]
+            let main_platform = main.read(cx).browser.platform.clone();
+            let existing = main.read(cx).operations.batch;
+            let mut paths = paths;
+            if let Some(h) = existing
+                && h.update(cx, |root, w, cx| {
+                    if let Ok(view) = root.view().clone().downcast::<Batch>() {
+                        let pending = std::mem::take(&mut paths);
+                        w.defer(cx, move |w, cx| {
+                            view.update(cx, |this, cx| this.append(pending, w, cx))
+                        });
+                        #[cfg(windows)]
+                        if let (Some(main), Some(target)) =
+                            (main_handle, crate::title_bar::native_handle(w))
+                        {
+                            main_platform.present_settings(main, target);
+                        }
+                    }
+                    w.activate_window()
+                })
+                .is_ok()
             {
                 return;
             }
@@ -48,6 +81,12 @@ impl Workspace {
             let result = cx.open_window(options, move |window, cx| {
                 #[cfg(windows)]
                 crate::file_drag::setup_window(window, platform.as_ref());
+                #[cfg(windows)]
+                if let (Some(main), Some(target)) =
+                    (main_handle, crate::title_bar::native_handle(window))
+                {
+                    platform.present_settings(main, target);
+                }
                 let view = cx.new(|cx| {
                     let mut subscriptions = vec![crate::session::track_child(
                         "batch",
@@ -56,6 +95,7 @@ impl Workspace {
                         window,
                         cx,
                     )];
+                    subscriptions.push(items::append_shortcut(owner.clone(), parent, cx));
                     let preset_search = cx.new(|cx| {
                         InputState::new(window, cx).placeholder(xfm_core::tr("搜索预设"))
                     });
@@ -89,14 +129,18 @@ impl Workspace {
                             input
                         })
                         .collect();
-                    let dir = paths.first().and_then(|p| p.parent());
-                    let location = if paths.iter().all(|p| p.parent() == dir) {
-                        dir.map(|d| d.display().to_string()).unwrap_or_default()
-                    } else {
-                        xfm_core::tr("多个目录, 悬停查看完整路径").into()
-                    };
                     Batch {
-                        location,
+                        location: items::location(&paths),
+                        start: paths.first().and_then(|p| p.parent()).map(Path::to_owned),
+                        scroll: Default::default(),
+                        menu: None,
+                        picks: Picks::default(),
+                        list_focus: cx.focus_handle(),
+                        previous: None,
+                        #[cfg(windows)]
+                        drop_ready: Default::default(),
+                        #[cfg(windows)]
+                        handle: crate::title_bar::native_handle(window),
                         owner,
                         parent,
                         platform,
@@ -128,6 +172,8 @@ impl Workspace {
                     weak.upgrade().is_none_or(|v| !v.read(cx).running)
                 });
                 view.update(cx, |this, cx| {
+                    #[cfg(windows)]
+                    this.receive(window, cx);
                     this.load(Rule::default(), None, window, cx);
                     this.capture(cx);
                 });
@@ -187,6 +233,16 @@ struct Batch {
     platform: Arc<dyn Platform>,
     paths: Arc<Vec<PathBuf>>,
     location: String,
+    start: Option<PathBuf>,
+    scroll: gpui::UniformListScrollHandle,
+    menu: Option<Subscription>,
+    picks: Picks,
+    list_focus: gpui::FocusHandle,
+    previous: Option<Arc<BatchSnapshot>>,
+    #[cfg(windows)]
+    handle: Option<std::num::NonZeroIsize>,
+    #[cfg(windows)]
+    drop_ready: std::rc::Rc<std::cell::Cell<bool>>,
     presets: Vec<Preset>,
     preset_search: Entity<InputState>,
     active: Option<String>,
@@ -287,6 +343,21 @@ impl Batch {
         Ok(rule)
     }
     fn capture(&mut self, cx: &mut Context<Self>) {
+        self.control.cancel();
+        self.control = Arc::default();
+        self.task = None;
+        self.plan = None;
+        self.message = None;
+        if self.snapshot.is_some() {
+            self.previous = self.snapshot.take();
+        }
+        self.refilter();
+        cx.notify();
+        if self.paths.is_empty() {
+            self.previous = None;
+            return;
+        }
+        let previous = self.previous.clone();
         let paths = self.paths.clone();
         let platform = self.platform.clone();
         let control = self.control.clone();
@@ -294,12 +365,14 @@ impl Batch {
             let ops = platform
                 .file_ops()
                 .ok_or(xfm_core::tr("无法读取文件系统"))?;
-            BatchSnapshot::capture(ops, paths.as_ref().clone(), &control).map_err(|e| e.to_string())
+            BatchSnapshot::rebuild(ops, paths.as_ref().clone(), &control, previous.as_deref())
+                .map_err(|e| e.to_string())
         });
         self.task = Some(cx.spawn(async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| match result {
                 Ok(snapshot) => {
+                    this.previous = None;
                     this.snapshot = Some(Arc::new(snapshot));
                     this.schedule(cx);
                 }
@@ -361,6 +434,9 @@ impl Batch {
         }));
     }
     fn sort_rows(&mut self, how: BatchSort, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
@@ -394,7 +470,10 @@ impl Batch {
                     Filter::Errors => p.rows()[i].issue.is_some(),
                 })
             })
-            .collect()
+            .collect();
+        if self.filter != Filter::All {
+            self.picks.restrict(&self.visible);
+        }
     }
     fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self
