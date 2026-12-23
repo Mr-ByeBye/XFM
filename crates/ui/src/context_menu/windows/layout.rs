@@ -154,6 +154,42 @@ fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row
     }
 }
 
+fn drive_rows(hidden: &HashSet<String>, filtered: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (id, action, icon) in [
+        ("open", Action::Open, "folder"),
+        ("tab", Action::Path(PathCommand::OpenTab), "plus"),
+        ("other", Action::Path(PathCommand::OpenOther), "dual"),
+        ("analyze-space", Action::AnalyzeSpace, "disk"),
+    ] {
+        let label = title(id);
+        if allowed(hidden, &label) {
+            let mut row = Row::new(label, action);
+            row.icon = icon;
+            row.access = access::builtin(id);
+            rows.push(row);
+        }
+    }
+    if filtered {
+        let mut row = Row::new(tr("已启用扩展过滤"), Action::DriveHealth);
+        row.icon = "menu-warning";
+        rows.push(row);
+    }
+    access::assign(&mut rows, &[]);
+    if !rows.is_empty() {
+        rows.push(Row::separator());
+    }
+    rows
+}
+
+fn drive_shell_command(verb: &str) -> bool {
+    // 系统提供复制, 属性和磁盘专用命令. 不把磁盘根当作普通文件执行修改操作
+    !matches!(
+        verb,
+        "open" | "opennewtab" | "cut" | "delete" | "permanentdelete" | "rename"
+    )
+}
+
 impl Popup {
     pub(super) fn prepare(&mut self, ws: &Workspace) {
         let hit = self.hit.as_ref();
@@ -171,6 +207,51 @@ impl Popup {
         } else {
             ws.hidden_native_menu_items.iter().map(|s| key(s)).collect()
         };
+        if self.drive {
+            self.root = drive_rows(
+                &hidden,
+                !ws.menu_health.drive_filters(self.extended).is_empty(),
+            );
+            let root = &self.paths[0];
+            let info = ws
+                .browser
+                .drives
+                .rows
+                .iter()
+                .find(|(path, _)| path == root)
+                .and_then(|(_, info)| info.as_ref());
+            let volumes = &ws.browser.volumes;
+            self.eject_token = volumes
+                .usb
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| info.and_then(|i| i.usb.clone()));
+            let unlock = volumes
+                .unlock
+                .get(root)
+                .copied()
+                .or_else(|| info.map(|i| i.unlock))
+                .unwrap_or_default();
+            if unlock != xfm_platform::UnlockHint::None {
+                let label = if unlock == xfm_platform::UnlockHint::Locked {
+                    "使用 BitLocker 解锁..."
+                } else {
+                    "尝试使用 BitLocker 解锁..."
+                };
+                self.root
+                    .insert(0, Row::new(tr(label), Action::UnlockDrive));
+            }
+            if self.eject_token.is_some() {
+                self.root.insert(
+                    self.root.len().saturating_sub(1),
+                    Row::new(tr("安全弹出 USB 设备"), Action::EjectDrive),
+                );
+            }
+            self.inline_start = Some(self.root.len());
+            self.root
+                .push(Row::disabled(tr("正在读取 Windows 菜单...")));
+            return;
+        }
         let catalog = shortcuts::catalog();
         for id in order(&ws.menu_order) {
             if id == "|" {
@@ -372,6 +453,21 @@ impl Popup {
             row.access = access::native(&i.label);
             row.enabled = i.enabled;
             row.verb = i.verb;
+            if self.drive {
+                if parent != 0
+                    || (drive_shell_command(&row.verb)
+                        && !(self.eject_token.is_some() && row.verb == "eject"))
+                {
+                    row.icon = match row.verb.as_str() {
+                        "copy" => "copy",
+                        "copyaspath" => "link",
+                        "properties" => "info",
+                        _ => row.icon,
+                    };
+                    rows.push(row);
+                }
+                continue;
+            }
             if parent == 0
                 && matches!(
                     row.verb.as_str(),
@@ -435,6 +531,34 @@ impl Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drives_keep_shell_commands_and_never_use_file_background_actions() {
+        let rows = drive_rows(&HashSet::new(), true);
+        assert!(matches!(rows[0].action, Action::Open));
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r.action, Action::DriveHealth) && r.icon == "menu-warning")
+        );
+        assert!(
+            !drive_rows(&HashSet::new(), false)
+                .iter()
+                .any(|r| matches!(r.action, Action::DriveHealth))
+        );
+        for verb in ["copy", "properties", "copyaspath", "format", "eject", ""] {
+            assert!(drive_shell_command(verb));
+        }
+        for verb in [
+            "open",
+            "opennewtab",
+            "cut",
+            "delete",
+            "permanentdelete",
+            "rename",
+        ] {
+            assert!(!drive_shell_command(verb));
+        }
+    }
+
     #[test]
     fn matching_uses_current_identifiers_and_leaves_ambiguous_rows_alone() {
         let mut a = Row::disabled("Bandizip");

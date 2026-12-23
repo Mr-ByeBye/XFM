@@ -70,7 +70,7 @@ impl Settings {
                 current.clear_close,
             ),
         ] {
-            view = view.child(divider(p)).child(setting_row(
+            view = view.child(divider(p)).child(child_setting(
                 tr(label),
                 tr(note),
                 p,
@@ -142,7 +142,7 @@ impl Settings {
                 });
             view = view
                 .child(divider(p))
-                .child(setting_row(tr(label), tr(note), p, button));
+                .child(child_setting(tr(label), tr(note), p, button));
         }
         view
     }

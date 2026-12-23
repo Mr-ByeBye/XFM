@@ -1,6 +1,10 @@
 use crate::theme;
 use gpui::{Pixels, px};
 
+#[cfg(any(target_os = "macos", test))]
+mod swipe;
+#[cfg(target_os = "macos")]
+pub(crate) use swipe::HistorySwipe;
 mod zoom;
 pub(crate) use zoom::ZoomWheel;
 
@@ -27,6 +31,17 @@ impl Display {
     }
     pub fn stacked(self) -> bool {
         matches!(self.preset(), Self::Medium | Self::Large | Self::Thumbnails)
+    }
+    pub fn spaced(self) -> bool {
+        self.stacked() || matches!(self.preset(), Self::Tiles | Self::Small)
+    }
+
+    pub fn cell_inset(self) -> gpui::Point<Pixels> {
+        if self.spaced() {
+            gpui::point(px(4.), px(2.))
+        } else {
+            gpui::point(px(0.), px(0.))
+        }
     }
     pub fn icon_size(self) -> f32 {
         match self {

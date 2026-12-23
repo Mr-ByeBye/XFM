@@ -323,3 +323,95 @@ fn submit(
     }
     true
 }
+
+pub(super) fn folder_name<'a>(
+    base: &str,
+    names: impl Iterator<Item = &'a std::ffi::OsStr>,
+) -> OsString {
+    let mut used = std::collections::HashSet::new();
+    for name in names.filter_map(std::ffi::OsStr::to_str) {
+        let Some(prefix) = name.get(..base.len()) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(base) {
+            continue;
+        }
+        let tail = &name[base.len()..];
+        if tail.is_empty() {
+            used.insert(1usize);
+        } else if let Some(n) = tail
+            .strip_prefix(" (")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            used.insert(n);
+        }
+    }
+    let mut n = 1;
+    while used.contains(&n) {
+        n += 1;
+    }
+    if n == 1 {
+        base.into()
+    } else {
+        format!("{base} ({n})").into()
+    }
+}
+
+impl Workspace {
+    // 仅在创建完成并刷新原标签后进入编辑, 不跟随其他面板的监听刷新
+    pub(crate) fn rename_new_folder(
+        &mut self,
+        pane: PaneId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.operations.running.is_some()
+            || self
+                .operations
+                .new_folder
+                .as_ref()
+                .is_none_or(|t| t.0 != pane)
+        {
+            return;
+        }
+        let Some((_, id, path)) = self.operations.new_folder.take() else {
+            return;
+        };
+        if self.active != pane || self.operations.edit.is_some() || w.has_active_dialog(cx) {
+            return;
+        }
+        let tab = self.panes[pane.index()].tab_mut();
+        if tab.id != id
+            || path.parent() != Some(tab.path())
+            || tab.error.is_some()
+            || tab.search.active()
+            || !tab.select_revealed(path.clone())
+        {
+            return;
+        }
+        if let Some(entry) = tab
+            .listing
+            .as_ref()
+            .and_then(|l| l.entry(l.row_for(&path)?))
+            .cloned()
+            && entry.kind == Kind::Directory
+            && !entry.symlink
+        {
+            self.start_inline_rename(pane, entry, w, cx);
+        }
+    }
+}
+#[test]
+fn folder_name_reuses_gaps_without_matching_unrelated_names() {
+    use std::ffi::OsStr;
+    let names = ["New Folder (3)", "NEW FOLDER", "文件", "New Folder (4)"];
+    assert_eq!(
+        folder_name("New Folder", names.into_iter().map(OsStr::new)),
+        "New Folder (2)"
+    );
+    assert_eq!(
+        folder_name("新建文件夹", names.into_iter().map(OsStr::new)),
+        "新建文件夹"
+    );
+}

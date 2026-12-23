@@ -31,6 +31,7 @@ mod console;
 mod context_menu;
 mod drag;
 mod file_ops;
+mod finder;
 mod icons;
 mod image_io;
 mod incoming;
@@ -195,7 +196,15 @@ impl Platform for Mac {
             }
             xfm_platform::MacWindowAction::Pin(pin) => return caption::pin(&window, pin),
             xfm_platform::MacWindowAction::Hide => window.orderOut(None),
-            xfm_platform::MacWindowAction::IsVisible => return window.isVisible(),
+            xfm_platform::MacWindowAction::IsVisible => {
+                return window.isVisible() && !window.isMiniaturized();
+            }
+            xfm_platform::MacWindowAction::RestoreFromDock => {
+                if window.isMiniaturized() {
+                    window.deminiaturize(None);
+                }
+                window.makeKeyAndOrderFront(None);
+            }
         }
         true
     }
@@ -382,6 +391,30 @@ impl Platform for Mac {
         self.shortcut_target(path)
             .map(|dest| vec![("目标", dest)])
             .unwrap_or_default()
+    }
+    fn mac_finder_tags(&self, path: &Path) -> Option<(Vec<String>, Option<u32>)> {
+        finder::tags(path)
+    }
+    fn mac_drop_modifiers(&self) -> Option<(bool, bool)> {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags as Flags};
+        MainThreadMarker::new()?;
+        let flags = NSEvent::modifierFlags_class();
+        Some((
+            flags.contains(Flags::Command),
+            flags.contains(Flags::Option),
+        ))
+    }
+
+    fn mac_announce(&self, message: &str, urgent: bool) {
+        finder::announce(message, urgent)
+    }
+    unsafe fn mac_share(
+        &self,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+        paths: &[PathBuf],
+    ) -> io::Result<()> {
+        // 调用方保证当前 AppKit 视图仍有效
+        unsafe { finder::share(view, paths) }
     }
     fn mac_reveal(&self, paths: &[PathBuf]) -> io::Result<()> {
         run_open(Command::new("/usr/bin/open").arg("-R").args(paths))

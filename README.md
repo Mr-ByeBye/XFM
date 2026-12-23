@@ -21,6 +21,8 @@ On Windows, extract the ZIP to a writable folder and run `XFM.exe`. On macOS, op
 
 XFM follows your system language by default. Switch instantly between English, Simplified Chinese, Traditional Chinese and Japanese in **Settings > Appearance**.
 
+The Windows ZIP includes `XFM.exe`, `LICENSE.txt`, `GPUI-LICENSE.txt` and `ThirdParty.txt` in the `XFM` folder. The text files contain license and attribution information and are not required to run XFM.
+
 Check for updates in **Settings > About XFM**. XFM verifies the download against GitHub's SHA-256. On Windows, confirm to install at next launch. On Mac, quit XFM and replace the app from the verified DMG.
 
 ![Dark theme with outline icons](docs/screenshots/dark.png)

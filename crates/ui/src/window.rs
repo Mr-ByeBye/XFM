@@ -97,6 +97,14 @@ fn main_view(root: &Root, cx: &App) -> Option<Entity<Workspace>> {
 
 // 设置窗口同样以 Root 为根视图, 退出和从 Dock 恢复都需要定位文件管理窗口
 fn main_window(cx: &App) -> Option<gpui::WindowHandle<Root>> {
+    #[cfg(target_os = "macos")]
+    if let Some(handle) = cx.active_window().and_then(|w| w.downcast::<Root>())
+        && handle
+            .read(cx)
+            .is_ok_and(|root| main_view(root, cx).is_some())
+    {
+        return Some(handle);
+    }
     cx.windows()
         .into_iter()
         .filter_map(|w| w.downcast::<Root>())
@@ -117,12 +125,14 @@ pub fn reopen(cx: &mut App) {
         let _ = handle.update(cx, |_root, window, cx| {
             // 设置窗口等辅助窗口也会让 AppKit 报告有可见窗口, 只检查主窗口
             #[cfg(target_os = "macos")]
-            if let Ok(view) = _root.view().clone().downcast::<Workspace>()
-                && view
-                    .read(cx)
-                    .mac_window_action(window, xfm_platform::MacWindowAction::IsVisible)
-            {
-                return;
+            if let Ok(view) = _root.view().clone().downcast::<Workspace>() {
+                let ws = view.read(cx);
+                if ws.mac_window_action(window, xfm_platform::MacWindowAction::IsVisible)
+                    && window.is_window_active()
+                {
+                    return;
+                }
+                ws.mac_window_action(window, xfm_platform::MacWindowAction::RestoreFromDock);
             }
             #[cfg(all(target_os = "macos", feature = "perf-probe"))]
             if std::env::var_os("XFM_DOCK_PROBE").is_some() {
@@ -190,6 +200,8 @@ pub(crate) fn set_application_menus(cx: &App, station: bool) {
                 MenuItem::action(xfm_core::tr("剪切"), CutItems),
                 MenuItem::action(xfm_core::tr(operations::COPY_FILES_LABEL), CopyItems),
                 MenuItem::action(xfm_core::tr("粘贴到当前目录"), PasteItems),
+                #[cfg(target_os = "macos")]
+                MenuItem::action(xfm_core::tr("移动剪贴板中的文件到这里"), PasteMoveItems),
                 MenuItem::action(xfm_core::tr("加入文件驿站"), AddToCollection),
                 MenuItem::action(xfm_core::tr("删除..."), DeleteSelected),
                 MenuItem::separator(),
@@ -236,6 +248,7 @@ pub(crate) fn set_application_menus(cx: &App, station: bool) {
                         MenuItem::action(xfm_core::tr("竖向"), VerticalTabs),
                     ],
                 }),
+                MenuItem::action(xfm_core::tr("新建工作区"), NewWorkspace),
                 MenuItem::action(xfm_core::tr("工作区..."), ManageWorkspaces),
                 MenuItem::action(xfm_core::tr("显示 / 隐藏侧边栏"), ToggleSidebar),
                 MenuItem::action(xfm_core::tr("显示 / 隐藏预览窗格"), TogglePreviewPane),
@@ -1526,6 +1539,13 @@ impl Workspace {
         }
         let mode = crate::list_input::selection_mode(event.modifiers());
         tab.selection.select(listing.paths(), index, mode);
+        #[cfg(target_os = "macos")]
+        {
+            self.announce_selection(id);
+            if event.modifiers() == Default::default() {
+                self.follow_quick_look(window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2423,6 +2443,9 @@ impl Render for Workspace {
                 this.remember(window);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &NewWorkspace, window, cx| {
+                this.new_workspace(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ManageWorkspaces, window, cx| {
                 this.manage_workspaces(window, cx);
             }))
@@ -2570,6 +2593,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CopyOtherPane, window, cx| {
                 this.file_command(this.file_target(), FileCommand::CopyOther, None, window, cx)
             }));
+        #[cfg(target_os = "macos")]
+        let root = root.on_action(cx.listener(|this, _: &PasteMoveItems, w, cx| {
+            let id = this.file_target();
+            if !this.station_focused(w) && this.can_paste_move(id) {
+                let parent = this.pane(id).tab().path().to_owned();
+                this.paste_mac_files(id, parent, true, w, cx);
+            }
+        }));
         let root = root
             .on_action(cx.listener(|this, _: &CutItems, w, cx| {
                 this.file_command(this.file_target(), FileCommand::Cut, None, w, cx)

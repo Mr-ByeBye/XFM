@@ -25,9 +25,9 @@ impl Workspace {
 
 #[derive(Default)]
 pub(crate) struct Volumes {
-    usb: HashMap<PathBuf, Option<String>>,
+    pub(crate) usb: HashMap<PathBuf, Option<String>>,
     #[cfg(windows)]
-    unlock: HashMap<PathBuf, xfm_platform::UnlockHint>,
+    pub(crate) unlock: HashMap<PathBuf, xfm_platform::UnlockHint>,
     values: HashMap<PathBuf, xfm_platform::VolumeSpace>,
     started: Option<std::time::Instant>,
     running: HashSet<PathBuf>,
@@ -252,9 +252,41 @@ fn capacity_row(
     let used = space.total.saturating_sub(space.available) as f64 / space.total.max(1) as f64;
     let low = used >= 0.9;
     let color = if low { p.error } else { p.accent };
-    let inside = opts.capacity_inside;
+    let inline = opts.drive_one_line
+        && !compact
+        && width
+            >= if opts.capacity_total == Some(true) && !opts.capacity_percent {
+                174.
+            } else {
+                156.
+            };
+    let inside = opts.capacity_inside || inline;
     let wide = !compact && width >= 198.;
-    let caption = capacity_text(space.available, space.total, wide, opts);
+    let total = opts.capacity_total.unwrap_or(wide);
+    let mut caption = capacity_text(space.available, space.total, total, opts);
+    let available_width = width
+        - if inline {
+            82.
+        } else if wide {
+            53.
+        } else {
+            28.
+        };
+    if total && caption.contains('/') && caption.len() as f32 * 6. > available_width {
+        // 窄栏优先合并重复单位, 不截断数值
+        if let Some((left, right)) = caption.split_once(" / ")
+            && let Some((number, unit)) = left.rsplit_once(' ')
+            && right.rsplit_once(' ').is_some_and(|(_, u)| u == unit)
+        {
+            caption = format!("{number}/{right}");
+        }
+        if caption.len() as f32 * 6. > available_width {
+            caption = caption.replace(' ', "");
+        }
+        if caption.len() as f32 * 5.5 > available_width && opts.capacity_total != Some(true) {
+            caption = capacity_text(space.available, space.total, false, opts);
+        }
+    }
     let meter = div()
         .relative()
         .w_full()
@@ -275,7 +307,11 @@ fn capacity_row(
     // 数字相对于整条居中, 不跟随已用比例和进场动画偏移
     let label = div()
         .font(theme::numeric_font())
-        .text_size(theme::SMALL_TEXT)
+        .text_size(if caption.len() as f32 * 6. > available_width {
+            px(10.)
+        } else {
+            theme::SMALL_TEXT
+        })
         .whitespace_nowrap()
         .child(caption);
     let details = if inside {
@@ -298,6 +334,9 @@ fn capacity_row(
             .child(meter)
             .child(label.text_color(if low { p.error } else { p.muted }))
     };
+    if inline {
+        return item.child(details.flex_1().min_w(px(available_width)));
+    }
     item.h_auto()
         .py(px(5.))
         .flex_wrap()
@@ -305,12 +344,16 @@ fn capacity_row(
         .child(details.w_full().when(wide, |details| details.pl(px(25.))))
 }
 
+mod storage;
+pub(crate) use storage::network_mounts;
+
 pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("favorites", "收藏夹"),
     ("common", "常用目录"),
     ("cloud", "云盘"),
     #[cfg(windows)]
     ("portable", "便携设备"),
+    ("network", "网络存储"),
     ("volumes", "磁盘与位置"),
 ];
 
@@ -372,14 +415,32 @@ pub(super) fn resized_station_height(total: gpui::Pixels, from_bottom: gpui::Pix
 }
 
 pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) -> Div {
-    let compact = workspace.desktop.view.compact_drives && width >= 190.;
+    #[cfg(windows)]
+    let allow_tips = !workspace.menus.showing_drive_menu();
+    #[cfg(not(windows))]
+    let allow_tips = true;
+    let opts = &workspace.desktop.view;
+    let compact = opts.compact_drives
+        && width
+            >= if workspace.desktop.show_capacity
+                && opts.capacity_total == Some(true)
+                && !opts.capacity_percent
+            {
+                260.
+            } else {
+                190.
+            };
     let p = workspace.palette;
     let current = workspace.pane(workspace.active).tab().path();
+    let network_group = workspace.desktop.view.network_group_visible();
     let groups = GROUPS
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, (key, _))| {
+            if *key == "network" && !network_group {
+                return false;
+            }
             if *key == "cloud" && workspace.browser.clouds.rows.is_empty() {
                 return false;
             }
@@ -400,15 +461,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 .iter()
                 .enumerate()
                 .filter(|(_, place)| {
-                    if key == "volumes"
-                        && !workspace.sidebar_hidden("cloud")
-                        && workspace
-                            .browser
-                            .clouds
-                            .rows
-                            .iter()
-                            .any(|r| !r.offline && r.path == place.path)
-                    {
+                    if key == "volumes" && storage::visible_cloud(workspace, &place.path) {
                         return false;
                     }
                     (place.kind != PlaceKind::Volume
@@ -464,11 +517,15 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                     };
                     let item = item
                         .id(("navigation", row))
-                        .when(dual || place.kind == PlaceKind::Volume, |item| {
-                            item.tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                            })
-                        })
+                        .when(
+                            allow_tips && (dual || place.kind == PlaceKind::Volume),
+                            |item| {
+                                item.tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                })
+                            },
+                        )
                         .on_click(cx.listener(move |workspace, _, window, cx| {
                             workspace.navigate(workspace.active, location.clone(), window, cx);
                         }));
@@ -496,41 +553,13 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                     } else {
                         #[cfg(windows)]
                         let item = {
-                            let view = cx.weak_entity();
-                            let usb = workspace
-                                .browser
-                                .volumes
-                                .usb
-                                .get(&place.path)
-                                .cloned()
-                                .flatten();
                             let path = place.path.clone();
-                            let may_unlock = if matches!(
-                                place.drive_kind,
-                                Some(
-                                    xfm_platform::DriveKind::Fixed
-                                        | xfm_platform::DriveKind::Removable
-                                )
-                            ) {
-                                workspace
-                                    .browser
-                                    .volumes
-                                    .unlock
-                                    .get(&path)
-                                    .copied()
-                                    .unwrap_or_default()
-                            } else {
-                                Default::default()
-                            };
-                            item.context_menu(move |m, _, _| {
-                                Workspace::drive_menu(
-                                    m,
-                                    view.clone(),
-                                    path.clone(),
-                                    usb.clone(),
-                                    may_unlock,
-                                )
-                            })
+                            item.on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(move |ws, event, w, cx| {
+                                    ws.sidebar_drive_menu(&path, event, w, cx);
+                                }),
+                            )
                             .into_any_element()
                         };
                         #[cfg(target_os = "macos")]
@@ -654,7 +683,13 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                     crate::icons::icon(if collapsed { "chevron" } else { "down" })
                                         .size(px(14.)),
                                 )
-                                .child(div().min_w_0().truncate().child(title))
+                                .child(
+                                    div()
+                                        .id(("sidebar-heading", group))
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(title),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let groups = &mut this.desktop.view.collapsed_sidebar;
                                     if !groups.remove(key) {
@@ -673,18 +708,22 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                 ),
                             )
                         })
-                        .when(key == "volumes", |heading| {
-                            heading.child(
-                                tool(
-                                    "network-locations",
-                                    "database",
-                                    Some(xfm_core::tr("网络位置")),
+                        .when(
+                            (key == "network" || (key == "volumes" && !network_group))
+                                && !workspace.sidebar_hidden("network"),
+                            |heading| {
+                                heading.child(
+                                    tool(
+                                        "network-locations",
+                                        "database",
+                                        Some(xfm_core::tr("网络位置")),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, w, cx| this.sidebar_network_home(w, cx),
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, w, cx| this.network_home(this.active, w, cx),
-                                )),
-                            )
-                        })
+                            },
+                        )
                         .when(show_switch, |heading| {
                             heading.child(capacity_switch(
                                 workspace.desktop.view.capacity_used,
@@ -730,38 +769,50 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                         ),
                 )
                 .when(!collapsed, |rows| {
+                    let rows = rows.when(key == "network", |rows| {
+                        rows.child(storage::render_connections(workspace, cx))
+                    });
                     let rows = rows.when(key == "cloud", |rows| {
-                        rows.children(workspace.browser.clouds.rows.iter().enumerate().map(
-                            |(index, row)| {
-                                let owner = cx.weak_entity();
-                                let item = row.clone();
-                                let edit = item.clone();
-                                let label = if row.offline {
-                                    format!("{} ({})", row.label, xfm_core::tr("不可用"))
-                                } else {
-                                    row.label.clone()
-                                };
-                                let tip = format!(
-                                    "{}\n{}",
-                                    row.path.display(),
-                                    xfm_core::tr("文件更改可能同步到其他设备")
-                                );
-                                location_with_icon(
-                                    workspace.browser.clouds.glyph(row, 16.),
-                                    label,
-                                    current == row.path,
-                                    p,
-                                )
-                                .id(("cloud-root", index))
-                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                .on_click(cx.listener(move |ws, _, w, cx| {
-                                    ws.open_cloud(item.clone(), false, w, cx)
-                                }))
-                                .context_menu(move |menu, _, _| {
-                                    Workspace::cloud_actions(menu, &owner, edit.clone())
-                                })
-                            },
-                        ))
+                        rows.children(
+                            workspace
+                                .browser
+                                .clouds
+                                .rows
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, row)| !workspace.item_hidden("cloud", &row.path))
+                                .map(|(index, row)| {
+                                    let owner = cx.weak_entity();
+                                    let item = row.clone();
+                                    let edit = item.clone();
+                                    let label = if row.offline {
+                                        format!("{} ({})", row.label, xfm_core::tr("不可用"))
+                                    } else {
+                                        row.label.clone()
+                                    };
+                                    let tip = format!(
+                                        "{}\n{}",
+                                        row.path.display(),
+                                        xfm_core::tr("文件更改可能同步到其他设备")
+                                    );
+                                    location_with_icon(
+                                        workspace.browser.clouds.glyph(row, 16.),
+                                        label,
+                                        current == row.path,
+                                        p,
+                                    )
+                                    .id(("cloud-root", index))
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .on_click(cx.listener(move |ws, _, w, cx| {
+                                        ws.open_cloud(item.clone(), false, w, cx)
+                                    }))
+                                    .context_menu(
+                                        move |menu, _, _| {
+                                            Workspace::cloud_actions(menu, &owner, edit.clone())
+                                        },
+                                    )
+                                }),
+                        )
                     });
                     // 优先展示无盘符设备, 避免磁盘较多时入口落到文件驿站的分隔线下方
                     #[cfg(windows)]
@@ -892,34 +943,39 @@ pub(crate) fn portable_label(name: &str, id: &str) -> String {
 fn portable_devices(workspace: &Workspace, cx: &Context<Workspace>) -> Div {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let p = workspace.palette;
-    div()
-        .pb(px(3.))
-        .children(workspace.browser.portable.iter().map(|device| {
-            let name = portable_label(&device.name, &device.id);
-            let tip = format!(
-                "{} - {name}\n{}",
-                xfm_core::tr("便携设备"),
-                xfm_core::tr("在 XFM 中浏览设备")
-            );
-            let id = device.id.clone();
-            // 热插拔会改变行号,按设备区分点击状态,避免误打开接替原位置的设备.
-            let mut key = DefaultHasher::new();
-            id.hash(&mut key);
-            let selected = workspace
-                .pane(workspace.active)
-                .tab()
-                .device()
-                .is_some_and(|page| page.id() == id);
-            location_row("tablet", name, selected, p)
-                .id(("portable-device", key.finish()))
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
-                    if event.click_count() == 1 {
-                        this.open_portable_device(id.clone(), w, cx);
-                    }
-                    cx.stop_propagation();
-                }))
-        }))
+    div().pb(px(3.)).children(
+        workspace
+            .browser
+            .portable
+            .iter()
+            .filter(|device| !workspace.item_hidden("portable", std::path::Path::new(&device.id)))
+            .map(|device| {
+                let name = portable_label(&device.name, &device.id);
+                let tip = format!(
+                    "{} - {name}\n{}",
+                    xfm_core::tr("便携设备"),
+                    xfm_core::tr("在 XFM 中浏览设备")
+                );
+                let id = device.id.clone();
+                // 热插拔会改变行号,按设备区分点击状态,避免误打开接替原位置的设备.
+                let mut key = DefaultHasher::new();
+                id.hash(&mut key);
+                let selected = workspace
+                    .pane(workspace.active)
+                    .tab()
+                    .device()
+                    .is_some_and(|page| page.id() == id);
+                location_row("tablet", name, selected, p)
+                    .id(("portable-device", key.finish()))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                        if event.click_count() == 1 {
+                            this.open_portable_device(id.clone(), w, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+            }),
+    )
 }
 
 #[cfg(target_os = "macos")]

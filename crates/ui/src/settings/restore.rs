@@ -62,8 +62,11 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.ask_collection_format = source.ask_collection_format;
             v.collection_in_tools = source.collection_in_tools;
             v.compact_drives = source.compact_drives;
+            v.drive_one_line = source.drive_one_line;
+            v.capacity_total = source.capacity_total;
             v.capacity_percent = source.capacity_percent;
             v.capacity_inside = source.capacity_inside;
+            v.network_sidebar_group = source.network_sidebar_group;
             v.hidden_sidebar = source.hidden_sidebar;
         }
         Category::Preview => {
@@ -76,6 +79,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.code_line_numbers = source.code_line_numbers;
         }
         Category::Operations => {
+            d.direct_folder = defaults.direct_folder;
             d.separate_extension = defaults.separate_extension;
             d.delete_mode = defaults.delete_mode;
             d.zip_save_mode = defaults.zip_save_mode;

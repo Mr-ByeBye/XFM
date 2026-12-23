@@ -124,7 +124,7 @@ impl Workspace {
             extended: p.extended,
         };
         let (pane, at, hit) = (p.pane, p.at, p.hit.clone());
-        if !self.open_shell_menu(pane, at, hit.as_ref(), req, w, cx) {
+        if !self.open_shell_menu(pane, at, MenuTarget::Listing(hit.as_ref()), req, w, cx) {
             if let Some(p) = self.menus.open.as_mut() {
                 p.finish_priority()
             }

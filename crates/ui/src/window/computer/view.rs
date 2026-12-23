@@ -23,52 +23,20 @@ fn volume_label(info: Option<&DriveInfo>) -> &str {
 }
 
 impl Workspace {
-    pub(crate) fn drive_menu(
-        mut menu: gpui_component::menu::PopupMenu,
-        owner: gpui::WeakEntity<Self>,
-        drive: PathBuf,
-        usb: Option<String>,
-        may_unlock: xfm_platform::UnlockHint,
-    ) -> gpui_component::menu::PopupMenu {
-        use crate::inspector::Tool;
-        if may_unlock != xfm_platform::UnlockHint::None {
-            let owner = owner.clone();
-            let root = drive.clone();
-            menu = menu.item(gpui_component::menu::PopupMenuItem::new(xfm_core::tr(if may_unlock==xfm_platform::UnlockHint::Locked{"使用 BitLocker 解锁..."}else{"尝试使用 BitLocker 解锁..."}))
-                .on_click(move |_, _, cx| {
-                    let _ = owner.update(cx, |ws, cx| {
-                        if ws.privacy.active() { return; }
-                        let platform = ws.browser.platform.clone();
-                        let path = root.clone();
-                        let task = cx.background_spawn(async move { platform.unlock_drive(&path) });
-                        cx.spawn(async move |weak, cx| {
-                            if task.await.is_err() {
-                                let _ = weak.update(cx, |ws,cx| ws.shell_menu_feedback(xfm_core::tr("无法打开 Windows 解锁界面, 请检查驱动器和 BitLocker 支持"), cx));
-                            }
-                        }).detach();
-                    });
-                })).separator();
-        }
-        for (title, tool) in [
-            ("空间分析", Tool::AnalyzeSpace),
-            ("属性", Tool::FileDetails),
-        ] {
-            let owner = owner.clone();
-            let path = drive.clone();
-            menu = menu.item(
-                gpui_component::menu::PopupMenuItem::new(xfm_core::tr(title)).on_click(
-                    move |_, w, cx| {
-                        let _ = owner.update(cx, |ws, cx| {
-                            ws.show_inspector(tool, Some(vec![path.clone()]), w, cx)
-                        });
-                    },
-                ),
-            );
-        }
-        if let Some(token) = usb {
-            menu = menu.separator().item(Self::eject_item(owner, drive, token));
-        }
-        menu
+    pub(crate) fn unlock_menu_drive(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let platform = self.browser.platform.clone();
+        let task = cx.background_spawn(async move { platform.unlock_drive(&path) });
+        cx.spawn(async move |weak, cx| {
+            if task.await.is_err() {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.shell_menu_feedback(
+                        xfm_core::tr("无法打开 Windows 解锁界面, 请检查驱动器和 BitLocker 支持"),
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
     }
     pub(in crate::window) fn drive_list(
         &self,
@@ -144,13 +112,6 @@ impl Workspace {
             for index in row.disks {
                 let (path, info) = &rows[index];
                 let root = path.clone();
-                let eject = info.as_ref().and_then(|i| i.usb.clone());
-                let may_unlock = info
-                    .as_ref()
-                    .filter(|i| matches!(i.kind, DriveKind::Fixed | DriveKind::Removable))
-                    .map(|i| i.unlock)
-                    .unwrap_or_default();
-                let owner = cx.weak_entity();
                 let drive = path.clone();
                 let selected = tab.selected_drive.as_ref() == Some(path);
                 line = line.child(
@@ -187,15 +148,25 @@ impl Workspace {
                             }
                             cx.notify();
                         }))
-                        .context_menu(move |m, _, _| {
-                            Workspace::drive_menu(
-                                m,
-                                owner.clone(),
-                                drive.clone(),
-                                eject.clone(),
-                                may_unlock,
-                            )
-                        }),
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.activate_pane(id, w, cx);
+                                this.pane(id).list_focus.focus(w);
+                                let current = this.panes[id.index()].tab_mut();
+                                current.selected_drive = Some(drive.clone());
+                                current.selected_portable = None;
+                                this.open_drive_menu(
+                                    id,
+                                    event.position,
+                                    event.modifiers.shift,
+                                    w,
+                                    cx,
+                                );
+                                cx.notify();
+                            }),
+                        ),
                 );
             }
             list = list.child(line);
@@ -294,6 +265,14 @@ impl Workspace {
                 .absolute()
                 .size_full(),
             )
+            // ContextMenu 按绘制顺序的逆序接收事件, 先画背景让磁盘有机会拦截右键
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .context_menu(self.display_menu(id, cx)),
+            )
             .child(list)
             .when(self.file_scrollbar, |d| {
                 d.child(
@@ -302,8 +281,7 @@ impl Workspace {
                         .inset_0()
                         .child(Scrollbar::vertical(&scroll).scrollbar_show(ScrollbarShow::Always)),
                 )
-            })
-            .context_menu(self.display_menu(id, cx));
+            });
         let panel_error = self.panel_error(id);
         let status = if let Some(error) = panel_error {
             error.clone()

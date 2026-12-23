@@ -70,76 +70,86 @@ impl Workspace {
         self.remember(w);
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn eject_item(
         owner: gpui::WeakEntity<Self>,
         path: PathBuf,
         token: String,
     ) -> gpui_component::menu::PopupMenuItem {
-        use gpui_component::WindowExt;
         gpui_component::menu::PopupMenuItem::new(xfm_core::tr(if cfg!(windows) {
             "安全弹出 USB 设备"
         } else {
             "安全弹出磁盘"
         }))
         .on_click(move |_, w, cx| {
+            Self::confirm_eject(owner.clone(), path.clone(), token.clone(), w, cx)
+        })
+    }
+
+    pub(crate) fn confirm_eject(
+        owner: gpui::WeakEntity<Self>,
+        path: PathBuf,
+        token: String,
+        w: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        use gpui_component::WindowExt;
+        let drag = crate::operations::dialog_drag::DialogDrag::named("usb-eject", true, cx);
+        w.open_dialog(cx, move |d, win, _| {
             let token = token.clone();
             let path = path.clone();
             let owner = owner.clone();
-            let drag = crate::operations::dialog_drag::DialogDrag::named("usb-eject", true, cx);
-            w.open_dialog(cx, move |d, win, _| {
-                let token = token.clone();
-                let path = path.clone();
-                let owner = owner.clone();
-                drag.standard(
-                    d,
-                    win,
-                    xfm_core::tr(if cfg!(windows) {
-                        "安全弹出 USB 设备"
-                    } else {
-                        "安全弹出磁盘"
-                    }),
-                    460.,
-                    222.,
-                )
-                .confirm()
-                .child(format!(
-                    "{}  {}",
-                    path.display(),
-                    xfm_core::tr("将弹出此设备上的所有分区, 请先结束文件操作")
-                ))
-                .on_ok(move |_, _, cx| {
-                    let _ = owner.update(cx, |v, cx| {
-                        if !v.operations.can_drag() {
-                            v.shell_menu_feedback(xfm_core::tr("请等待当前文件操作结束"), cx);
-                            return;
-                        }
-                        let api = v.browser.platform.clone();
-                        let path = path.clone();
-                        let token = token.clone();
-                        let task = cx.background_spawn(async move { api.eject_usb(&path, &token) });
-                        cx.spawn(async move |weak, cx| {
-                            let result = task.await;
-                            let _ = weak.update(cx, |v, cx| {
-                                v.browser.volumes.mounts_changed();
-                                #[cfg(windows)]
-                                v.refresh_drives(cx);
-                                v.refresh_space(cx);
-                                if result.is_err() {
-                                    v.shell_menu_feedback(
-                                        xfm_core::tr("设备正在使用或已变化, 未能安全弹出"),
-                                        cx,
-                                    )
-                                } else {
-                                    cx.notify()
-                                }
-                            });
-                        })
-                        .detach()
-                    });
-                    true
-                })
-            });
-        })
+            drag.standard(
+                d,
+                win,
+                xfm_core::tr(if cfg!(windows) {
+                    "安全弹出 USB 设备"
+                } else {
+                    "安全弹出磁盘"
+                }),
+                460.,
+                222.,
+            )
+            .confirm()
+            .child(format!(
+                "{}  {}",
+                path.display(),
+                xfm_core::tr("将弹出此设备上的所有分区, 请先结束文件操作")
+            ))
+            .on_ok(move |_, _, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if !v.operations.can_drag() {
+                        v.shell_menu_feedback(xfm_core::tr("请等待当前文件操作结束"), cx);
+                        return;
+                    }
+                    let api = v.browser.platform.clone();
+                    let path = path.clone();
+                    let token = token.clone();
+                    let task = cx.background_spawn(async move { api.eject_usb(&path, &token) });
+                    cx.spawn(async move |weak, cx| {
+                        let result = task.await;
+                        let _ = weak.update(cx, |v, cx| {
+                            v.browser.volumes.mounts_changed();
+                            #[cfg(windows)]
+                            v.refresh_drives(cx);
+                            v.refresh_space(cx);
+                            if result.is_err() {
+                                v.shell_menu_feedback(
+                                    xfm_core::tr("设备正在使用或已变化, 未能安全弹出"),
+                                    cx,
+                                )
+                            } else {
+                                #[cfg(target_os = "macos")]
+                                v.shell_menu_feedback(xfm_core::tr("磁盘已安全弹出"), cx);
+                                cx.notify()
+                            }
+                        });
+                    })
+                    .detach()
+                });
+                true
+            })
+        });
     }
 
     pub(crate) fn enter_computer(

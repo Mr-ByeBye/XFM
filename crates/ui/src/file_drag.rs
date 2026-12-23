@@ -1297,6 +1297,22 @@ impl Workspace {
             self.shell_menu_feedback(xfm_core::tr("当前无法拖入, 未复制"), cx);
             return;
         }
+        // Finder 协商的是复制. 不让明确要求移动或替身的手势悄悄降级成复制
+        let Some((command, option)) = self.browser.platform.mac_drop_modifiers() else {
+            self.shell_menu_feedback(xfm_core::tr("当前无法拖入, 未复制"), cx);
+            return;
+        };
+        if command {
+            self.shell_menu_feedback(
+                xfm_core::tr(if option {
+                    intent::SHORTCUT
+                } else {
+                    "从 Finder 拖入仅支持复制, 移动请使用 Command+Option+V"
+                }),
+                cx,
+            );
+            return;
+        }
         if paths.is_empty() {
             if let Some(parent) = self.folder_at(pane, window.mouse_position()) {
                 self.receive_attachments(pane, tab, parent, window, cx);
@@ -1319,10 +1335,6 @@ impl Workspace {
             self.shell_menu_feedback(xfm_core::tr("无法向此位置拖入文件"), cx);
             return;
         };
-        if window.modifiers().platform && window.modifiers().alt {
-            self.shell_menu_feedback(xfm_core::tr(intent::SHORTCUT), cx);
-            return;
-        }
         self.activate_pane(pane, window, cx);
         self.start_file_task(
             Operation::Copy {

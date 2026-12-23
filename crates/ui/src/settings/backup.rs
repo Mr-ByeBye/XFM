@@ -244,7 +244,7 @@ impl Settings {
                         .child(format!("{} · {next}", xfm_core::tr("下次计划"))),
                 )
             })
-            .child(setting_row(
+            .child(child_setting(
                 xfm_core::tr("备份时间"),
                 if dirty {
                     xfm_core::tr("时间未保存, 开启自动备份时也会保存新时间")
@@ -276,7 +276,7 @@ impl Settings {
                         cx.notify();
                     })),
             ))
-            .child(setting_row(
+            .child(child_setting(
                 if daily {
                     xfm_core::tr("本地时间")
                 } else {

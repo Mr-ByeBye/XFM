@@ -103,6 +103,8 @@ pub struct DirectoryTab {
     pub(crate) display: crate::display::Display,
     pub(crate) photos: crate::photos::Projection,
     pub(crate) photo_group: u8,
+    #[cfg(target_os = "macos")]
+    pub(crate) history_swipe: crate::display::HistorySwipe,
     pub(crate) zoom_wheel: crate::display::ZoomWheel,
     pub(crate) tree: crate::tree::Tree,
     pub(crate) tree_override: Option<bool>,
@@ -154,6 +156,8 @@ impl DirectoryTab {
             display: Default::default(),
             photos: Default::default(),
             photo_group: 0,
+            #[cfg(target_os = "macos")]
+            history_swipe: Default::default(),
             zoom_wheel: Default::default(),
             tree: Default::default(),
             tree_override: None,

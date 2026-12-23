@@ -375,13 +375,14 @@ impl Workspace {
                 if text.chars().any(char::is_control) || text.chars().count() > 128 {
                     return Err(xfm_core::tr("标签名称最多 128 个字符, 请勿换行"));
                 }
-                let tab = self.panes[id.index()]
+                let index = self.panes[id.index()]
                     .tabs
-                    .iter_mut()
-                    .find(|t| t.id == *key)
+                    .iter()
+                    .position(|t| t.id == *key)
                     .ok_or(xfm_core::tr("标签页已关闭"))?;
-                if tab.title() != text {
-                    tab.alias = text.to_owned();
+                // 原样确认动态标题时不要把当前目录名固化为别名
+                if self.tab_title(&self.panes[id.index()].tabs[index]) != text {
+                    self.panes[id.index()].tabs[index].alias = text.to_owned();
                 }
             }
             Edit::New(_) => {
@@ -465,7 +466,7 @@ impl Workspace {
                 };
                 (
                     xfm_core::tr("重命名标签页"),
-                    Some(self.browser.clouds.tab_title(tab)),
+                    Some(self.tab_title(tab)),
                     xfm_core::tr("仅更改标签名称, 留空恢复目录名称").to_string(),
                 )
             }

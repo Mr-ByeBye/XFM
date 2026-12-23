@@ -54,8 +54,8 @@ sections! {
     Photos, Panels, "照片流", ["照片流显示文件夹","照片流显示其他文件","拍摄时间","时间轴","瀑布流"];
     View, Panels, "视图与缩放", ["Ctrl+滚轮缩放图标", "显示方式快捷键", "照片流", "Ctrl+Shift", "Ctrl+Alt", "自定义"];
     Sidebar, Visibility, "侧边栏与驿站", ["显示侧边栏", "侧边栏位置", "启用文件驿站", "保存驿站文本时询问格式", "文件驿站位置", "紧凑显示文件驿站", "工具面板"];
-    Capacity, Visibility, "磁盘容量", ["显示磁盘容量", "容量显示方式", "容量数字位置", "紧凑磁盘布局", "实际容量", "百分比", "条外", "条内"];
-    Places, Visibility, "分组与可见项目", ["首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片"]
+    Capacity, Visibility, "磁盘容量", ["显示磁盘容量", "容量显示方式", "容量数字位置", "盘符和容量同一行", "总容量", "紧凑磁盘布局", "实际容量", "百分比", "条外", "条内"];
+    Places, Visibility, "分组与可见项目", ["云盘", "网络存储", "独立分组", "小图标", "首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片"]
         windows ["此电脑", "回收站", "便携设备", "文档"]
         macos ["废纸篓", "应用程序", "文稿"];
     Results, Search, "搜索结果位置", ["独立显示搜索结果", "独立结果", "停靠左侧", "停靠右侧", "停靠底部"];
@@ -66,7 +66,7 @@ sections! {
     Limits, Preview, "网络文件预览", ["网络加载限制", "自动加载网络文件夹瀑布流", "网络自动预览上限", "网络自动加载延迟", "预读相邻网络图片", "仅显示属性", "常用文件", "全部支持的文件"];
     Cache, Preview, "缩略图缓存", ["共享缩略图内存", "固定窗格缩略图内存", "独立窗口缩略图内存", "磁盘缩略图缓存", "磁盘缓存上限", "缓存网络图片缩略图", "清除缩略图缓存", "清理缩略图缓存"];
     Numbers, Preview, "文档与代码", ["文档显示行号", "代码显示行号", "日志", "Markdown", "Office"];
-    Rename, Operations, "重命名", ["重命名时分开编辑扩展名", "重命名遇到非法字符时", "F2", "拒绝并提示", "移除后确认"];
+    Rename, Operations, "新建与重命名", ["重命名", "直接新建文件夹", "批量创建", "重命名时分开编辑扩展名", "重命名遇到非法字符时", "F2", "拒绝并提示", "移除后确认"];
     Transfer, Operations, "复制与粘贴", ["粘贴图片或文字为文件", "复制后校验", "SHA-256", "后台传输完成通知"]
         windows ["设备复制和拖出兼容模式"]
         macos ["程序坞", "Dock"];
@@ -98,7 +98,7 @@ sections! {
 }
 
 impl Group {
-    fn collapsible(self) -> bool {
+    fn initially_collapsed(self) -> bool {
         matches!(
             self,
             Self::DevicePreview | Self::Numbers | Self::Pane | Self::Places | Self::Tech
@@ -273,7 +273,11 @@ impl Navigation {
             scroll: Default::default(),
             keys,
             modified: false,
-            expanded: HashSet::new(),
+            expanded: Group::ALL
+                .iter()
+                .copied()
+                .filter(|g| !g.initially_collapsed())
+                .collect(),
             only: None,
             _events: events,
         }
@@ -319,9 +323,12 @@ impl Settings {
         if !self.nav.shows(g) {
             return div();
         }
-        let fold = g.collapsible() && self.nav.only.is_none();
+        let fold = self.nav.only.is_none();
         let open = !fold || self.nav.expanded.contains(&g);
         let header = div()
+            .w_full()
+            .border_b_1()
+            .border_color(p.border)
             .flex()
             .items_center()
             .gap(theme::GAP)
@@ -337,7 +344,7 @@ impl Settings {
                         .id(("settings-fold", g as usize))
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover))
-                        .child(icon(if open { "down" } else { "forward" }))
+                        .child(icon(if open { "down" } else { "chevron" }).size(px(14.)))
                         .child(g.title())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.nav.expanded.remove(&g) {
@@ -557,6 +564,17 @@ mod tests {
             hits.iter()
                 .any(|hit| hit.group == Group::List && !hit.exact)
         );
+    }
+
+    #[test]
+    fn settings_keep_existing_section_defaults() {
+        use Group::*;
+        for group in [Places, DevicePreview, Numbers, Pane, Tech] {
+            assert!(group.initially_collapsed());
+        }
+        for group in [General, HomeLayout, Limits, Startup, Safety, System] {
+            assert!(!group.initially_collapsed());
+        }
     }
 
     #[test]

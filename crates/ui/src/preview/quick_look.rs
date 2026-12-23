@@ -21,6 +21,12 @@ impl QuickLook {
         self.active = None;
     }
 
+    pub(super) fn continues(&self, origin: &Origin) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|(_, from, _)| from.same_source(origin))
+    }
+
     pub(super) fn toggle_off(&mut self, file: &Entry, origin: &Origin) -> bool {
         self.active
             .take()
@@ -71,16 +77,58 @@ impl QuickLook {
 }
 
 impl Workspace {
+    // 只跟随原列表的单选. 不让另一个面板或多选意外打开新的预览窗口
+    pub(crate) fn follow_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, Origin::List(id, serial), _)) = &self.quick_look.active else {
+            return;
+        };
+        let pane = self.pane(*id);
+        let tab = pane.tab();
+        if self.file_target() != *id
+            || tab.id != *serial
+            || !pane.list_focus.is_focused(window)
+            || self.privacy.active()
+            || window.has_active_dialog(cx)
+            || self.file_drag.is_some()
+            || tab.navigation.pending().is_some()
+            || tab.preview.is_some()
+            || tab.selection_count() != 1
+        {
+            return;
+        }
+        let Some(next) = tab.selection.cursor().filter(|p| tab.selection.contains(p)) else {
+            return;
+        };
+        if next == path.as_path() {
+            return;
+        }
+        let Some(entry) = tab
+            .listing
+            .as_ref()
+            .and_then(|list| list.entry(list.row_for(next)?))
+            .cloned()
+        else {
+            return;
+        };
+        let origin = Origin::List(*id, *serial);
+        if mac_renderer(&entry, xfm_core::MacPreviewEngine::System, true) == MacRenderer::External {
+            self.preview_entry(entry, origin, None, window, cx);
+        } else {
+            self.quick_look.cancel();
+        }
+    }
+
     pub(super) fn try_quick_look(
         &mut self,
         file: &Entry,
+        engine: xfm_core::MacPreviewEngine,
         origin: &Origin,
         pop: Option<&Bookmark>,
         parent: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) -> bool {
         if !matches!(origin, Origin::List(..))
-            || mac_renderer(file, self.desktop.preview.mac_engine, true) != MacRenderer::External
+            || mac_renderer(file, engine, true) != MacRenderer::External
         {
             return false;
         }
@@ -111,16 +159,34 @@ impl Workspace {
                         return;
                     }
                     this.quick_look.cancel();
+                    // 仅原列表仍在显示此次预览的文件时才恢复焦点或回退, 不抢其他窗口或输入框的焦点
+                    let Origin::List(id, serial) = &from else {
+                        return;
+                    };
+                    let pane = this.pane(*id);
+                    let tab = pane.tab();
+                    if tab.id != *serial
+                        || this.file_target() != *id
+                        || !tab.visible_selection().contains(&entry.path)
+                        || this.privacy.active()
+                        || this.file_drag.is_some()
+                        || window.has_active_dialog(cx)
+                        || tab.navigation.pending().is_some()
+                    {
+                        return;
+                    }
                     match result {
-                        Ok(Ok(true)) => return,
+                        Ok(Ok(true)) => {
+                            if window.is_window_active() && window.focused(cx).is_none() {
+                                pane.list_focus.focus(window);
+                            }
+                            return;
+                        }
                         Ok(Ok(false)) => {}
                         Ok(Err(err)) => eprintln!("Quick Look: {:?}", err.kind()),
                         Err(_) => eprintln!("Quick Look worker disconnected"),
                     }
-                    if this.privacy.active()
-                        || this.file_drag.is_some()
-                        || window.has_active_dialog(cx)
-                    {
+                    if !pane.list_focus.is_focused(window) {
                         return;
                     }
                     this.open_xfm_preview(entry, from, position, window, cx);

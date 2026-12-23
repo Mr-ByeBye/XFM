@@ -38,6 +38,10 @@ impl Drop for WindowsMenus {
 }
 
 impl WindowsMenus {
+    pub(crate) fn showing_drive_menu(&self) -> bool {
+        self.native.is_some() || self.open.as_ref().is_some_and(|popup| popup.drive)
+    }
+
     pub(crate) fn reset(&mut self) {
         if let Some(f) = self.native.take() {
             f.store(true, Ordering::Release)
@@ -68,6 +72,9 @@ enum Action {
     Waiting,
     Line,
     Retry,
+    DriveHealth,
+    UnlockDrive,
+    EjectDrive,
     EditPin(usize),
 }
 #[derive(Clone)]
@@ -122,6 +129,8 @@ pub(super) struct Popup {
     dir: PathBuf,
     hit: Option<Entry>,
     paths: Vec<PathBuf>,
+    drive: bool,
+    eject_token: Option<String>,
     selection: Arc<HashSet<PathBuf>>,
     aim: aim::Aim,
     hover_task: Option<gpui::Task<()>>,
@@ -155,10 +164,18 @@ impl Popup {
             self.branches.get(&id).map_or(&[], Vec::as_slice)
         }
     }
+    fn target(&self) -> MenuTarget<'_> {
+        if self.drive {
+            MenuTarget::Drive(&self.paths[0])
+        } else {
+            MenuTarget::Listing(self.hit.as_ref())
+        }
+    }
     fn valid(&self, ws: &Workspace) -> bool {
         let t = ws.pane(self.pane).tab();
         self.tab == t.id
             && t.path() == self.dir
+            && (!self.drive || matches!(self.paths.as_slice(), [drive] if ws.has_menu_drive(drive)))
             && self.tree == t.tree_active()
             && self.selection == t.selection.snapshot()
             && self.hit.as_ref().is_none_or(|e| {
@@ -184,6 +201,11 @@ impl Workspace {
     pub(crate) fn keyboard_menu(&mut self, extended: bool, w: &mut Window, cx: &mut Context<Self>) {
         let pane = self.file_target();
         let tab = self.pane(pane).tab();
+        if tab.computer() && tab.selected_drive.is_some() {
+            let at = tab.scroll.0.borrow().base_handle.bounds().center();
+            self.open_drive_menu(pane, at, extended, w, cx);
+            return;
+        }
         if tab.virtual_location()
             || tab.preview.is_some()
             || self.operations.inline_rename(pane, tab.id).is_some()
@@ -204,7 +226,7 @@ impl Workspace {
         if pane == PaneId::Results && hit.is_none() {
             return;
         }
-        self.open_menu_at(pane, at, hit.as_ref(), extended, w, cx);
+        self.open_menu_at(pane, at, MenuTarget::Listing(hit.as_ref()), extended, w, cx);
         if let Some(p) = self.menus.open.as_mut() {
             p.keyboard = true;
             p.step(0, "home", w)
@@ -225,13 +247,54 @@ impl Workspace {
                 .select_context_target(&entry.path);
             cx.notify();
         }
-        self.open_menu_at(pane, at, hit, w.modifiers().shift, w, cx)
+        self.open_menu_at(
+            pane,
+            at,
+            MenuTarget::Listing(hit),
+            w.modifiers().shift,
+            w,
+            cx,
+        )
+    }
+    pub(crate) fn open_drive_menu(
+        &mut self,
+        pane: PaneId,
+        at: Point<Pixels>,
+        extended: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.privacy.active() || !self.pane(pane).tab().computer() {
+            return;
+        }
+        if let Some(root) = self.pane(pane).tab().selected_drive.clone() {
+            self.open_menu_at(pane, at, MenuTarget::Drive(&root), extended, w, cx);
+        }
+    }
+    pub(crate) fn sidebar_drive_menu(
+        &mut self,
+        root: &Path,
+        event: &gpui::MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if !self.privacy.active() && self.has_menu_drive(root) {
+            self.open_menu_at(
+                self.active,
+                event.position,
+                MenuTarget::Drive(root),
+                event.modifiers.shift,
+                w,
+                cx,
+            );
+        }
     }
     fn open_native_menu(
         &mut self,
         pane: PaneId,
         at: Point<Pixels>,
-        hit: Option<&Entry>,
+        target: MenuTarget<'_>,
         extended: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -241,7 +304,7 @@ impl Workspace {
         if !self.open_shell_menu(
             pane,
             at,
-            hit,
+            target,
             ShellInteraction {
                 extended,
                 cancel,
@@ -258,7 +321,7 @@ impl Workspace {
         &mut self,
         pane: PaneId,
         at: Point<Pixels>,
-        hit: Option<&Entry>,
+        target: MenuTarget<'_>,
         extended: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -266,7 +329,7 @@ impl Workspace {
         self.menus.reset();
         self.menus.generation = self.menus.generation.wrapping_add(1);
         if self.windows_native_menu {
-            self.open_native_menu(pane, at, hit, extended, w, cx);
+            self.open_native_menu(pane, at, target, extended, w, cx);
             return;
         }
         let generation = self.menus.generation;
@@ -275,6 +338,10 @@ impl Workspace {
         let (tx, rx) = async_channel::bounded(16);
         let cancel = Arc::new(AtomicBool::new(false));
 
+        let (hit, paths, drive) = match target {
+            MenuTarget::Drive(root) => (None, vec![root.to_owned()], true),
+            MenuTarget::Listing(hit) => (hit, self.menu_paths(pane, hit), false),
+        };
         let mut popup = Popup {
             pane,
             at,
@@ -282,7 +349,9 @@ impl Workspace {
             dir: tab.path().to_owned(),
             tree: tab.tree_active(),
             hit: hit.cloned(),
-            paths: self.menu_paths(pane, hit),
+            drive,
+            eject_token: None,
+            paths,
             selection: tab.selection.snapshot(),
             aim: aim::Aim::default(),
             hover_task: None,
@@ -351,7 +420,7 @@ impl Workspace {
         if !self.open_shell_menu(
             pane,
             at,
-            hit,
+            target,
             ShellInteraction {
                 bridge: Some(bridge),
                 cancel,
@@ -529,11 +598,26 @@ impl Workspace {
             return;
         }
         let pane = p.pane;
-        let target = p
-            .hit
-            .as_ref()
-            .map_or_else(|| p.dir.clone(), |e| e.path.clone());
+        let drive = p.drive;
+        let target = if drive {
+            p.paths[0].clone()
+        } else {
+            p.hit
+                .as_ref()
+                .map_or_else(|| p.dir.clone(), |e| e.path.clone())
+        };
         match action {
+            Action::UnlockDrive if drive => self.unlock_menu_drive(target, cx),
+            Action::EjectDrive if drive => {
+                if let Some(token) = p.eject_token {
+                    Self::confirm_eject(cx.weak_entity(), target, token, w, cx);
+                }
+            }
+            Action::DriveHealth => {
+                p.cancel.store(true, Ordering::Release);
+                self.open_menu_health(w, cx);
+            }
+            Action::Open if drive => self.navigate(pane, target, w, cx),
             Action::Open => {
                 if let Some(hit) = p.hit {
                     self.open_item(pane, hit, w, cx)
@@ -548,7 +632,7 @@ impl Workspace {
                 };
                 self.show_inspector(
                     tool,
-                    Some(if p.hit.is_none() {
+                    Some(if p.paths.is_empty() {
                         vec![p.dir.clone()]
                     } else {
                         p.paths.clone()
@@ -626,7 +710,7 @@ impl Workspace {
                 }
             }
             Action::Retry => {
-                self.open_menu_at(pane, p.at, p.hit.as_ref(), p.extended, w, cx);
+                self.open_menu_at(pane, p.at, p.target(), p.extended, w, cx);
                 if let Some(menu) = self.menus.open.as_mut()
                     && let Some(i) = menu
                         .root
@@ -639,7 +723,7 @@ impl Workspace {
             Action::Native => {
                 p.cancel.store(true, Ordering::Release);
                 self.menus.generation = self.menus.generation.wrapping_add(1);
-                self.open_native_menu(pane, p.at, p.hit.as_ref(), p.extended, w, cx);
+                self.open_native_menu(pane, p.at, p.target(), p.extended, w, cx);
             }
             _ => {}
         }

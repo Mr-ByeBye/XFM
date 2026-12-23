@@ -686,7 +686,7 @@ pub(crate) fn render(
                     .when(tab.color != TabColor::Default, |label| {
                         label.text_color(color)
                     })
-                    .child(clouds.tab_title(tab)),
+                    .child(workspace.tab_title(tab)),
             )
             .when(show_tips, |tab| {
                 tab.tooltip(move |w, cx| {
@@ -806,9 +806,9 @@ pub(crate) fn render(
                 let tab_id = tab.id;
                 menu = menu.item(
                     PopupMenuItem::new(if tab.group.is_empty() {
-                        main.browser.clouds.tab_title(tab)
+                        main.tab_title(tab)
                     } else {
-                        format!("{} / {}", tab.group, main.browser.clouds.tab_title(tab))
+                        format!("{} / {}", tab.group, main.tab_title(tab))
                     })
                     .checked(pane.current == index)
                     .on_click(move |_, w, cx| {

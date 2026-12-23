@@ -387,6 +387,7 @@ pub struct DesktopPreferences {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_clouds: Vec<String>,
     pub separate_extension: bool,
+    pub direct_folder: bool,
     pub language: String,
     pub batch_folders: bool,
     pub batch_files: bool,
@@ -912,9 +913,11 @@ pub struct ViewOptions {
     pub address_completion: bool,
     pub address_navigation: bool,
     pub compact_drives: bool,
+    pub drive_one_line: bool,
     pub capacity_used: bool,
     pub capacity_percent: bool,
     pub capacity_inside: bool,
+    pub capacity_total: Option<bool>,
     pub collection_in_tools: bool,
     pub compact_station: bool,
     /// 仅用于侧边栏展开状态, None 表示跟随导航分组自动分配
@@ -925,6 +928,7 @@ pub struct ViewOptions {
     pub code_line_numbers: bool,
     pub hide_lines: bool,
     pub hide_stripes: bool,
+    pub network_sidebar_group: bool,
     pub hidden_sidebar: std::collections::BTreeSet<String>,
     pub collapsed_sidebar: std::collections::BTreeSet<String>,
 }
@@ -973,9 +977,11 @@ impl Default for ViewOptions {
             address_completion: true,
             address_navigation: false,
             compact_drives: true,
+            drive_one_line: false,
             capacity_used: false,
             capacity_percent: false,
             capacity_inside: false,
+            capacity_total: None,
             collection_in_tools: false,
             compact_station: false,
             station_height: None,
@@ -985,6 +991,7 @@ impl Default for ViewOptions {
             code_line_numbers: true,
             hide_lines: true,
             hide_stripes: true,
+            network_sidebar_group: false,
             hidden_sidebar: Default::default(),
             collapsed_sidebar: Default::default(),
         }
@@ -1216,6 +1223,12 @@ impl ViewOptions {
         self.directory_views.drain(..excess);
     }
 
+    // 图标依附磁盘标题. 隐藏磁盘分组时临时改用独立分组, 不覆盖用户偏好
+    pub fn network_group_visible(&self) -> bool {
+        !self.hidden_sidebar.contains("network")
+            && (self.network_sidebar_group || self.hidden_sidebar.contains("volumes"))
+    }
+
     // 驿站内容只在当前窗口有效, 冷启动清空内容时仍要恢复布局
     pub fn station_visible(&self) -> bool {
         !self.hidden_sidebar.contains("station")
@@ -1312,6 +1325,7 @@ impl Default for DesktopPreferences {
 
             hidden_clouds: Vec::new(),
             separate_extension: true,
+            direct_folder: false,
             language: String::new(),
             batch_folders: false,
             batch_files: false,

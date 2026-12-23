@@ -259,7 +259,7 @@ impl Settings {
                                     })),
                             ))
                             .when(main.windows_hide_menu && main.windows_title_path, |rows| {
-                                rows.child(divider(p)).child(setting_row(
+                                rows.child(divider(p)).child(child_setting(
                                     tr("标题栏路径靠左显示"),
                                     tr("将当前路径显示在标题栏图标右侧"),
                                     p,
@@ -360,7 +360,7 @@ impl Settings {
                         })),
                 ))
                 .child(divider(p))
-                .child(setting_row(
+                .child(child_setting(
                     close_label,
                     xfm_core::tr("关闭图标后, 关闭窗口将退出"),
                     p,
@@ -373,7 +373,7 @@ impl Settings {
                         })),
                 ));
             #[cfg(windows)]
-            let rows = rows.child(divider(p)).child(setting_row(
+            let rows = rows.child(divider(p)).child(child_setting(
                 xfm_core::tr("启动后最小化到系统托盘"),
                 xfm_core::tr("仅登录自启时生效, 需开启托盘图标"),
                 p,
@@ -553,6 +553,10 @@ impl Settings {
     fn operations(&self, p: Palette, cx: &Context<Self>, main: &Workspace) -> Div {
         let rename_policy = main.rename_policy;
         div().child(self.section(Group::Rename,p,cx,||div()
+            .child(setting_row(tr("直接新建文件夹"),tr("创建后就地重命名, 批量创建可从新建文件对话框切换到文件夹"),p,
+                Switch::new("direct-folder").small().checked(main.desktop.direct_folder)
+                .on_click(cx.listener(|this,v,w,cx| this.apply(Change::DirectFolder(*v), w,cx)))))
+            .child(divider(p))
             .child(setting_row(
                     xfm_core::tr("重命名时分开编辑扩展名"),
                     xfm_core::tr("关闭后, 按 F2 可直接编辑完整文件名"),

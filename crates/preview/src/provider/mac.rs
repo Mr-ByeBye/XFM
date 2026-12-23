@@ -63,6 +63,16 @@ mod tests {
     use MacRenderer::*;
 
     #[test]
+    fn system_session_handles_mixed_smart_formats_but_skips_links() {
+        for ext in ["docx", "jpeg", "mp4", "docx"] {
+            let mut file = entry(ext);
+            assert_eq!(mac_renderer(&file, System, true), External);
+            file.symlink = true;
+            assert_eq!(mac_renderer(&file, System, true), Builtin);
+        }
+    }
+
+    #[test]
     fn smart_routes_by_capability_and_keeps_native_playback_in_xfm() {
         for ext in [
             "JPEG", "svg", "dng", "webp", "txt", "md", "rs", "zip", "7z", "rar", "csv", "epub",

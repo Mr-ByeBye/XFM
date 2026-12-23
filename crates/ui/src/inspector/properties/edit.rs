@@ -21,6 +21,8 @@ pub(super) struct Editor {
     program: Option<String>,
     #[cfg(target_os = "macos")]
     applications: Arc<Vec<(String, PathBuf)>>,
+    #[cfg(target_os = "macos")]
+    finder_tags: Option<(Vec<String>, Option<u32>)>,
     loading: bool,
     writing: bool,
     native: bool,
@@ -55,6 +57,7 @@ impl Editor {
             #[cfg(target_os = "macos")]
             {
                 rows += usize::from(s.dot_hidden);
+                rows += usize::from(self.finder_tags.is_some());
             }
         }
         rows += usize::from(self.program.is_some());
@@ -173,7 +176,15 @@ impl Properties {
                 Vec::new()
             };
             #[cfg(target_os = "macos")]
-            let program = (program, applications);
+            let program = (
+                program,
+                applications,
+                if paths.len() == 1 && !stop.load(Ordering::Relaxed) {
+                    api.mac_finder_tags(&paths[0])
+                } else {
+                    None
+                },
+            );
             Ok::<_, io::Error>((selected, program))
         });
         cx.spawn(async move |weak, cx| {
@@ -198,6 +209,7 @@ impl Properties {
                         #[cfg(target_os = "macos")]
                         let program = {
                             v.editor.applications = Arc::new(program.1);
+                            v.editor.finder_tags = program.2;
                             program.0
                         };
                         v.editor.program = program;
@@ -367,6 +379,16 @@ impl Properties {
         if let Some(s) = &e.selected {
             let disabled = e.writing || e.native || e.loading || e.confirm;
             let shell_disabled = disabled || e.draft.mask != 0;
+            #[cfg(target_os = "macos")]
+            if let Some((tags, color)) = &e.finder_tags {
+                rows = rows.child(
+                    field("Finder 标签", p)
+                        .when_some(*color, |row, rgb| {
+                            row.child(div().size(px(10.)).rounded_full().bg(gpui::rgb(rgb)))
+                        })
+                        .child(div().min_w_0().truncate().child(tags.join(", "))),
+                );
+            }
             if let Some(program) = &e.program {
                 #[cfg(target_os = "macos")]
                 {

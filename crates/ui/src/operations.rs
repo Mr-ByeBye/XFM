@@ -205,6 +205,7 @@ pub struct Operations {
     reading_clipboard: Option<std::time::Instant>,
     #[cfg(windows)]
     cancel_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    new_folder: Option<(PaneId, usize, PathBuf)>,
     history: history::History,
     queue: transfer::Queue,
     running: Option<Running>,
@@ -559,6 +560,33 @@ impl Workspace {
         let tab = self.pane(pane).tab();
         let parent = tab.path().to_path_buf();
         match command {
+            FileCommand::Create(true)
+                if self.desktop.direct_folder && tab.navigation.pending().is_none() =>
+            {
+                let Some(list) = tab.listing.as_ref() else {
+                    return;
+                };
+                let name = creation::folder_name(
+                    xfm_core::tr("新建文件夹"),
+                    list.directory
+                        .entries
+                        .iter()
+                        .filter(|e| e.path.parent() == Some(parent.as_path()))
+                        .map(|e| e.name.as_os_str()),
+                );
+                let target = (pane, tab.id, parent.join(&name));
+                self.start_file_task(
+                    Operation::Create {
+                        parent,
+                        name,
+                        directory: true,
+                    },
+                    xfm_core::tr("新建文件夹").into(),
+                    window,
+                    cx,
+                );
+                self.operations.new_folder = Some(target);
+            }
             FileCommand::Create(directory) => {
                 let kind = if directory {
                     CreateKind::Folder
@@ -672,46 +700,66 @@ impl Workspace {
                 #[cfg(windows)]
                 self.paste_windows(pane, parent, window, cx);
                 #[cfg(target_os = "macos")]
-                let sources = {
-                    if self.paste_bucket_files(&parent, cx) {
-                        return;
-                    }
-                    let sequence = self.browser.platform.mac_clipboard_sequence();
-                    let sources = self.browser.platform.mac_paste_files();
-                    if sequence.is_none()
-                        || sequence != self.browser.platform.mac_clipboard_sequence()
-                    {
-                        self.shell_menu_feedback(xfm_core::tr("剪贴板已更改, 请重新粘贴"), cx);
-                        return;
-                    }
-                    if sources.is_empty() {
-                        if matches!(self.desktop.paste_content, 1 | 2) {
-                            self.paste_content(parent, sequence, window, cx);
-                            return;
-                        }
-                        self.shell_menu_feedback(xfm_core::tr("系统剪贴板中没有可粘贴的文件"), cx);
-                        return;
-                    }
-                    if self.operations.queue.cut_matches(sequence, &sources) {
-                        self.confirm_move(sources, parent, sequence, window, cx);
-                        return;
-                    }
-                    sources
-                };
-                #[cfg(target_os = "macos")]
-                let operation = Operation::Copy { sources, parent };
-                #[cfg(target_os = "macos")]
-                self.start_file_task(
-                    operation,
-                    xfm_core::i18n::render(
-                        "复制到{}",
-                        &[pane.label(self.dual && self.stacked).to_string()],
-                    ),
-                    window,
-                    cx,
-                );
+                self.paste_mac_files(pane, parent, false, window, cx);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn can_paste_move(&self, pane: PaneId) -> bool {
+        let tab = self.pane(pane).tab();
+        !self.privacy.active()
+            && !tab.virtual_location()
+            && !tab.search.active()
+            && self
+                .bucket_command_enabled(pane, FileCommand::Paste)
+                .is_none()
+            && self.can_file_command(pane, FileCommand::Paste, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn paste_mac_files(
+        &mut self,
+        pane: PaneId,
+        parent: PathBuf,
+        move_here: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = {
+            if !move_here && self.paste_bucket_files(&parent, cx) {
+                return;
+            }
+            let sequence = self.browser.platform.mac_clipboard_sequence();
+            let sources = self.browser.platform.mac_paste_files();
+            if sequence.is_none() || sequence != self.browser.platform.mac_clipboard_sequence() {
+                self.shell_menu_feedback(xfm_core::tr("剪贴板已更改, 请重新粘贴"), cx);
+                return;
+            }
+            if sources.is_empty() {
+                if !move_here && matches!(self.desktop.paste_content, 1 | 2) {
+                    self.paste_content(parent, sequence, window, cx);
+                    return;
+                }
+                self.shell_menu_feedback(xfm_core::tr("系统剪贴板中没有可粘贴的文件"), cx);
+                return;
+            }
+            if move_here || self.operations.queue.cut_matches(sequence, &sources) {
+                self.confirm_move(sources, parent, sequence, window, cx);
+                return;
+            }
+            sources
+        };
+        let operation = Operation::Copy { sources, parent };
+        self.start_file_task(
+            operation,
+            xfm_core::i18n::render(
+                "复制到{}",
+                &[pane.label(self.dual && self.stacked).to_string()],
+            ),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn confirm_delete(
@@ -1339,6 +1387,7 @@ impl Workspace {
         };
         let duplicate = matches!(operation, Operation::Copy { .. })
             && self.operations.queue.expected_sources().is_none();
+        self.operations.new_folder = None;
         let (task, job) = FileTask::new(operation);
         if self
             .operations
@@ -1474,6 +1523,23 @@ impl Workspace {
             return;
         }
         running.waiting = true;
+        #[cfg(target_os = "macos")]
+        {
+            let title = xfm_core::tr(if moving {
+                "移动冲突"
+            } else {
+                "复制冲突"
+            });
+            let name = conflict
+                .target
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            self.browser
+                .platform
+                .mac_announce(&format!("{title}, {name}"), true);
+        }
         let repeat = cx.new(|_| false);
         let view = cx.weak_entity();
         let placement = crate::operations::dialog_drag::DialogDrag::named("conflict", true, cx);
@@ -1657,6 +1723,9 @@ impl Workspace {
         let Some(running) = self.operations.running.take() else {
             return;
         };
+        if result.is_err() {
+            self.operations.new_folder = None;
+        }
         let batch = running.task.take_undo();
         let committed = batch.committed;
         let warning = self

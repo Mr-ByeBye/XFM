@@ -43,6 +43,7 @@ enum Source {
 }
 #[derive(Default)]
 pub(crate) struct Page {
+    restore: Option<Arc<()>>,
     trail: path_bar::Trail,
 
     bucket: Option<bucket::Panel>,
@@ -52,6 +53,20 @@ pub(crate) struct Page {
     error: Option<String>,
     rows: Vec<PathBuf>,
     snapshot: Option<Arc<Snapshot>>,
+}
+
+impl Page {
+    fn begin_restore(&mut self) -> Arc<()> {
+        let request = Arc::new(());
+        self.restore = Some(request.clone());
+        request
+    }
+
+    fn finish_restore(&mut self, request: &Arc<()>) -> bool {
+        self.restore
+            .take_if(|pending| Arc::ptr_eq(pending, request))
+            .is_some()
+    }
 }
 
 struct Write {
@@ -595,5 +610,23 @@ fn server_input_is_explicit_and_does_not_intercept_share_paths() {
         "",
     ] {
         assert_eq!(server(input), None)
+    }
+}
+
+#[test]
+fn latest_restore_wins_in_either_completion_order() {
+    for older_first in [true, false] {
+        let mut page = Page::default();
+        let a = page.begin_restore();
+        let b = page.begin_restore();
+        if older_first {
+            assert!(!page.finish_restore(&a));
+        }
+        assert!(page.finish_restore(&b));
+        assert!(!page.finish_restore(&a));
+        assert!(!page.finish_restore(&b));
+        let c = page.begin_restore();
+        page = Page::default();
+        assert!(!page.finish_restore(&c));
     }
 }

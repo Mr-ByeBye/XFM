@@ -94,8 +94,22 @@ impl Settings {
             let order = h.sections();
             for (pos, s) in order.iter().copied().enumerate() {
                 let i = s as usize;
-                let available = s != HomeSection::Directories || h.remember_dirs;
-                let visible = h.is_visible(s);
+                let glyph = match s {
+                    HomeSection::Pairs => "dual",
+                    HomeSection::Workspaces => "columns",
+                    HomeSection::Directories => "folder",
+                    HomeSection::Files => "file",
+                    HomeSection::Places => "star",
+                };
+                let reason = match s {
+                    HomeSection::Directories if !h.remember_dirs => Some(tr("请先开启目录记录")),
+                    HomeSection::Files if !main.desktop.view.remember_files => {
+                        Some(tr("请先开启文件记录"))
+                    }
+                    _ => None,
+                };
+                let available = reason.is_none();
+                let visible = available && h.is_visible(s);
                 let n = h.limits[i].clamp(1, 32);
                 let count = |n: usize| xfm_core::i18n::render("显示 {} 项", &[n.to_string()]);
                 let owner = cx.weak_entity();
@@ -157,7 +171,8 @@ impl Settings {
                     );
                 list = list.child(divider(p)).child(
                     div()
-                        .p(theme::INSET)
+                        .px(theme::INSET)
+                        .py(theme::GAP)
                         .flex()
                         .items_center()
                         .flex_wrap()
@@ -165,15 +180,24 @@ impl Settings {
                         .gap_2()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!visible, |d| d.text_color(p.muted))
+                                .child(icon(glyph).size(px(16.)).text_color(if visible {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                }))
+                                .flex_wrap()
                                 .child(title(s))
-                                .when(!available, |d| {
+                                .when_some(reason, |d, reason| {
                                     d.child(
                                         div()
                                             .font_weight(FontWeight::NORMAL)
                                             .text_size(theme::SMALL_TEXT)
                                             .text_color(p.muted)
-                                            .child(tr("请先开启目录记录")),
+                                            .child(reason),
                                     )
                                 }),
                         )

@@ -62,9 +62,18 @@ struct Pidl(*mut ITEMIDLIST);
 
 impl Pidl {
     fn parse(path: &Path) -> Result<Self> {
+        // 普通 Windows 路径允许混用分隔符, Shell 解析名称时要求反斜杠
+        let verbatim = matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim());
         let wide = path
             .as_os_str()
             .encode_wide()
+            .map(|ch| {
+                if !verbatim && ch == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    ch
+                }
+            })
             .chain(Some(0))
             .collect::<Vec<_>>();
         let mut pidl = ptr::null_mut();
@@ -296,7 +305,8 @@ fn show(
             .dark_theme
             .and_then(|dark| MenuTheme::new(hwnd, dark));
         let menu = Menu(CreatePopupMenu()?);
-        let flags = if paths.len() == 1 {
+        let drive = matches!(paths, [path] if path.is_absolute() && path.parent().is_none());
+        let flags = if paths.len() == 1 && !drive {
             CMF_CANRENAME
         } else {
             CMF_NORMAL
@@ -344,7 +354,7 @@ fn show(
             },
         );
         let index = after_copy.unwrap_or_else(|| GetMenuItemCount(Some(menu.0)).max(0) as u32);
-        if !custom {
+        if !custom && !drive {
             insert_xfm_items(menu.0, index, &options, paths.is_empty(), labels)?;
         }
         if paths.is_empty() || !options.hidden_labels.is_empty() {
@@ -417,12 +427,14 @@ fn show(
         }
         let selected_verb = verb(&context, command);
         match selected_verb.as_deref() {
+            // 交给 XFM 独占创建并记录撤销, 不推断目录监听中出现的新项目
+            Some("newfolder") if paths.is_empty() => return Ok(ShellMenuAction::CreateFolders),
             Some("refresh") if paths.is_empty() => return Ok(ShellMenuAction::Invoked),
             Some("open") if options.open_directory_in_pane => {
                 return Ok(ShellMenuAction::OpenDirectory);
             }
             // 本窗口的剪切应复用 Ctrl+X 的剪贴板序号和路径校验.
-            Some("copy") if !paths.is_empty() => return Ok(ShellMenuAction::Copy),
+            Some("copy") if !drive && !paths.is_empty() => return Ok(ShellMenuAction::Copy),
             Some("cut") if !paths.is_empty() => return Ok(ShellMenuAction::Cut),
             Some("rename") if paths.len() == 1 => return Ok(ShellMenuAction::Rename),
             Some(verb @ ("delete" | "permanentdelete")) => {
@@ -599,6 +611,32 @@ fn insert_xfm_items(
 mod tests {
     use super::*;
     use windows::{Win32::UI::WindowsAndMessaging::AppendMenuW, core::w};
+
+    #[test]
+    fn shell_parses_mixed_directory_separators() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sample")).unwrap();
+        let mut path = dir.path().as_os_str().to_owned();
+        path.push("/sample");
+        // 当前测试线程持有 STA, 先释放 PIDL 再退出
+        unsafe { OleInitialize(None).unwrap() };
+        let result = Pidl::parse(Path::new(&path)).map(drop);
+        unsafe { OleUninitialize() };
+        result.unwrap();
+    }
+    #[test]
+    fn shell_binds_drive_as_an_item_instead_of_folder_background() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().ancestors().last().unwrap();
+        assert!(root.is_absolute());
+        // 只读绑定卷的 Shell 菜单, 不显示菜单或调用磁盘命令
+        unsafe { OleInitialize(None).unwrap() };
+        let result = context_for(HWND::default(), root, &[root.to_owned()]).map(drop);
+        unsafe { OleUninitialize() };
+        result.unwrap();
+    }
 
     #[test]
     fn shell_accepts_search_results_from_different_parents() {

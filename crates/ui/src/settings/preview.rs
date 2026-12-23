@@ -345,7 +345,7 @@ impl Settings {
                 button,
             ))
             .child(divider(p))
-            .child(setting_row(
+            .child(child_setting(
                 tr("自动加载网络文件夹瀑布流"),
                 tr("仅加载当前层的可见图片, 每张受下方大小上限限制, 关闭后可手动加载"),
                 p,
@@ -359,21 +359,21 @@ impl Settings {
                     })),
             ))
             .child(divider(p))
-            .child(setting_row(
+            .child(child_setting(
                 tr("网络自动预览上限"),
                 tr("超过上限可手动加载, 仍受各格式读取限制"),
                 p,
                 value_menu(true),
             ))
             .child(divider(p))
-            .child(setting_row(
+            .child(child_setting(
                 tr("网络自动加载延迟"),
                 tr("选中后稍等再加载, 快速浏览时跳过途中项目"),
                 p,
                 value_menu(false),
             ))
             .child(divider(p))
-            .child(setting_row(
+            .child(child_setting(
                 tr("预读相邻网络图片"),
                 tr("提前解码同目录的小型图片, 会增加网络流量"),
                 p,

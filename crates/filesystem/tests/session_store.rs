@@ -196,6 +196,7 @@ fn clean_session_uses_preview_defaults() {
     assert!(s.sidebar_visible && !desktop.sidebar_right && view.hidden_sidebar.is_empty());
     assert!(!view.hide_collection && !view.collection_in_tools && !view.ask_collection_format);
     assert!(desktop.show_capacity && view.compact_drives);
+    assert!(!desktop.direct_folder && !view.drive_one_line && view.capacity_total.is_none());
     assert!(!view.capacity_inside && !view.capacity_used && !view.capacity_percent);
     assert!(desktop.quick_preview && view.document_line_numbers && view.code_line_numbers);
     assert_eq!(desktop.delete_mode, xfm_core::DeleteMode::Recycle);
@@ -247,6 +248,31 @@ fn hiding_station_keeps_its_height_and_does_not_disable_the_entry_point() {
     assert!(view.station_visible() && view.station_expanded());
     assert_eq!(view.station_height, Some(180));
     assert!(view.hidden_sidebar.contains("common"));
+}
+
+#[test]
+fn sidebar_groups_preserve_children_and_icon_preference_across_restarts() {
+    let root = tempdir().unwrap();
+    let (store, mut loaded) = SessionStore::open(root.path()).unwrap();
+    let view = &mut loaded.session.desktop.view;
+    assert!(!view.network_group_visible());
+    view.hidden_sidebar.insert("volumes".into());
+    assert!(view.network_group_visible());
+    view.hidden_sidebar.remove("volumes");
+    assert!(!view.network_group_visible());
+    view.network_sidebar_group = true;
+    view.hidden_sidebar
+        .extend(["network", "connection:work", "cloud", "cloud:abcd"].map(String::from));
+    assert!(!view.network_group_visible());
+    store.save(&loaded.session).unwrap();
+    let (_, mut reopened) = SessionStore::open(root.path()).unwrap();
+    let view = &mut reopened.session.desktop.view;
+    assert!(view.network_sidebar_group);
+    view.hidden_sidebar.remove("network");
+    view.hidden_sidebar.remove("cloud");
+    assert!(view.network_group_visible());
+    assert!(view.hidden_sidebar.contains("connection:work"));
+    assert!(view.hidden_sidebar.contains("cloud:abcd"));
 }
 
 #[test]
@@ -344,6 +370,9 @@ fn older_sessions_get_default_preferences_and_new_choices_round_trip() {
             windows.allow_multiple = true;
         }
         windows.compact_drives = false;
+        windows.drive_one_line = true;
+        windows.capacity_total = Some(true);
+        session.desktop.direct_folder = true;
         windows.capacity_inside = true;
         windows.capacity_used = true;
         windows.capacity_percent = true;

@@ -30,6 +30,10 @@ impl Cache {
         snapshot: &Arc<()>,
     ) -> Option<&'static str> {
         use xfm_platform::CloudStatus::*;
+        #[cfg(target_os = "macos")]
+        if file.details.attributes.is_some_and(|a| a.offline) && !file.symlink {
+            return Some(xfm_core::tr("仅联机"));
+        }
         let value = self.cloud[id.index()].get(&file.path)?;
         if !value.snapshot.as_ref()?.ptr_eq(&Arc::downgrade(snapshot)) {
             return None;

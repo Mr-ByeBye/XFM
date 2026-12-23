@@ -14,28 +14,32 @@ try {
     $zip = Join-Path $dir.FullName "$prefix-Windows-x64.zip"
     $temp = New-Item -ItemType Directory -Force -Path "target/preview-build/work-$([guid]::NewGuid().ToString('N'))"
     $stage = New-Item -ItemType Directory -Path "$temp/XFM"
-    Copy-Item -LiteralPath $Executable -Destination "$stage/XFM.exe"
     Copy-Item -LiteralPath LICENSE -Destination "$stage/LICENSE.txt"
-    Copy-Item -LiteralPath packaging/Preview.txt -Destination "$stage/Readme.txt"
     Copy-Item -LiteralPath vendor/gpui/LICENSE-APACHE -Destination "$stage/GPUI-LICENSE.txt"
-    $licenses = cargo tree --locked --offline -p xfm --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p} | {l}'
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read license information' }
-    $licenses -replace ' \([^)]*\)','' | Where-Object { $_ -notmatch '^xfm' } |
-        Sort-Object -Unique | Set-Content "$stage/ThirdParty.txt" -Encoding utf8
-    foreach ($notice in 'LICENSE-MIT', 'NOTICE') {
-        $body = Get-Content -Raw -LiteralPath "vendor/vuio-media-info/$notice"
-        if ([string]::IsNullOrWhiteSpace($body)) { throw "Empty vuio-media-info $notice" }
-        Add-Content -LiteralPath "$stage/ThirdParty.txt" -Encoding utf8 -Value @('', "vuio-media-info / $notice", $body)
+    & "$PSScriptRoot/windows-notices.ps1" -OutputFile "$stage/ThirdParty.txt"
+    $files = [ordered]@{
+        'XFM/XFM.exe' = (Resolve-Path -LiteralPath $Executable).Path
+        'XFM/LICENSE.txt' = "$stage/LICENSE.txt"
+        'XFM/GPUI-LICENSE.txt' = "$stage/GPUI-LICENSE.txt"
+        'XFM/ThirdParty.txt' = "$stage/ThirdParty.txt"
     }
-    # 只在打包时提高标准 Deflate 压缩等级, 保留顶层 XFM 目录和可执行文件原始字节
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, "$temp/preview.zip",
-        [IO.Compression.CompressionLevel]::SmallestSize, $true)
+    $archive = [IO.Compression.ZipFile]::Open("$temp/preview.zip", [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in $files.Keys) {
+            if (!(Get-Item -LiteralPath $files[$name]).Length) { throw "Empty file: $name" }
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+                $files[$name], $name, [IO.Compression.CompressionLevel]::SmallestSize)
+        }
+    } finally { $archive.Dispose() }
+    $archive = [IO.Compression.ZipFile]::OpenRead("$temp/preview.zip")
+    try {
+        if (Compare-Object -CaseSensitive @($files.Keys) @($archive.Entries.FullName)) {
+            throw 'Unexpected ZIP contents'
+        }
+    } finally { $archive.Dispose() }
     Expand-Archive -LiteralPath "$temp/preview.zip" -DestinationPath "$temp/check"
-    $expected = 'LICENSE.txt','GPUI-LICENSE.txt','Readme.txt','ThirdParty.txt','XFM.exe'
-    if (Compare-Object $expected (Get-ChildItem "$temp/check/XFM" -Force -Recurse).Name) { throw 'Unexpected ZIP contents' }
-    foreach ($name in $expected) {
-        $source = if ($name -eq 'XFM.exe') { $Executable } else { Join-Path $stage.FullName $name }
-        if ((Get-FileHash -LiteralPath "$temp/check/XFM/$name").Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+    foreach ($name in $files.Keys) {
+        if ((Get-FileHash -LiteralPath "$temp/check/$name").Hash -ne (Get-FileHash -LiteralPath $files[$name]).Hash) {
             throw "ZIP verification failed for $name"
         }
     }

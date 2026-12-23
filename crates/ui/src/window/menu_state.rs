@@ -132,6 +132,8 @@ impl Workspace {
         flag!(BatchRename, file(FileCommand::BatchRename));
         flag!(CutItems, file(FileCommand::Cut));
         flag!(CopyItems, file(FileCommand::Copy));
+        #[cfg(target_os = "macos")]
+        flag!(PasteMoveItems, self.can_paste_move(id));
         flag!(PasteItems, file(FileCommand::Paste));
         flag!(CopyOtherPane, file(FileCommand::CopyOther));
         flag!(MoveOtherPane, file(FileCommand::MoveOther));
@@ -143,6 +145,8 @@ impl Workspace {
         flag!(NavigateForward, tab.can_step(true));
         flag!(NavigateUp, tab.can_go_up());
         flag!(SwitchPane, self.dual);
+        flag!(NewWorkspace, self.can_save_workspace());
+        flag!(ManageWorkspaces, !self.privacy.active());
         flag!(ToggleDual, true, self.dual);
         flag!(HorizontalTabs, true, !self.desktop.view.vertical_tabs);
         flag!(VerticalTabs, true, self.desktop.view.vertical_tabs);

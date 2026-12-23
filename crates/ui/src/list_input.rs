@@ -72,6 +72,31 @@ pub(crate) struct MarqueeArea {
 }
 
 impl MarqueeArea {
+    // 框选碰到格间留白时不选中相邻文件, 预览和松手使用同一范围
+    fn trim_gaps(
+        &mut self,
+        grid: Grid,
+        bounds: Bounds<Pixels>,
+        offset: Pixels,
+        inset: Point<Pixels>,
+    ) {
+        let x = self.rectangle.left() - bounds.left();
+        let y = self.rectangle.top() - bounds.top() - offset;
+        let left = grid.col(x + inset.x);
+        let right = grid.col(x + self.rectangle.size.width - inset.x);
+        let first = grid.row(y + inset.y);
+        let last = grid.row(y + self.rectangle.size.height - inset.y);
+        self.columns = left..=right;
+        self.indices.start = self.indices.start.max(first * grid.cols);
+        self.indices.end = self.indices.end.min((last + 1) * grid.cols);
+        if x + self.rectangle.size.width <= inset.x
+            || x >= grid.cell * grid.cols as f32 - inset.x
+            || y + self.rectangle.size.height <= inset.y
+        {
+            self.indices = 0..0;
+        }
+    }
+
     fn contains(&self, index: usize) -> bool {
         if let Some((wall, bounds)) = &self.photos {
             return wall
@@ -154,7 +179,11 @@ impl Marquee {
         bounds: Bounds<Pixels>,
         offset: Pixels,
     ) -> Option<MarqueeArea> {
-        let mut area = self.area(pane, tab.id, tab.grid(), bounds, offset)?;
+        let grid = tab.grid();
+        let mut area = self.area(pane, tab.id, grid, bounds, offset)?;
+        if tab.display.spaced() {
+            area.trim_gaps(grid, bounds, offset, tab.display.cell_inset());
+        }
         if let Some(wall) = &tab.photos.wall {
             let mut rect = area.rectangle;
             rect.origin.x -= bounds.left();
@@ -482,7 +511,29 @@ impl Workspace {
                 tab.selection.clear();
             }
         }
+        #[cfg(target_os = "macos")]
+        self.announce_selection(pane);
         cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn announce_selection(&self, id: PaneId) {
+        if self.privacy.active() || self.file_target() != id {
+            return;
+        }
+        let tab = self.pane(id).tab();
+        let selection = tab.visible_selection();
+        let count = selection.len();
+        let mut message = xfm_core::i18n::render("已选 {} 项", &[count.to_string()]);
+        if let Some(path) = selection.cursor().filter(|p| selection.contains(p))
+            && let Some(entry) = tab
+                .visible()
+                .and_then(|list| list.entry(list.row_for(path)?))
+        {
+            let name = entry.name.to_string_lossy();
+            message = format!("{name}, {message}");
+        }
+        self.browser.platform.mac_announce(&message, false);
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -503,6 +554,8 @@ impl Workspace {
             && let Some(list) = &tab.listing
         {
             tab.selection.add(list.paths());
+            #[cfg(target_os = "macos")]
+            self.announce_selection(self.file_target());
             cx.notify();
         }
     }
@@ -524,10 +577,16 @@ impl Workspace {
                 page.clear_selection();
             }
         }
+        #[cfg(target_os = "macos")]
+        let changed = !tab.visible_selection().is_empty();
         if let Some(first) = &mut tab.preview {
             first.selection.clear();
         } else {
             tab.selection.clear();
+        }
+        #[cfg(target_os = "macos")]
+        if changed {
+            self.announce_selection(self.file_target());
         }
         cx.notify();
     }
@@ -572,6 +631,8 @@ impl Workspace {
         tab.selection.select(list.paths(), next, mode);
         tab.scroll
             .scroll_to_item(tab.line_for(next), ScrollStrategy::Center);
+        #[cfg(target_os = "macos")]
+        self.announce_selection(self.file_target());
         cx.notify();
     }
 
@@ -702,6 +763,36 @@ mod tests {
         assert!(added.selected(1, false));
         assert!(!added.selected(2, false));
         assert!(added.selected(3, true));
+    }
+
+    #[test]
+    fn marquee_skips_gutters_in_both_directions() {
+        let bounds = Bounds::new(point(px(20.), px(100.)), size(px(472.), px(200.)));
+        for mode in [
+            crate::display::Display::Large,
+            crate::display::Display::Tiles,
+        ] {
+            let grid = mode.grid(472.);
+            let x = bounds.left() + grid.cell;
+            let y = bounds.top() + grid.height;
+            let gap = point(x - px(1.), y - px(1.));
+            let inside = point(x + px(35.), y + px(30.));
+            for (from, to, expected) in [
+                (gap, inside, true),
+                (inside, gap, true),
+                (gap, point(x + px(1.), y + px(30.)), false),
+            ] {
+                let mut d = drag();
+                d.origin = from;
+                d.content_y = from.y - bounds.top();
+                d.end = to;
+                let mut a = d.region(grid, bounds, px(0.)).unwrap();
+                a.trim_gaps(grid, bounds, px(0.), mode.cell_inset());
+                for i in 0..grid.cols * 2 {
+                    assert_eq!(a.selected(i, false), expected && i == grid.cols + 1);
+                }
+            }
+        }
     }
 
     #[test]

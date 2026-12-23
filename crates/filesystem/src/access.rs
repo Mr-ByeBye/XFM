@@ -11,7 +11,7 @@ pub fn directory_hint(path: &Path, drive: Option<DriveKind>, error: &io::Error) 
     match error.kind() {
         TimedOut => "读取超时, 请检查连接后重试",
         PermissionDenied if network => "网络访问被拒绝, 请检查凭据和共享权限",
-        PermissionDenied => "访问被拒绝, 请检查文件夹权限",
+        PermissionDenied => "访问被拒绝, 请检查文件夹权限和系统设置中的隐私与安全性 > 文件与文件夹",
         NetworkUnreachable | HostUnreachable | NotConnected | ConnectionReset
         | ConnectionAborted => "网络位置不可用, 请检查网络和共享路径",
         NotFound if network => "网络位置不可用, 请检查网络和共享路径",

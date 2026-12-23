@@ -104,6 +104,40 @@ impl Page {
         }
     }
 
+    pub(crate) fn tab_name(&self, profiles: &[xfm_core::BucketProfile]) -> Option<String> {
+        if let Some(panel) = &self.bucket {
+            let connection = &panel.connection;
+            let profile = connection.profile();
+            // 只显示连接根以下的最后一级, 不泄露固定前缀或完整服务地址
+            if let Some(name) = panel
+                .prefix
+                .strip_prefix(&profile.prefix)
+                .and_then(|relative| relative.rsplit('/').find(|part| !part.is_empty()))
+            {
+                return Some(name.to_owned());
+            }
+            if connection.multi_bucket() && !profile.bucket.is_empty() {
+                return Some(profile.bucket.clone());
+            }
+            let label = &panel.display_profile(profiles).label;
+            return Some(if label.is_empty() {
+                profile.bucket.clone()
+            } else {
+                label.clone()
+            })
+            .filter(|name| !name.is_empty());
+        }
+        match &self.source {
+            Source::Home => None,
+            Source::Server(host) => Some(host.clone()),
+            Source::Cache(path) => Some(format!(
+                "{} - {}",
+                tr("离线清单 (只读)"),
+                crate::tab::path_title(path)
+            )),
+        }
+    }
+
     pub(crate) fn caption(&self, profiles: &[xfm_core::BucketProfile]) -> String {
         let mut title = tr("网络位置").to_owned();
         for part in self.crumbs(profiles) {
@@ -376,12 +410,21 @@ mod tests {
         let mut page = bucket::test_page(root.clone(), Default::default());
         assert!(page.parent().is_none());
         assert_eq!(page.crumbs(&[]), ["storage"]);
+        assert_eq!(Page::default().tab_name(&[]), None);
+        assert_eq!(page.tab_name(&[]).as_deref(), Some("storage"));
+        page.bucket.as_mut().unwrap().connection = root.at_bucket("webbak").unwrap();
+        assert_eq!(page.tab_name(&[]).as_deref(), Some("webbak"));
+        assert_eq!(page.sidebar_connection(), Some(root.profile().id.as_str()));
+        page.bucket.as_mut().unwrap().prefix = "1/20250605/".into();
+        assert_eq!(page.tab_name(&[]).as_deref(), Some("20250605"));
+        page.bucket.as_mut().unwrap().prefix.clear();
         page.bucket.as_mut().unwrap().connection = root.at_bucket("photos").unwrap();
         assert!(matches!(page.parent(),Some(Target::Prefix(p)) if p.is_empty()));
         page.bucket.as_mut().unwrap().prefix = "2026/".into();
         assert_eq!(page.crumbs(&[]), ["storage", "photos", "2026"]);
         let mut saved = root.profile().clone();
         saved.label = "My R2".into();
+        assert_eq!(page.tab_name(&[]).as_deref(), Some("2026"));
         assert_eq!(
             page.crumbs(std::slice::from_ref(&saved)),
             ["My R2", "photos", "2026"]
@@ -416,6 +459,10 @@ mod tests {
         assert!(page.parent().is_none());
         assert_eq!(page.crumbs(&[]), ["Album"]);
         saved.label = "Family".into();
+        assert_eq!(
+            page.tab_name(std::slice::from_ref(&saved)).as_deref(),
+            Some("Family")
+        );
         page.bucket.as_mut().unwrap().prefix = "private/2026/".into();
         assert_eq!(page.crumbs(&[saved]), ["Family", "2026"]);
         assert!(matches!(page.parent(),Some(Target::Prefix(p)) if p=="private/"));

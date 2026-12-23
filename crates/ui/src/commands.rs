@@ -36,6 +36,7 @@ actions!(
         CompareHash,
         SelectDiff,
         ClearDiff,
+        NewWorkspace,
         ManageWorkspaces,
         LightAppearance,
         DarkAppearance,
@@ -67,6 +68,7 @@ actions!(
         CutItems,
         MoveOtherPane,
         PasteItems,
+        PasteMoveItems,
         CopyOtherPane,
         SelectAll,
         ClearSelection,
@@ -170,6 +172,12 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
         Key::new("f5", RefreshDirectory, APPLICATION),
         Key::new(&format!("{command}-r"), RefreshDirectory, APPLICATION),
         Key::new("f6", SwitchPane, APPLICATION),
+        Key::new(&format!("{command}-alt-w"), NewWorkspace, APPLICATION),
+        Key::new(
+            &format!("{command}-alt-shift-w"),
+            ManageWorkspaces,
+            APPLICATION,
+        ),
         Key::new(&format!("{command}-2"), ToggleDual, APPLICATION),
         Key::new(&format!("{command}-shift-l"), LinkBrowse, NAVIGATION),
         Key::new(&format!("{command}-shift-c"), ToggleCompare, NAVIGATION),
@@ -294,6 +302,7 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
         Key::new("", EditZip, APPLICATION),
     ]);
     if cfg!(target_os = "macos") {
+        bindings.push(Key::new("cmd-alt-v", PasteMoveItems, LIST));
         bindings.push(Key::new("cmd-q", QuitXfm, None));
     }
     #[cfg(windows)]
@@ -398,8 +407,10 @@ pub fn list_actions(root: Stateful<Div>, cx: &mut gpui::Context<Workspace>) -> S
         );
     macro_rules! motions {
         ($node:expr; $($action:ty => $motion:ident, $extend:literal);+ $(;)?) => {
-            $node$(.on_action(cx.listener(|this, _: &$action, _, cx| {
+            $node$(.on_action(cx.listener(|this, _: &$action, _window, cx| {
                 this.move_selection(RowMotion::$motion, $extend, cx);
+                #[cfg(target_os="macos")]
+                if !$extend {this.follow_quick_look(_window,cx);}
             })))+
         };
     }

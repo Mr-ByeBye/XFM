@@ -284,6 +284,13 @@ impl Workspace {
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;
         }
+        if self.workspaces.saved.is_empty()
+            && self.workspaces.previous.is_none()
+            && self.can_save_workspace()
+        {
+            self.new_workspace(w, cx);
+            return;
+        }
         let owner = cx.weak_entity();
         let p = self.palette;
         let state = cx.new(|_| self.workspaces.clone());

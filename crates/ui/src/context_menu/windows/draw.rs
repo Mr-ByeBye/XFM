@@ -83,7 +83,7 @@ impl Popup {
             let level = &self.levels[n];
             let mut b = rect(self.rows(level.id), self.anchor(n), w, prev);
             // Shift 展开的条目只向下补入, 不把原来的按钮移到指针下方.
-            if n == 0 && self.extended {
+            if n == 0 && self.inline_start.is_some() && !self.drive {
                 b.origin = level.bounds.origin;
                 let view = w.viewport_size();
                 b.size.width = level.bounds.size.width.min(view.width - px(12.));
@@ -96,6 +96,16 @@ impl Popup {
                     .size
                     .height
                     .min((w.viewport_size().height - b.top() - px(8.)).max(px(1.)));
+            }
+            // 磁盘通常靠近窗口底部, Shell 返回后向上展开, 取消旧坐标的悬停与点击
+            if self.drive && n == 0 && level.bounds.origin != b.origin {
+                self.hover_task = None;
+                self.hover = None;
+                self.aim = aim::Aim::default();
+                self.compacted = Some((w.mouse_position(), std::time::Instant::now()));
+                if !self.keyboard {
+                    self.levels[n].selected = None;
+                }
             }
             self.levels[n].bounds = b;
         }
@@ -378,9 +388,14 @@ impl Workspace {
                             let affected = matches!(
                                 r.action,
                                 Action::Branch(0) | Action::Native | Action::Retry
-                            ) || (r.binding.is_some() && !r.enabled);
+                            ) || (r.binding.is_some() && !r.enabled)
+                                || (p.inline_start == Some(i)
+                                    && l.id == ROOT
+                                    && matches!(r.action, Action::Waiting));
                             let id = l.id;
-                            let icon = if r.icon == "trash" {
+                            let icon = if r.icon == "menu-warning" {
+                                palette.folder
+                            } else if r.icon == "trash" {
                                 palette.error
                             } else if selected || r.icon == "check" {
                                 palette.accent
@@ -486,7 +501,8 @@ impl Workspace {
                                     },
                                 ))
                                 .when(
-                                    (id == 0 || id == ROOT || is_group(id))
+                                    !p.drive
+                                        && (id == 0 || id == ROOT || is_group(id))
                                         && (r.binding.is_some()
                                             || matches!(
                                                 r.action,

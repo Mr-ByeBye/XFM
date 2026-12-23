@@ -51,6 +51,22 @@ impl MenuHealth {
             })
             .collect()
     }
+    // 诊断结果只对本次磁盘菜单临时生效. Shift 可重试慢扩展, 仍尊重用户明确屏蔽的项目
+    pub(crate) fn drive_filters(&self, extended: bool) -> Vec<String> {
+        let mut ids = self.ids();
+        if !extended && let Some(report) = &self.report {
+            ids.extend(
+                report
+                    .extensions
+                    .iter()
+                    .filter(|e| matches!(e.finding, MenuFinding::Slow | MenuFinding::TimedOut))
+                    .map(|e| e.id.clone()),
+            );
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
+    }
     pub(crate) fn ids(&self) -> Vec<String> {
         self.blocked.keys().cloned().collect()
     }
@@ -466,5 +482,35 @@ impl Settings {
             )))
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn drive_filter_respects_explicit_blocks_and_only_skips_confirmed_delays() {
+        let mut health = MenuHealth::new(BTreeMap::from([("blocked".into(), "name".into())]), true);
+        let mut report = MenuReport::default();
+        for (id, finding) in [
+            ("slow", MenuFinding::Slow),
+            ("timeout", MenuFinding::TimedOut),
+            ("cold", MenuFinding::Cold),
+            ("unknown", MenuFinding::Uncertain),
+            ("blocked", MenuFinding::Slow),
+        ] {
+            report.extensions.push(xfm_platform::MenuExtension {
+                id: id.into(),
+                name: id.into(),
+                commands: vec![],
+                finding,
+                impact_ms: None,
+            });
+        }
+        health.report = Some(report);
+        assert_eq!(health.drive_filters(false), ["blocked", "slow", "timeout"]);
+        assert_eq!(health.drive_filters(true), ["blocked"]);
+        assert_eq!(health.ids(), ["blocked"]);
     }
 }

@@ -147,6 +147,8 @@ enum Change {
     ConfirmMove(bool),
     #[cfg(windows)]
     ConfirmExternalSameVolume(bool),
+    DirectFolder(bool),
+    CapacityTotal(Option<bool>),
     SeparateExtension(bool),
     Language(String),
     CloseToTray(bool),
@@ -203,6 +205,7 @@ pub struct Settings {
     category: Category,
     last_title: Option<(&'static str, &'static str)>,
     header_choice: Option<xfm_core::SortKey>,
+    sidebar_expanded: std::collections::HashSet<&'static str>,
     update: update::State,
     #[cfg(windows)]
     migration: profile::State,
@@ -335,6 +338,7 @@ impl Workspace {
                         category: Category::Appearance,
                         last_title: None,
                         header_choice: None,
+                        sidebar_expanded: ["network"].into_iter().collect(),
                         update: Default::default(),
                         #[cfg(windows)]
                         migration: Default::default(),
@@ -712,6 +716,8 @@ impl Settings {
                         workspace.desktop.confirm_external_same_volume = value
                     }
                     Change::Language(code) => workspace.desktop.language = code,
+                    Change::DirectFolder(value) => workspace.desktop.direct_folder = value,
+                    Change::CapacityTotal(value) => workspace.desktop.view.capacity_total = value,
                     Change::SeparateExtension(value) => {
                         workspace.desktop.separate_extension = value
                     }
@@ -1122,12 +1128,26 @@ fn setting_group(title: &'static str) -> Div {
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
 }
 
+fn child_setting(
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    p: Palette,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .ml(px(19.))
+        .border_l_1()
+        .border_color(p.border)
+        .child(setting_row(label, hint, p, control))
+}
+
 fn setting_row(
     label: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     p: Palette,
     control: impl IntoElement,
 ) -> Div {
+    let hint = hint.into();
     div()
         .w_full()
         .flex_shrink_0()
@@ -1136,23 +1156,29 @@ fn setting_row(
         .items_center()
         .justify_between()
         .gap(theme::INSET)
-        .p(theme::INSET)
+        .px(theme::INSET)
+        .py(px(8.))
         .child(
             div()
                 .flex_1()
                 .min_w(px(145.))
                 .whitespace_normal()
                 .flex()
-                .flex_col()
-                .gap(px(3.))
+                .flex_wrap()
+                .items_center()
+                .gap_x(theme::INSET)
+                .gap_y(px(3.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(label.into()))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(theme::SMALL_TEXT)
-                        .text_color(p.muted)
-                        .child(hint.into()),
-                ),
+                .when(!hint.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(p.muted)
+                            .child(hint),
+                    )
+                }),
         )
         .child(div().flex_none().child(control))
 }

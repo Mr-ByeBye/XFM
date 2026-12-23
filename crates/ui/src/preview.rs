@@ -400,10 +400,23 @@ impl Workspace {
         }
         #[cfg(target_os = "macos")]
         {
+            // 正在跟随同一列表时保持系统预览, 新会话仍使用用户选择的引擎
+            let engine = if pop.is_none() && self.quick_look.continues(&origin) {
+                xfm_core::MacPreviewEngine::System
+            } else {
+                self.desktop.preview.mac_engine
+            };
             if self.quick_look.toggle_off(&entry, &origin) && pop.is_none() {
                 return;
             }
-            if self.try_quick_look(&entry, &origin, pop.as_ref(), window.window_handle(), cx) {
+            if self.try_quick_look(
+                &entry,
+                engine,
+                &origin,
+                pop.as_ref(),
+                window.window_handle(),
+                cx,
+            ) {
                 if pop.is_some()
                     && self.toolbar_settings.preview_pane.visible
                     && !self.keep_locked_preview()
@@ -832,7 +845,14 @@ impl Preview {
             && self
                 .owner
                 .update(cx, |owner, cx| {
-                    owner.try_quick_look(&file, &self.origin, None, self.parent, cx)
+                    owner.try_quick_look(
+                        &file,
+                        owner.desktop.preview.mac_engine,
+                        &self.origin,
+                        None,
+                        self.parent,
+                        cx,
+                    )
                 })
                 .unwrap_or(false)
         {

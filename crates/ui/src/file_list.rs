@@ -50,7 +50,7 @@ fn group_title(group: xfm_core::GroupBucket) -> String {
 pub(crate) type NameBounds = Rc<RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>;
 
 fn name_only(mode: Display, full_row: bool) -> bool {
-    !full_row && (mode.details() || mode.preset() == Display::List)
+    mode.spaced() || (!full_row && (mode.details() || mode.preset() == Display::List))
 }
 
 impl Workspace {
@@ -235,11 +235,13 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                     .operations
                                     .inline_rename(id, tab.id)
                                     .filter(|edit| edit.path == file.path);
-                                let native = workspace.display_icon(file, mode).and_then(|key| {
-                                    let image = workspace.shell_icons.get(&key);
-                                    icons.push(key);
-                                    image
-                                });
+                                let native = workspace
+                                    .display_icon(file, mode, window.scale_factor())
+                                    .and_then(|key| {
+                                        let image = workspace.shell_icons.get(&key);
+                                        icons.push(key);
+                                        image
+                                    });
                                 let selected = match &marquee {
                                     Some(area) => area.selected(index, tab.is_selected(index)),
                                     None => workspace.dragging_single_row(id).map_or_else(
@@ -429,6 +431,34 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                         || window.has_active_dialog(cx)
                                     {
                                         return;
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if matches!(event.delta, gpui::ScrollDelta::Pixels(_))
+                                        && id != PaneId::Results
+                                    {
+                                        let _ = wheel_view.update(cx, |this, cx| {
+                                            let tab = this.pane(id).tab();
+                                            let available = !overflow
+                                                && !tab.columns_active()
+                                                && tab.preview.is_none()
+                                                && tab.navigation.pending().is_none()
+                                                && this.marquee.is_none()
+                                                && this.file_drag.is_none()
+                                                && !this.privacy.active()
+                                                && this
+                                                    .operations
+                                                    .inline_rename(id, tab.id)
+                                                    .is_none();
+                                            if let Some(forward) = this.panes[id.index()]
+                                                .tab_mut()
+                                                .history_swipe
+                                                .update(event, available)
+                                                && this.pane(id).tab().can_step(forward)
+                                            {
+                                                this.step_in(id, forward, window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        });
                                     }
                                     let delta = event.delta.pixel_delta(theme::ROW);
                                     if !event.modifiers.control {
@@ -625,6 +655,16 @@ fn preview_image(mode: Display, kind: Kind, native: bool) -> Option<PreviewImage
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn scaled_pixels(base: u32, points: f32, scale: f32) -> u32 {
+    base.max((points * scale).ceil() as u32).min(256)
+}
+#[test]
+fn retina_preview_cache_uses_physical_pixels_with_a_cap() {
+    assert_eq!(scaled_pixels(64, 52., 1.), 64);
+    assert_eq!(scaled_pixels(64, 52., 2.), 104);
+    assert_eq!(scaled_pixels(192, 192., 2.), 256);
+}
 fn preview_key(
     file: &Entry,
     mode: Display,
@@ -634,7 +674,6 @@ fn preview_key(
     if file.symlink {
         return None;
     }
-    #[cfg(windows)]
     if file
         .details
         .attributes
@@ -697,13 +736,21 @@ impl Workspace {
         }
     }
 
-    fn display_icon(&self, file: &Entry, mode: Display) -> Option<FileIconKind> {
+    fn display_icon(&self, file: &Entry, mode: Display, _scale: f32) -> Option<FileIconKind> {
         if let Some(key) = preview_key(
             file,
             mode,
             self.system_file_icons(),
             &self.desktop.view.native_icon_extensions,
         ) {
+            #[cfg(target_os = "macos")]
+            let key = {
+                let mut key = key;
+                if let FileIconKind::Preview { pixels, .. } = &mut key {
+                    *pixels = scaled_pixels(*pixels, mode.icon_size(), _scale);
+                }
+                key
+            };
             return Some(key);
         }
         #[cfg(target_os = "macos")]
@@ -725,7 +772,7 @@ impl Workspace {
     }
 
     pub(crate) fn file_icon_key(&self, file: &Entry) -> Option<FileIconKind> {
-        self.display_icon(file, Display::Details)
+        self.display_icon(file, Display::Details, 1.)
     }
 }
 
@@ -871,7 +918,9 @@ fn row(
         tab.display
     };
     let size = || size_text(file, index, tab, workspace.size_slot(id));
-    let compact = !tab.columns_active()
+    let spaced = mode.spaced() && !tab.columns_active();
+    let compact = !spaced
+        && !tab.columns_active()
         && name_only(mode, workspace.desktop.view.full_row_selection)
         && edit.is_none();
     let p = workspace.palette;
@@ -896,10 +945,12 @@ fn row(
         base
     };
     let grid = mode.grid(layout.viewport);
+    let inset = mode.cell_inset();
+    let width = (grid.cell - inset.x * 2.).max(px(1.));
     let column = if mode.details() {
         px(layout.name_width)
     } else {
-        grid.cell
+        width
     };
     let group = tab.visible().and_then(|list| {
         let key = list.sort.extra.group?;
@@ -927,7 +978,7 @@ fn row(
     } else {
         label
     };
-    let mut text = div().when(!compact, |d| d.w_full());
+    let mut text = div().when(!compact && !spaced, |d| d.w_full());
     #[cfg(target_os = "macos")]
     if compact {
         // 选中区域按实际排版收缩时, 不再用逐字符估算值判断整行能否放下.
@@ -957,6 +1008,13 @@ fn row(
         text = text.truncate();
     }
     let name = div()
+        // 分别记录图标和文本的排版框, 图标两侧及短名称后的空白可直接起框
+        .when(spaced, |cell| {
+            let areas = workspace.name_bounds[id.index()].clone();
+            cell.on_children_prepainted(move |bounds, _, _| {
+                areas.borrow_mut().extend(bounds);
+            })
+        })
         .when(!compact, |cell| cell.w(column))
         .when(compact, |cell| {
             cell.relative()
@@ -1001,9 +1059,10 @@ fn row(
                 .flex()
                 .flex_col()
                 .when(mode.stacked(), |name| {
-                    name.w(grid.cell - theme::GAP * 2.).text_center()
+                    name.max_w((width - theme::GAP * 2.).max(px(1.)))
+                        .text_center()
                 })
-                .when(!mode.stacked() && !compact, |name| name.flex_1())
+                .when(!mode.stacked() && !compact && !spaced, |name| name.flex_1())
                 .child(
                     text.when(mark.color != xfm_core::TabColor::Default, |d| {
                         d.text_color(p.tab_color(mark.color))
@@ -1045,7 +1104,9 @@ fn row(
                 .into_any_element()
         })
         .when(
-            mode.details() && edit.is_none() && file.details.attributes.is_some_and(|a| a.link),
+            mode.details()
+                && edit.is_none()
+                && (cfg!(target_os = "macos") || file.details.attributes.is_some_and(|a| a.link)),
             |cell| {
                 cell.when_some(
                     tab.visible()
@@ -1102,11 +1163,15 @@ fn row(
             cell.w(px(layout.content)).flex_none().left(layout.offset)
         })
         .when(!mode.details(), |cell| {
-            cell.w(grid.cell).flex_none().overflow_hidden()
+            cell.w(width)
+                .mx(inset.x)
+                .my(inset.y)
+                .flex_none()
+                .overflow_hidden()
         })
         .flex()
         .items_center()
-        .h(grid.height)
+        .h(grid.height - inset.y * 2.)
         .bg(if compact { base } else { background })
         .when(
             lines && (mode.details() || mode.preset() == Display::List),
@@ -1513,7 +1578,8 @@ mod tests {
     }
 
     #[test]
-    fn only_single_row_views_restrict_selection_to_the_name() {
+    fn grid_gaps_allow_marquee_even_with_full_row_selection() {
+        assert!(!name_only(Display::Results, false));
         for mode in [Display::Details, Display::Preview, Display::List] {
             assert!(name_only(mode, false));
             assert!(!name_only(mode, true));
@@ -1526,10 +1592,14 @@ mod tests {
             Display::Large,
             Display::Tiles,
             Display::Thumbnails,
-            Display::Results,
         ] {
-            assert!(!name_only(mode, false));
-            assert!(!name_only(mode, true));
+            for full in [true, false] {
+                assert!(
+                    name_only(mode, full),
+                    "{mode:?} must leave blank space for marquee"
+                );
+                assert!(name_only(mode.at_size(76), full));
+            }
         }
     }
 }

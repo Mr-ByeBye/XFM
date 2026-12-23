@@ -143,7 +143,88 @@ mod mac_share;
 #[cfg(windows)]
 mod share;
 pub(in crate::window::network) use layout::Layout;
+impl super::super::Page {
+    pub(crate) fn sidebar_connection(&self) -> Option<&str> {
+        self.bucket
+            .as_ref()
+            .filter(|b| !b.failed)
+            .map(|b| b.connection.login_profile().id.as_str())
+    }
+}
+
 impl Workspace {
+    pub(crate) fn open_sidebar_connection(
+        &mut self,
+        key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.privacy.active() {
+            return;
+        }
+        let saved_key = key.to_owned();
+        if self.leave_rename_before(w, cx, move |ws, w, cx| {
+            ws.open_sidebar_connection(&saved_key, w, cx);
+        }) {
+            return;
+        }
+        let id = self.active;
+        self.panes[id.index()].tab_mut().network.restore = None;
+        for pane in [id, id.other()] {
+            if pane == PaneId::Right && !self.dual {
+                continue;
+            }
+            if let Some(tab) = self.pane(pane).tabs.iter().find(|tab| {
+                xfm_core::is_network(tab.path())
+                    && tab.navigation.pending().is_none()
+                    && tab.network.sidebar_connection() == Some(key)
+            }) {
+                let serial = tab.id;
+                let group = tab.group.clone();
+                self.panes[pane.index()].collapsed_groups.remove(&group);
+                self.show_network_tab(pane, serial, w, cx);
+                return;
+            }
+        }
+        let Some(profile) = self
+            .desktop
+            .bucket_profiles
+            .iter()
+            .find(|p| p.id == key)
+            .cloned()
+        else {
+            return;
+        };
+        self.sidebar_network_home(w, cx);
+        let tab = self.pane(id).tab();
+        if xfm_core::is_network(tab.path())
+            && !tab.network.is_child()
+            && tab.navigation.pending().is_none()
+        {
+            self.reconnect_bucket(id, profile, w, cx);
+        }
+    }
+
+    pub(crate) fn sidebar_network_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.privacy.active() {
+            return;
+        }
+        let id = self.active;
+        // 不重置其他连接, 复用空闲网络首页或为新连接打开独立标签
+        if let Some(index) = self.pane(id).tabs.iter().position(|tab| {
+            xfm_core::is_network(tab.path())
+                && !tab.network.is_child()
+                && tab.navigation.pending().is_none()
+        }) {
+            self.panes[id.index()].tabs[index].network.restore = None;
+            let group = self.pane(id).tabs[index].group.clone();
+            self.panes[id.index()].collapsed_groups.remove(&group);
+            self.switch_tab(id, index, w, cx);
+        } else {
+            self.new_tab_at(id, xfm_core::NETWORK.into(), w, cx);
+        }
+    }
+
     fn show_network_tab(
         &mut self,
         id: PaneId,

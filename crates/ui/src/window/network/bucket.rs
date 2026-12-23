@@ -411,10 +411,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let page = &mut self.panes[id.index()].tab_mut().network;
+        page.restore = None;
         if !profile.remembered && !(profile.file_service && profile.anonymous) {
             self.bucket_dialog(id, profile, w, cx);
             return;
         }
+        let request = page.begin_restore();
         let api = self.browser.platform.clone();
         let tab = self.pane(id).tab().id;
         let token = sessions::session(&profile.id, cx);
@@ -423,12 +426,20 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let result = job.await;
             let _ = weak.update_in(cx, |ws, w, cx| {
+                if !ws.panes[id.index()]
+                    .tab_mut()
+                    .network
+                    .finish_restore(&request)
+                {
+                    return;
+                }
                 let t = ws.pane(id).tab();
                 if ws.privacy.active()
                     || !token.load(std::sync::atomic::Ordering::Acquire)
                     || tab != t.id
                     || !xfm_core::is_network(t.path())
-                    || t.network.bucket.is_some()
+                    || t.navigation.pending().is_some()
+                    || t.network.is_child()
                     || !ws.desktop.bucket_profiles.contains(&profile)
                 {
                     return;

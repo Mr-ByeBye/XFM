@@ -28,6 +28,7 @@ use super::{FileCommand, PaneId, PathCommand, Workspace};
 enum Command {
     Inspect(crate::inspector::Tool),
     Open,
+    Share,
     Pin,
     Color,
     Display(Display),
@@ -96,6 +97,7 @@ impl Workspace {
             xfm_core::tr("打开方式"),
             xfm_core::tr("在新标签页打开"),
             xfm_core::tr("在另一面板打开"),
+            xfm_core::tr("分享..."),
             xfm_core::tr("在 Finder 中显示"),
             xfm_core::tr("显示方式"),
             xfm_core::tr("排序方式"),
@@ -310,6 +312,9 @@ impl Workspace {
                 true,
             );
         }
+        if !blank {
+            menu.add(xfm_core::tr("分享..."), Command::Share, true);
+        }
         menu.add(
             xfm_core::tr("在 Finder 中显示"),
             Command::System(SystemCommand::Reveal),
@@ -439,6 +444,48 @@ impl Workspace {
             .any(|label| xfm_platform::menu_label_key(label) == key)
     }
 
+    pub(super) fn reveal_in_finder(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.privacy.active() || paths.is_empty() {
+            return;
+        }
+        let platform = self.browser.platform.clone();
+        let task = cx.background_spawn(async move { platform.mac_reveal(&paths) });
+        cx.spawn_in(window, async move |view, cx| {
+            if let Err(error) = task.await {
+                let _ = view.update_in(cx, |ws, _, cx| {
+                    ws.shell_menu_feedback(&error.to_string(), cx)
+                });
+            }
+        })
+        .detach()
+    }
+
+    pub(super) fn share_files(
+        &mut self,
+        paths: &[PathBuf],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.privacy.active() || paths.is_empty() {
+            return;
+        }
+        let Some(view) = appkit_view(window) else {
+            return;
+        };
+        // 在前台同步借用当前 NSView, 不跨越 await
+        if let Err(error) = unsafe { self.browser.platform.mac_share(view, paths) } {
+            self.shell_menu_feedback(
+                &xfm_core::i18n::render("无法完成系统操作: {error}", &[error.to_string()]),
+                cx,
+            )
+        }
+    }
+
     fn mac_menu_command(
         &mut self,
         command: Command,
@@ -461,6 +508,7 @@ impl Workspace {
             Command::Inspect(tool) => self.show_inspector(tool, Some(paths), window, cx),
             Command::Display(mode) => self.set_display(pane, mode, window, cx),
             Command::Background(action) => self.apply_background(pane, action, window, cx),
+            Command::Share => self.share_files(&paths, window, cx),
             Command::Pin => self.toggle_pin(&paths, window, cx),
             Command::Color => self.file_color(paths, window, cx),
             Command::Open => {

@@ -1012,6 +1012,9 @@ impl Workspace {
         if index == pane.current && finished {
             self.after_comparison_navigation(key.0, path_changed, window, cx);
             self.check_inline_rename(key.0, cx);
+            if !refresh_again {
+                self.rename_new_folder(key.0, window, cx);
+            }
             self.sync_watch(key.0, window, cx);
             if refresh_again {
                 self.request_directory(key.0, Intent::Refresh, window, cx);

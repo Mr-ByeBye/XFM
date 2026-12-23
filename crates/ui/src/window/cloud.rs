@@ -238,6 +238,17 @@ impl Catalog {
 }
 
 impl Workspace {
+    pub(crate) fn tab_title(&self, tab: &crate::tab::DirectoryTab) -> String {
+        if tab.alias.is_empty()
+            && tab.analysis.is_none()
+            && xfm_core::is_network(tab.path())
+            && let Some(name) = tab.network.tab_name(&self.desktop.bucket_profiles)
+        {
+            return name;
+        }
+        self.browser.clouds.tab_title(tab)
+    }
+
     pub(crate) fn caption_path(&self) -> String {
         let tab = self.pane(self.active).tab();
         if xfm_core::is_network(tab.path()) {

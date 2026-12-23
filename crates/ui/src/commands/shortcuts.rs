@@ -14,7 +14,10 @@ pub(crate) struct Shortcut {
 pub(super) fn new_default(id: &str) -> bool {
     matches!(
         id,
-        "CommandPalette"
+        "NewWorkspace"
+            | "PasteMoveItems"
+            | "ManageWorkspaces"
+            | "CommandPalette"
             | "LinkBrowse"
             | "ToggleCompare"
             | "CompareDeep"
@@ -91,6 +94,8 @@ fn title(action: &str, key: &str) -> &'static str {
         "RefreshDirectory" if key != "f5" => xfm_core::tr("刷新(备用)"),
         "RefreshDirectory" => xfm_core::tr("刷新当前目录"),
         "SwitchPane" => xfm_core::tr("切换面板"),
+        "NewWorkspace" => xfm_core::tr("新建工作区"),
+        "ManageWorkspaces" => xfm_core::tr("工作区..."),
         "ToggleDual" => xfm_core::tr("切换单栏 / 双栏"),
         "LinkBrowse" => xfm_core::tr("切换同步浏览"),
         "ToggleCompare" => xfm_core::tr("快速比较 / 取消比较"),
@@ -124,6 +129,7 @@ fn title(action: &str, key: &str) -> &'static str {
         "UndoFile" => xfm_core::tr("撤销文件操作"),
         "RedoFile" => xfm_core::tr("重做文件操作"),
         "CopyItems" => xfm_core::tr("复制文件"),
+        "PasteMoveItems" => xfm_core::tr("移动剪贴板中的文件到这里"),
         "PasteItems" => xfm_core::tr("粘贴文件"),
         "CopyOtherPane" => xfm_core::tr("复制到另一面板"),
         "ClearSelection" => xfm_core::tr("取消选择"),
@@ -563,6 +569,16 @@ mod tests {
     }
 
     #[test]
+    fn move_paste_respects_existing_shortcuts() {
+        let saved = Overrides::from([("FocusSearch".into(), "alt-cmd-v".into())]);
+        assert_eq!(assigned("PasteMoveItems", "alt-cmd-v", &saved), "");
+        assert_eq!(
+            assigned("PasteMoveItems", "alt-cmd-v", &Overrides::new()),
+            "alt-cmd-v"
+        );
+    }
+
+    #[test]
     fn every_action_has_a_distinct_editable_slot() {
         let entries = catalog();
         let mut ids = HashSet::new();
@@ -577,6 +593,8 @@ mod tests {
                 item.id
             );
         }
+        assert!(ids.contains(&"NewWorkspace".to_string()));
+        assert!(ids.contains(&"ManageWorkspaces".to_string()));
         assert!(ids.contains(&"NavigateUp.alternate".to_string()));
         assert!(ids.contains(&"RefreshDirectory.alternate".to_string()));
     }

@@ -245,6 +245,7 @@ pub enum MacWindowAction {
     InstallPin(Box<dyn Fn()>),
     CheckCaption { dark: bool, pinned: bool },
     IsVisible,
+    RestoreFromDock,
     Pin(bool),
     Hide,
 }
@@ -1083,6 +1084,31 @@ pub trait Platform: Send + Sync {
     fn mac_volume_info(&self, _path: &Path) -> (String, String) {
         Default::default()
     }
+    #[cfg(target_os = "macos")]
+    fn mac_finder_tags(&self, _path: &Path) -> Option<(Vec<String>, Option<u32>)> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    /// 外部拖放提交时读取 Command 和 Option, 不使用窗口缓存
+    fn mac_drop_modifiers(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_announce(&self, _message: &str, _urgent: bool) {}
+
+    #[cfg(target_os = "macos")]
+    /// # Safety
+    /// 在主线程调用, view 必须是当前窗口的有效 NSView
+    unsafe fn mac_share(
+        &self,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+        _paths: &[PathBuf],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(target_os = "macos")]
     fn mac_reveal(&self, _paths: &[PathBuf]) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())

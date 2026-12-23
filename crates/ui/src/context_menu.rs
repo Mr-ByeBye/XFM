@@ -284,6 +284,23 @@ pub fn file_menu(
         } else {
             xfm_core::tr("置顶")
         };
+        #[cfg(target_os = "macos")]
+        {
+            let owner = view.clone();
+            let targets = paths.clone();
+            menu = menu.item(PopupMenuItem::new(xfm_core::tr("分享...")).on_click(
+                move |_, w, cx| {
+                    let _ = owner.update(cx, |ws, cx| ws.share_files(&targets, w, cx));
+                },
+            ));
+            let owner = view.clone();
+            let targets = paths.clone();
+            menu = menu.item(
+                PopupMenuItem::new(xfm_core::tr("在 Finder 中显示")).on_click(move |_, w, cx| {
+                    let _ = owner.update(cx, |ws, cx| ws.reveal_in_finder(targets.clone(), w, cx));
+                }),
+            );
+        }
         let pins = paths.clone();
         let pin_view = view.clone();
         let color_view = view.clone();
@@ -551,12 +568,31 @@ impl Workspace {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+enum MenuTarget<'a> {
+    Listing(Option<&'a Entry>),
+    Drive(&'a Path),
+}
+#[cfg(windows)]
 impl Workspace {
+    fn has_menu_drive(&self, root: &Path) -> bool {
+        self.browser
+            .places
+            .iter()
+            .any(|p| p.kind == xfm_platform::PlaceKind::Volume && p.path == root)
+            || self
+                .browser
+                .drives
+                .rows
+                .iter()
+                .any(|(path, _)| path == root)
+    }
+
     fn open_shell_menu(
         &mut self,
         pane: PaneId,
         point: gpui::Point<gpui::Pixels>,
-        entry: Option<&Entry>,
+        target: MenuTarget<'_>,
         interaction: xfm_platform::ShellInteraction,
         window: &Window,
         cx: &mut Context<Self>,
@@ -579,10 +615,16 @@ impl Workspace {
         let tab = self.pane(pane).tab();
         let tab_id = tab.id;
         let directory = tab.path().to_owned();
-        let paths = self.menu_paths(pane, entry);
+        let (entry, paths, drive_menu) = match target {
+            MenuTarget::Drive(root) if self.has_menu_drive(root) => {
+                (None, vec![root.to_owned()], true)
+            }
+            MenuTarget::Drive(_) => return false,
+            MenuTarget::Listing(entry) => (entry, self.menu_paths(pane, entry), false),
+        };
         // 不同父目录的搜索结果通过绝对 PIDL 数组绑定, 不使用首项作为公共父目录
         let working_directory = crate::operations::common_parent(&paths)
-            .unwrap_or(&directory)
+            .unwrap_or_else(|| if drive_menu { &paths[0] } else { &directory })
             .to_owned();
         let entry = entry.cloned();
         let mut checked = Vec::new();
@@ -610,14 +652,19 @@ impl Workspace {
             }
         }
         let options = ShellMenuOptions {
-            blocked: self.menu_health.ids(),
+            blocked: if drive_menu && interaction.bridge.is_some() {
+                self.menu_health.drive_filters(interaction.extended)
+            } else {
+                self.menu_health.ids()
+            },
             can_reveal: paths.len() == 1 && (pane == PaneId::Results || tab.search.recursive()),
             all_pinned: self.marks.all_pinned(&paths),
             checked,
-            open_directory_in_pane: paths.len() == 1
-                && entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == Kind::Directory),
+            open_directory_in_pane: drive_menu
+                || paths.len() == 1
+                    && entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.kind == Kind::Directory),
             can_favorite: paths.len() <= 1
                 && entry.as_ref().is_none_or(|entry| {
                     matches!(entry.kind, Kind::Directory | Kind::File | Kind::Application)
@@ -699,7 +746,11 @@ impl Workspace {
                 let in_same_tab =
                     this.pane(pane).tab().id == tab_id && this.pane(pane).tab().path() == directory;
                 if matches!(result, Ok(ShellMenuAction::Invoked)) && in_same_tab {
-                    this.request_directory(pane, Intent::Refresh, window, cx);
+                    if drive_menu {
+                        this.refresh_drives(cx);
+                    } else {
+                        this.request_directory(pane, Intent::Refresh, window, cx);
+                    }
                     return;
                 }
                 if matches!(result, Ok(ShellMenuAction::Unconfirmed)) {
@@ -710,6 +761,17 @@ impl Workspace {
                     return;
                 }
                 if !in_same_tab || cancelled {
+                    return;
+                }
+                // 盘符不是普通文件, 禁止落入删除, 剪切和批量重命名等文件命令
+                if drive_menu {
+                    match result {
+                        Ok(ShellMenuAction::OpenDirectory) => {
+                            this.navigate(pane, paths[0].clone(), window, cx)
+                        }
+                        Err(error) => this.menu_error(false, error.kind(), cx),
+                        _ => {}
+                    }
                     return;
                 }
                 match result {

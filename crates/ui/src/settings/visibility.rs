@@ -1,4 +1,5 @@
 use super::*;
+mod places;
 use crate::sidebar::{GROUPS, place_label, preference_key, sidebar_key};
 use xfm_platform::PlaceKind;
 
@@ -27,10 +28,12 @@ pub(super) enum OptionKey {
     FolderSizes,
     Stripes,
     Compact,
+    DriveOneLine,
     CapacityInside,
     CapacityPercent,
     DocumentNumbers,
     CodeNumbers,
+    NetworkGroup,
     Sidebar(String),
     Common(&'static str),
 }
@@ -82,9 +85,21 @@ impl OptionKey {
             Self::Stripes => opts.hide_stripes = !checked,
             Self::DocumentNumbers => opts.document_line_numbers = checked,
             Self::CodeNumbers => opts.code_line_numbers = checked,
-            Self::Compact => opts.compact_drives = checked,
+            Self::Compact => {
+                opts.compact_drives = checked;
+                if checked {
+                    opts.drive_one_line = false;
+                }
+            }
+            Self::DriveOneLine => {
+                opts.drive_one_line = checked;
+                if checked {
+                    opts.compact_drives = false;
+                }
+            }
             Self::CapacityInside => opts.capacity_inside = checked,
             Self::CapacityPercent => opts.capacity_percent = checked,
+            Self::NetworkGroup => opts.network_sidebar_group = checked,
             Self::Sidebar(key) => {
                 if checked {
                     opts.hidden_sidebar.remove(&key);
@@ -264,6 +279,9 @@ impl Settings {
                                 opts.capacity_inside,
                             ),
                         ] {
+                            if id == "capacity-position" && opts.drive_one_line {
+                                continue;
+                            }
                             rows = rows
                                 .child(setting_row(
                                     label,
@@ -281,7 +299,41 @@ impl Settings {
                                 ))
                                 .child(divider(p));
                         }
-                        rows
+                        rows.when(!opts.capacity_percent, |rows| {
+                            rows.child(setting_row(
+                                xfm_core::tr("总容量"),
+                                xfm_core::tr("自动模式在单列且宽度足够时显示总容量"),
+                                p,
+                                RadioGroup::horizontal("capacity-total")
+                                    .children(["自动", "显示", "隐藏"].map(|name| {
+                                        Radio::new(name).small().label(xfm_core::tr(name))
+                                    }))
+                                    .selected_index(Some(match opts.capacity_total {
+                                        None => 0,
+                                        Some(true) => 1,
+                                        Some(false) => 2,
+                                    }))
+                                    .on_click(cx.listener(|this, i, w, cx| {
+                                        this.apply(
+                                            Change::CapacityTotal(
+                                                [None, Some(true), Some(false)][*i],
+                                            ),
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            ))
+                            .child(divider(p))
+                        })
+                        .child(self.view_switch(
+                            xfm_core::tr("盘符和容量同一行"),
+                            xfm_core::tr("每行一个磁盘, 容量显示在盘符右侧的容量条内"),
+                            OptionKey::DriveOneLine,
+                            opts.drive_one_line,
+                            p,
+                            cx,
+                        ))
+                        .child(divider(p))
                     })
                     .child(self.view_switch(
                         xfm_core::tr("紧凑磁盘布局"),
@@ -292,77 +344,6 @@ impl Settings {
                         cx,
                     ))
             }))
-            .child(self.section(Group::Places, p, cx, || {
-                let mut rows = div();
-                for (key, label) in GROUPS.iter().copied() {
-                    let label = xfm_core::tr(label);
-                    let mut entry = |name, hint: String, id: String| {
-                        rows = std::mem::replace(&mut rows, div()).child(divider(p)).child(
-                            self.view_switch(
-                                name,
-                                hint,
-                                OptionKey::Sidebar(id.clone()),
-                                !opts.hidden_sidebar.contains(&id),
-                                p,
-                                cx,
-                            ),
-                        );
-                    };
-                    entry(
-                        label,
-                        xfm_core::tr("隐藏分组会保留下方各项的选择").into(),
-                        key.into(),
-                    );
-                    if key == "favorites" {
-                        for favorite in main.favorites.items() {
-                            entry(
-                                xfm_core::tr("收藏项"),
-                                format!("{}  ({})", favorite.name, favorite.path.display()),
-                                sidebar_key("favorite", &favorite.path),
-                            );
-                        }
-                    } else if key == "volumes" {
-                        for place in main
-                            .browser
-                            .places
-                            .iter()
-                            .filter(|p| p.kind == PlaceKind::Volume)
-                        {
-                            entry(
-                                xfm_core::tr("磁盘"),
-                                place.path.display().to_string(),
-                                sidebar_key("volume", &place.path),
-                            );
-                        }
-                    } else if key == "common" {
-                        for (key, _, label) in crate::sidebar::SYSTEM_PLACES {
-                            if key == "dashboard" && !main.desktop.dashboard.enabled {
-                                continue;
-                            }
-                            rows = rows.child(divider(p)).child(self.view_switch(
-                                xfm_core::tr("常用位置"),
-                                xfm_core::tr(label),
-                                OptionKey::Common(key),
-                                !main.hidden_common_places.iter().any(|s| s == key),
-                                p,
-                                cx,
-                            ));
-                        }
-                        for place in &main.browser.places {
-                            if let Some(key) = preference_key(place.kind) {
-                                rows = rows.child(divider(p)).child(self.view_switch(
-                                    xfm_core::tr("常用位置"),
-                                    place_label(place).1,
-                                    OptionKey::Common(key),
-                                    !main.hidden_common_places.iter().any(|s| s == key),
-                                    p,
-                                    cx,
-                                ));
-                            }
-                        }
-                    }
-                }
-                rows
-            }))
+            .child(self.section(Group::Places, p, cx, || self.sidebar_tree(main, p, cx)))
     }
 }

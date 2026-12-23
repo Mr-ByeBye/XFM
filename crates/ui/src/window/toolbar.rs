@@ -757,6 +757,7 @@ impl Workspace {
         };
         let mut b = self.toolbar_tool(id, symbol, tip, Some(it.label), label_visible);
         let action: Option<&dyn gpui::Action> = match id {
+            "workspace-new" => Some(&NewWorkspace),
             "link-browse" => Some(&LinkBrowse),
             "move" => Some(&MoveOtherPane),
             "copy-other" => Some(&CopyOtherPane),

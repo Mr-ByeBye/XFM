@@ -813,7 +813,7 @@ impl Render for Properties {
         }
         #[cfg(target_os = "macos")]
         if !multi && allow_actions {
-            footer = footer.child(button("mac-info", "显示简介").on_click(cx.listener(
+            footer = footer.child(button("mac-info", "简介与标签...").on_click(cx.listener(
                 |v, _, _, cx| {
                     let api = v.api.clone();
                     let path = v.paths[0].clone();

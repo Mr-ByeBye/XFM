@@ -56,12 +56,7 @@ impl Workspace {
                                 .size(px(16.))
                                 .into_any_element()
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(self.browser.clouds.tab_title(tab)),
-                        ),
+                        .child(div().flex_1().truncate().child(self.tab_title(tab))),
                 )
                 .child(
                     div()
