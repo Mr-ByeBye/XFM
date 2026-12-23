@@ -71,7 +71,7 @@ sections! {
         windows ["设备复制和拖出兼容模式"]
         macos ["程序坞", "Dock"];
     ZipSave, Operations, "压缩包保存模式", ["ZIP", "快速保存", "完整校验"];
-    Safety, Operations, "删除与移动", ["默认删除方式", "永久删除确认键", "回车", "空格", "移动前确认", "永久删除", "快速删除"]
+    Safety, Operations, "删除与移动", ["默认删除方式", "删除确认键", "回车", "空格", "移动前确认", "永久删除", "快速删除"]
         windows ["外部剪切到本机同盘时确认", "移入回收站"]
         macos ["移到废纸篓"];
     SystemMenu, Menu, "系统菜单", ["在右键菜单显示终端"]
@@ -497,7 +497,7 @@ mod tests {
         for (group, key) in [
             (HomeMain, "首页独占显示"),
             (About, "启动时自动检查更新"),
-            (Safety, "永久删除确认键"),
+            (Safety, "删除确认键"),
             (General, "界面缩放"),
             (General, "使用系统图标的扩展名"),
             (Transfer, "后台传输完成通知"),

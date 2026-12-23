@@ -37,7 +37,6 @@ pub(super) fn open(
         xfm_core::i18n::render("{} ({} 项)", &[mode.label().to_string(), count.to_string()]);
     let fast = mode == DeleteMode::Fast;
     let recycle = mode == DeleteMode::Recycle;
-    let enter = enter && !recycle;
     let (key, width, height) = if fast {
         ("fast-delete", 440., 264.)
     } else {
@@ -76,7 +75,7 @@ pub(super) fn open(
                 if !window.is_window_active() || !window.has_active_dialog(cx) {
                     return;
                 }
-                if matches!(key.as_str(), "escape" | "space") || (!recycle && key == "enter") {
+                if matches!(key.as_str(), "escape" | "space" | "enter") {
                     cx.stop_propagation();
                     window.prevent_default();
                     if key == "escape" {
@@ -105,8 +104,8 @@ pub(super) fn open(
         let dialog = position
             .place(dialog, window, header, px(width), px(height))
             .confirm()
-            // 仅回收站沿用组件的 Enter 确认, 永久删除仅接受明确点击或指定确认键.
-            .keyboard(recycle)
+            // 统一由上面的按键处理器确认, 避免组件额外响应回车
+            .keyboard(false)
             .button_props(if recycle {
                 buttons
             } else {
@@ -193,7 +192,7 @@ pub(super) fn open(
 mod tests {
     use super::*;
     #[test]
-    fn permanent_delete_only_accepts_one_fresh_unmodified_key() {
+    fn delete_only_accepts_one_fresh_unmodified_key() {
         for (enter, expected, other) in [(false, "space", "enter"), (true, "enter", "space")] {
             assert!(confirm_key(expected, enter, false, true));
             assert!(!confirm_key(expected, enter, true, true));

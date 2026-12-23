@@ -16,7 +16,7 @@ resolver = "3"
 
 [workspace.package]
 # 发布号 vYYYYMMDDNN, Cargo 使用 年.月日.当日序号
-version = "2026.1224.5"
+version = "2026.1224.6"
 edition = "2024"
 publish = false
 

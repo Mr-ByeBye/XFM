@@ -681,10 +681,10 @@ impl Settings {
                             );
                         let rows = rows.child(group).child(divider(p));
                         let rows = rows.child(setting_row(
-                            xfm_core::tr("永久删除确认键"),
-                            xfm_core::tr("适用于永久删除和快速删除, Esc 取消"),
+                            xfm_core::tr("删除确认键"),
+                            xfm_core::tr("适用于全部三种删除方式, Esc 取消"),
                             p,
-                            RadioGroup::horizontal("permanent-confirm-key")
+                            RadioGroup::horizontal("delete-confirm-key")
                                 .children([xfm_core::tr("空格"), xfm_core::tr("回车")])
                                 .selected_index(Some(usize::from(owner.read(cx).desktop.delete_with_enter)))
                                 .on_click(cx.listener(|this, index, w, cx| {

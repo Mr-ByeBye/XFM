@@ -1972,7 +1972,7 @@ fn legacy_layout_and_update_defaults() {
 }
 
 #[test]
-fn permanent_confirmation_is_opt_in_and_survives_restart() {
+fn delete_with_enter_is_opt_in_and_survives_restart() {
     let mut prefs: DesktopPreferences = serde_json::from_str("{}").unwrap();
     assert!(!prefs.delete_with_enter);
     prefs.delete_with_enter = true;
