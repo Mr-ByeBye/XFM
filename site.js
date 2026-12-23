@@ -32,11 +32,14 @@ let releases=cachedReleases;
 function downloadLink(a){return a?.browser_download_url?.startsWith(repo+'/releases/download/')?esc(a.browser_download_url):repo+'/releases'}
 function downloads(){
  let r=releases[0];
- $('#version').innerHTML=`<i></i>${esc(r.tag_name)} ${r.prerelease?t('预览版','Pre-release'):t('已发布','available')} ${svg('next',13)}`;
+ $('#version').innerHTML=`<i></i>${esc(r.tag_name)} ${t('正式版','Latest release')} ${svg('next',13)}`;
  $('#downloads').innerHTML=['win','apple'].map((os,i)=>{
  const a=r.assets.find(x=>x.name.endsWith(i?'macOS-arm64.dmg':'Windows-x64.zip'));
  return `<a class="download ${os}" href="${downloadLink(a)}" title="${esc(a?.name||'Releases')}">${svg(os,21)}${i?t('下载 macOS 版','Get for macOS'):t('下载 Windows 版','Get for Windows')}</a>`
  }).join('');
+}
+function noteText(s){
+ return s.replace(/本预览版/g,'本版本').replace(/预览版/g,'版本').replace(/macOS preview/gi,'macOS build').replace(/this preview/gi,'This build').replace(/[，、]/g,', ').replace(/。/g,'. ').replace(/[“”]/g,'"').replace(/：/g,': ').replace(/（/g,'(').replace(/）/g,')').trim().replace(/[.,:;!?]+$/,'')
 }
 function notes(r){
  const raw=r.body.replace(/\r/g,'').split(/\n---/)[0].split(/^### What's new/im);
@@ -44,21 +47,30 @@ function notes(r){
  const groups=part.split(/^#### /m);
  return groups.map((group,i)=>{
   const lines=group.trim().split('\n');
-  const title=i?'<h3>'+esc(lines.shift())+'</h3>':'';
-  const items=lines.filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1')).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`/g,'')+'</li>').join('');
-  return items?title+'<ul>'+items+'</ul>':''
+  const title=i?'<h3>'+esc(noteText(lines.shift()))+'</h3>':'';
+  const items=lines.filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(noteText(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1'))).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`/g,'')+'</li>').join('');
+  let shot=''
+  if(r.tag_name==='v2026122315'){
+   const k=en?['','network','clouds','home'][i]:['','network','','clouds','home'][i]
+   if(k){
+    const alt={network:t('网络位置与存储连接','Network locations and connections'),clouds:t('侧边栏中的 iCloud Drive, Google Drive 和阿里云盘','Cloud drives in the sidebar'),home:t('首页中的目录组合, 工作区和最近文件','Folder pairs, workspaces and recent files on Home')}[k]
+    const path='art/xfm-2315-'+k+'.png'
+    shot='<a class="release-shot" href="'+path+'" target="_blank" rel="noopener"><img loading="lazy" src="'+path+'" alt="'+alt+'"></a>'
+   }
+  }
+  return items?title+'<ul>'+items+'</ul>'+shot:''
  }).join('')
 }
 function historyView(){
- $('#log').innerHTML=releases.map((r,i)=>`<details ${i?'':'open'}><summary>${esc(r.tag_name)} ${i?'':`<em>${r.prerelease?t('预览版','Pre-release'):t('最新版','Latest')}</em>`}<span>${r.tag_name.slice(1,5)}-${r.tag_name.slice(5,7)}-${r.tag_name.slice(7,9)}</span>${svg('down')}</summary>
- ${notes(r)}<div class="files">${r.assets.map(a=>`<a href="${downloadLink(a)}" title="${esc(a.name+' '+(a.digest||''))}">${a.name.endsWith('.zip')?'Windows x64':a.name.endsWith('.dmg')?'macOS ARM64':'SHA256SUMS'} ${a.size>1024?' · '+(a.size/1048576).toFixed(1)+' MB':''} ${svg('arrow',13)}</a>`).join('')}</div></details>`).join('');
+ $('#log').innerHTML=releases.map((r,i)=>`<details ${i?'':'open'}><summary>${esc(r.tag_name)} ${i?'':`<em>${t('最新版','Latest')}</em>`}<span>${r.tag_name.slice(1,5)}-${r.tag_name.slice(5,7)}-${r.tag_name.slice(7,9)}</span>${svg('down')}</summary>
+ ${notes(r)}<div class="files">${r.assets.filter(a=>/\.(zip|dmg)$|^SHA256SUMS\.txt$/.test(a.name)).map(a=>`<a href="${downloadLink(a)}" title="${esc(a.name+' '+(a.digest||''))}">${a.name.endsWith('.zip')?'Windows x64':a.name.endsWith('.dmg')?'macOS ARM64':'SHA256SUMS'} ${a.size>1024?' · '+(a.size/1048576).toFixed(1)+' MB':''} ${svg('arrow',13)}</a>`).join('')}</div></details>`).join('');
 }
 async function checkReleases(){
  if(location.protocol==='file:')return;
  try{
  let response=await fetch('https://api.github.com/repos/Mr-ByeBye/XFM/releases?per_page=30',{signal:AbortSignal.timeout(6500)});
  if(!response.ok)return;
- const rows=(await response.json()).filter(r=>!r.draft&&/^v\d{10}$/.test(r.tag_name)&&typeof r.body==='string'&&['Windows-x64.zip','macOS-arm64.dmg','SHA256SUMS.txt'].every(s=>r.assets.some(a=>a.name.endsWith(s)&&a.browser_download_url.startsWith(repo+'/releases/download/'+r.tag_name+'/')))).sort((a,b)=>b.tag_name.localeCompare(a.tag_name));
+ const rows=(await response.json()).filter(r=>!r.draft&&(!r.prerelease||r.tag_name<'v2026122315')&&/^v\d{10}$/.test(r.tag_name)&&typeof r.body==='string'&&['Windows-x64.zip','macOS-arm64.dmg','SHA256SUMS.txt'].every(s=>r.assets.some(a=>a.name.endsWith(s)&&a.browser_download_url.startsWith(repo+'/releases/download/'+r.tag_name+'/')))).sort((a,b)=>b.tag_name.localeCompare(a.tag_name));
  if(rows.length&&rows[0].tag_name>=releases[0].tag_name){releases=rows;downloads();historyView()}
  }catch{/* Use the packaged release list offline. */}
 }
@@ -74,12 +86,14 @@ function page(){
  ['image',t('固定窗格与快速预览','Docked and quick previews'),t('按空格预览图片与文档, 查看照片 EXIF, 音视频 MediaInfo. Mac 可选系统 Quick Look','Preview documents, photo EXIF and audio or video MediaInfo. Choose Quick Look on Mac'),'preview'],
  ['settings',t('自定义工具栏','Custom toolbar'),t('拖动按钮调整顺序, 插入分隔线和弹性间隔, 排成适合你的布局.','Reorder actions, insert dividers and add flexible space to arrange the toolbar your way.'),'edit']];
  const faq=[
+ [t('如何添加 S3 或 R2 存储?','How do I connect to S3 or R2?'),t('打开网络位置, 选择 S3 兼容. 桶名和前缀都留空时需要列桶权限. 如果只有单桶权限, 填写该桶名称即可直连','Open Network locations and select S3 compatible. Leave the bucket and prefix blank if you can list buckets, or enter a specific bucket for direct access')],
+ [t('本地编辑会同步到远程服务器吗?','Do local edits sync back to the server?'),t('通过本地应用打开的远程缓存副本需要手动上传. 远程删除不经过本地回收站','Upload edited remote cache copies manually. Remote deletions bypass the local recycle bin')],
  [t('XFM Copy Engine 怎么加快文件复制?','How does XFM Copy Engine speed up copies?'),t('我为 XFM 写了这套复制引擎, 根据磁盘条件和文件大小安排读写. 小文件分批复制, 大文件按条件分段传输, Mac 上支持文件克隆时优先尝试同卷克隆. 我手边没有本地机械硬盘 (HDD), 还需要更多 HDD 实测数据','I built XFM Copy Engine to batch small files, split larger transfers when appropriate and use same-volume cloning on supported Macs. I don\'t have a local HDD, so hard drive performance still needs more testing')],
  [t('Windows 版的配置保存在哪里?','Where does Windows store my settings?'),t('新用户默认保存在 %LOCALAPPDATA%\\XFM. 如果程序旁的 config 目录已有会话, 备份或启动密码, 就会继续使用便携模式. 在设置 > 系统集成 > 配置存储中可以双向迁移','New installations use %LOCALAPPDATA%\\XFM. Existing portable profiles in the config folder are recognized. Switch modes under Settings > System Integration')],
- [t('预览版可以撤销哪些操作?','Which file operations can I undo?'),t('每个窗口保留最近 32 批操作. 记录完整时可撤销新建, 复制, 改名, 移动和回收. 永久删除和被覆盖的旧内容无法依靠撤销恢复, 重要文件请先备份','Each window keeps up to 32 batches. With complete records you can undo creation, copying, renaming, moving and recycling. Back up important files first. Undo cannot recover permanent deletions or overwritten data')],
+ [t('XFM 可以撤销哪些操作?','Which file operations can I undo?'),t('每个窗口保留最近 32 批操作. 记录完整时可撤销新建, 复制, 改名, 移动和回收. 永久删除和被覆盖的旧内容无法依靠撤销恢复, 重要文件请先备份','Each window keeps up to 32 batches. With complete records you can undo creation, copying, renaming, moving and recycling. Back up important files first. Undo cannot recover permanent deletions or overwritten data')],
  [t('怎样复制原始照片?','How do I copy the original photo?'),t('在桌面版的图片瀑布流中右键选择“复制图片文件”, 粘贴后保留原有格式、大小和元数据. 要把画面粘贴到绘图软件, 请选择“复制图像像素”.','In the desktop gallery, right-click a photo and choose Copy image file to preserve its format, size and metadata. Choose Copy image pixels to paste into a drawing app.')],
  [t('如何在 Windows 上浏览手机和平板?','Can I browse a phone or tablet on Windows?'),t('使用支持数据传输的 USB 线, 解锁设备并允许文件传输. 在侧边栏的便携设备组打开设备, 可在 XFM 内预览和双向拖放文件. 设备上的删除是永久删除.','Connect a compatible device with a USB data cable, unlock it and allow file transfer. Open it under Portable devices to preview and drag files between panes in XFM. Deleting a file on the device is permanent.')],
- [t('XFM 免费吗?','Is XFM free?'),t('当前预览版免费使用, 无需注册或登录. 可通过 GitHub Issues 反馈问题.','The preview is free to use. No account is required. You can send feedback via GitHub Issues.')],
+ [t('XFM 免费吗?','Is XFM free?'),t('XFM 免费使用, 无需注册或登录. 可通过 GitHub Issues 反馈问题.','XFM is free to use. No account is required. You can send feedback via GitHub Issues.')],
  [t('如何安装 Windows 版和 Mac 版?','How do I install XFM?'),t('Windows x64 用户请将 ZIP 完整解压到可写目录, 再打开 XFM.exe. Apple 芯片 Mac 用户请打开 DMG, 将 XFM 拖到应用程序目录. Mac 版使用本地签名, 暂未经过 Apple 公证, 请从官方 Releases 下载并核对 SHA-256.','On Windows x64, extract the ZIP to a writable folder and open XFM.exe. On Apple silicon, open the DMG and drag XFM to Applications. The Mac build is locally signed and not notarized by Apple. Download it from the official Releases page and verify its SHA-256.')],
  [t('网页演示会访问我的文件吗?','Can the demo see my files?'),t('不会. 窗口使用虚拟目录和示例文件, 搜索和文件操作只在当前页面内生效. 刷新页面或重置演示即可还原.','No. The demo uses sample files. Search and file operations run inside the page. Reload or reset the demo to undo all changes.')],
  [t('如何更新到新版本?','How do I update?'),t('在设置 > 关于 XFM 中检查更新. Windows 版在确认后的下次启动安装, Mac 版请退出后替换应用. 较早的版本如果无法自动更新, 请手动下载最新安装包.','Check for updates in Settings > About XFM. Windows installs a confirmed update at next launch. On Mac, quit and replace the app. If an old build cannot update, download the latest package manually.')]];
@@ -92,10 +106,10 @@ function page(){
  <p>${t('为 Windows 和 macOS 打造的轻量级原生双栏文件管理器','A lightweight, native dual-pane file manager for Windows and macOS.')}</p>
  <div id="downloads"></div>
  <div class="traits">${[t('免费使用','Free to use'),t('无广告','Ad-free'),t('无需登录','No account'),t('本地优先','Local-first')].map(x=>`<span>${x}</span>`).join('')}</div>
- <aside class="early-note" role="note">
- <strong>${t('写给试用 XFM 的你','A note from the developer')}</strong>
- <div>${t('XFM 还在早期开发阶段, 有些地方可能不尽如人意. 我会尽力把每个细节做得更好','XFM is still in early development. Some things may feel rough, and I am working to improve them')}</div>
- <div>${t('如果哪里用着不顺手, 欢迎','If something gets in your way, ')}<a href="${repo}/issues">${t('告诉我','let me know')} ${svg('arrow',13)}</a></div>
+ <aside class="early-note">
+ <strong>${t('网络存储与自定义首页','Network storage and a customizable Home')}</strong>
+ <div>${t('把本地目录与云端存储保存为一组, 从首页打开双栏, 拖放文件即可传输','Pair a local folder with cloud storage, open both panes from Home and drag files to transfer them')}</div>
+ <a href="#releases">${t('查看截图和更新内容','See screenshots and release notes')} ${svg('next',13)}</a>
  </aside></div>
  <section class="wrap" id="try"><div class="demoBar"><b>${svg('pointer',18)}${t('交互演示','Live demo')}</b><span>${t('试试拖放文件, 或选中文件按空格预览','Drag files or press Space to preview a selection')}</span>
  <button onclick="resetDemo()">${svg('reset',15)}${t('重置','Reset')}</button><button id="zoom" onclick="zoomDemo()"></button></div>

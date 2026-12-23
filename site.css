@@ -27,3 +27,5 @@ body:has(.zoom){overflow:hidden}#try.zoom{position:fixed;inset:0;z-index:9;paddi
 #log h3{font-size:16px;color:var(--ink);margin:20px 0 8px}
 #log li{overflow-wrap:anywhere}
 @media(max-width:760px){.early-note{padding:12px 14px;margin-top:19px;font-size:13px}.early-note strong{font-size:14px}.metrics strong{font-size:clamp(15px,4.5vw,24px)}}
+
+#log .release-shot{display:block;max-width:100%;width:fit-content;margin:16px auto 24px;cursor:zoom-in}#log .release-shot img{display:block;max-width:100%;height:auto;border-radius:8px;box-shadow:0 6px 20px var(--lift)}
