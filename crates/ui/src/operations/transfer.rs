@@ -88,6 +88,8 @@ pub(super) struct Queue {
     next_id: usize,
     pub expanded: bool,
     local_cut: Option<u32>,
+    #[cfg(windows)]
+    publish_epoch: u64,
     cut_paths: Vec<PathBuf>,
     pub waiting: VecDeque<Transfer>,
     pub current: Option<Transfer>,
@@ -276,14 +278,50 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        let queue = &mut self.operations.queue;
+        queue.publish_epoch = queue.publish_epoch.wrapping_add(1);
+        let seq = self
+            .browser
+            .platform
+            .clipboard_sequence()
+            .filter(|s| *s != 0);
+        self.publish_windows_files(paths, cut, seq, true, w, cx)
+    }
+    #[cfg(windows)]
+    fn publish_windows_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cut: bool,
+        sequence: Option<u32>,
+        retry: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = crate::title_bar::native_handle(w)
             .ok_or_else(|| io::Error::other(xfm_core::tr("无法获取窗口")))
             .and_then(|h| {
                 self.browser
                     .platform
-                    .set_clipboard_files(h, &paths, cut, None)
+                    .set_clipboard_files(h, &paths, cut, sequence)
             });
         match result {
+            // 远程剪贴板同步期间可能暂时无法独占. 只允许尚未发布的最新请求重试一次.
+            Err(e) if retry && sequence.is_some() && e.kind() == io::ErrorKind::WouldBlock => {
+                let epoch = self.operations.queue.publish_epoch;
+                let timer = cx.background_executor().timer(Duration::from_millis(65));
+                cx.spawn_in(w, async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update_in(cx, move |v, w, cx| {
+                        if v.operations.queue.publish_epoch == epoch
+                            && !v.privacy.active()
+                            && w.is_window_active()
+                        {
+                            v.publish_windows_files(paths, cut, sequence, false, w, cx)
+                        }
+                    });
+                })
+                .detach();
+            }
             Ok(sequence) => {
                 let queue = &mut self.operations.queue;
                 queue.local_cut = (cut && sequence != 0).then_some(sequence);
@@ -1046,6 +1084,7 @@ mod tests {
             deferred_conflict: None,
             cancelling: false,
             deleting: false,
+            recycling: false,
             replay: None,
             creation_draft: None,
             rename_editor: None,

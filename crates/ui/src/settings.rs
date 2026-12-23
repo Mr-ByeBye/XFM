@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 mod backup;
+mod dashboard;
 mod file_icons;
 mod header_menu;
 #[cfg(windows)]
@@ -54,6 +55,7 @@ enum Category {
     Appearance,
     Toolbar,
     Panels,
+    Dashboard,
     Visibility,
     Search,
     Preview,
@@ -70,6 +72,7 @@ impl Category {
         Self::Appearance,
         Self::Toolbar,
         Self::Panels,
+        Self::Dashboard,
         Self::Visibility,
         Self::Search,
         Self::Preview,
@@ -85,6 +88,7 @@ impl Category {
         match self {
             Self::Appearance => xfm_core::tr("外观与主题"),
             Self::Toolbar => xfm_core::tr("工具栏"),
+            Self::Dashboard => xfm_core::tr("首页"),
             Self::Panels => xfm_core::tr("标签页与面板"),
             Self::Visibility => xfm_core::tr("侧边栏"),
             Self::Search => xfm_core::tr("搜索"),
@@ -103,6 +107,7 @@ impl Category {
             Self::Appearance => "theme",
             Self::Toolbar => "settings",
             Self::Panels => "dual",
+            Self::Dashboard => "dashboard",
             Self::Visibility => "sidebar",
             Self::Search => "search",
             Self::Preview => "preview-pane",
@@ -117,6 +122,9 @@ impl Category {
 }
 
 enum Change {
+    RecentExclusions(xfm_core::NativeIconExtensions),
+    DashboardEnabled(bool),
+    Dashboard(dashboard::Edit),
     UiScale(u16),
     HideShortcutExtension(bool),
     Backup(xfm_core::BackupSettings),
@@ -213,6 +221,7 @@ pub struct Settings {
     keys: keys::KeyEditor,
     backup: backup::Editor,
     file_icons: file_icons::Editor,
+    recent_exclusions: file_icons::Editor,
     _owner_changes: Subscription,
     _bounds: Subscription,
 }
@@ -223,7 +232,10 @@ impl Workspace {
     }
 
     pub(crate) fn open_usage_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
-        self.open_settings_at(Some(Category::Panels), Some(Group::List), w, cx);
+        self.open_settings_at(Some(Category::Dashboard), Some(Group::HomeHistory), w, cx);
+    }
+    pub(crate) fn open_home_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Some(Category::Dashboard), None, w, cx);
     }
     pub(crate) fn open_about(&mut self, owner_window: &Window, cx: &mut Context<Self>) {
         self.open_settings_at(Some(Category::About), None, owner_window, cx);
@@ -336,6 +348,19 @@ impl Workspace {
                         catalog: Default::default(),
                         integration: Default::default(),
                         keys: Default::default(),
+                        recent_exclusions: file_icons::Editor::new(
+                            main_view
+                                .read(cx)
+                                .desktop
+                                .dashboard
+                                .exclusions
+                                .as_ref()
+                                .map(|e| e.text())
+                                .unwrap_or_default(),
+                            true,
+                            window,
+                            cx,
+                        ),
                         file_icons: file_icons::Editor::new(
                             main_view
                                 .read(cx)
@@ -343,6 +368,7 @@ impl Workspace {
                                 .view
                                 .native_icon_extensions
                                 .text(),
+                            false,
                             window,
                             cx,
                         ),
@@ -581,6 +607,9 @@ impl Settings {
             Change::Restore | Change::RestorePage(Category::Appearance)
         ) {
             self.file_icons.restore(window, cx);
+            if matches!(&change, Change::Restore) {
+                self.recent_exclusions.clear(window, cx);
+            }
         }
         if matches!(
             &change,
@@ -599,10 +628,7 @@ impl Settings {
         let owner = self.owner.clone();
         let _ = self.owner_window.update(cx, |_, main, cx| {
             let _ = owner.update(cx, |workspace, cx| {
-                let recent = (
-                    workspace.desktop.view.remember_files,
-                    workspace.desktop.view.frequent_first,
-                );
+                let recent = workspace.desktop.view.remember_files;
                 let sizes_enabled = workspace.desktop.view.folder_sizes;
                 let station_hidden = workspace.desktop.view.hide_collection;
                 let shortcuts_changed = matches!(
@@ -621,6 +647,34 @@ impl Settings {
                 let color_icons = workspace.desktop.view.color_icons;
                 let zoom = workspace.desktop.view.zoom_percent();
                 match change {
+                    Change::RecentExclusions(value) => {
+                        workspace.desktop.dashboard.exclusions = Some(value);
+                        workspace.desktop.dashboard.suffix = None;
+                    }
+                    Change::DashboardEnabled(enabled) => {
+                        workspace.desktop.dashboard.enabled = enabled;
+                        if !enabled {
+                            let home = workspace.home().to_owned();
+                            for id in [PaneId::Left, PaneId::Right] {
+                                let pane = &mut workspace.panes[id.index()];
+                                let active = xfm_core::is_dashboard(pane.tab().path())
+                                    && pane.tab().navigation.pending().is_none();
+                                for tab in &mut pane.tabs {
+                                    tab.navigation.replace_dashboard(&home);
+                                }
+                                if active {
+                                    pane.sync_address(main, cx);
+                                    workspace.request_directory(
+                                        id,
+                                        xfm_core::Intent::Refresh,
+                                        main,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Change::Dashboard(edit) => edit.apply(&mut workspace.desktop.dashboard),
                     Change::UiScale(percent) => workspace.desktop.view.ui_scale = percent,
                     Change::HideShortcutExtension(hide) => {
                         workspace.desktop.view.hide_lnk_extension = hide
@@ -877,16 +931,10 @@ impl Settings {
                         cx,
                     );
                 }
-                if recent
-                    != (
-                        workspace.desktop.view.remember_files,
-                        workspace.desktop.view.frequent_first,
-                    )
-                {
+                if recent != workspace.desktop.view.remember_files {
                     workspace
                         .marks
                         .restore_recent(workspace.marks.recent.clone(), &workspace.desktop.view);
-                    workspace.reorder_marks(cx);
                 }
                 if sizes_enabled && !workspace.desktop.view.folder_sizes {
                     workspace.reset_size_cache();

@@ -44,10 +44,13 @@ sections! {
     TabButtons, Toolbar, "标签栏图标", ["分栏浏览按钮","树形列表","分栏浏览","标签栏"];
     Buttons, Toolbar, "工具栏布局", ["隐藏", "项目", "弹性间隔", "分隔线", "搜索框", "自动分行", "从此项换行", "恢复工具栏布局...", "移除分隔线", "移除弹性间隔"];
     Labels, Toolbar, "按钮文字与图标", ["左侧工具栏显示文字", "右侧工具栏显示文字", "工具栏图标大小 (px)"];
+    HomeMain, Dashboard, "首页功能", ["启用首页", "关闭首页"];
+    HomeLayout, Dashboard, "首页布局", ["首页", "常用目录组合", "工作区", "最近访问的目录", "最近文件", "常用位置", "显示数量", "显示", "折叠", "上移", "下移", "分区顺序", "恢复默认布局"];
+    HomeHistory, Dashboard, "访问记录", ["启用最近访问的目录列表", "启用最近使用的文件列表", "后缀排除模式", "排除后缀", "扩展名"];
     Layout, Panels, "布局与主目录", ["面板布局", "默认启用树形列表", "主目录", "单栏", "左右双栏", "上下双栏", "恢复系统主目录"];
     Tabs, Panels, "标签页", ["标签页布局", "左栏标签位置", "右栏标签位置", "标签页轮廓", "新建标签页按钮位置", "标签页关闭按钮", "双击关闭标签页", "横向", "竖向", "竖向标签页", "全部标签页", "仅选中标签页", "跟随最后一个标签页", "始终固定在最右侧", "始终显示", "悬停时显示", "始终隐藏"];
     Address, Panels, "地址栏", ["地址栏回车在新标签页打开", "地址栏路径补全", "在地址栏显示导航按钮"];
-    List, Panels, "文件列表", ["记住文件使用频率", "常用文件优先", "显示隐藏项数量", "显示文件夹大小", "整行选择", "双击空白处返回上一级目录", "显示行分割线", "交替行颜色", "显示文件列表滚动条", "框选"];
+    List, Panels, "文件列表", ["显示隐藏项数量", "显示文件夹大小", "整行选择", "双击空白处返回上一级目录", "显示行分割线", "交替行颜色", "显示文件列表滚动条", "框选"];
     Photos, Panels, "照片流", ["照片流显示文件夹","照片流显示其他文件","拍摄时间","时间轴","瀑布流"];
     View, Panels, "视图与缩放", ["Ctrl+滚轮缩放图标", "显示方式快捷键", "照片流", "Ctrl+Shift", "Ctrl+Alt", "自定义"];
     Sidebar, Visibility, "侧边栏与驿站", ["显示侧边栏", "侧边栏位置", "启用文件驿站", "保存驿站文本时询问格式", "文件驿站位置", "紧凑显示文件驿站", "工具面板"];
@@ -593,6 +596,11 @@ mod tests {
         }
         assert!(Group::Results.hit("独立结果").is_some());
         assert!(Group::Pane.hit("预览位置").is_some());
+        assert!(Group::HomeMain.hit("关闭首页").is_some());
+        assert!(Group::HomeHistory.hit("后缀排除模式").is_some());
+        assert!(Group::HomeLayout.category() == Category::Dashboard);
+        assert!(Group::HomeLayout.hit("常用目录组合").is_some());
+        assert!(Group::HomeHistory.hit("启用最近访问的目录列表").is_some());
         assert!(Group::List.hit("整行").is_some());
         assert!(Group::Photos.hit("照片流").is_some());
         assert!(matches_text("Ctrl + Shift + 1", &compact("ctrl+SHIFT +1")));

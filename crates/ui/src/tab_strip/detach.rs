@@ -48,8 +48,20 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon("folder").text_color(p.folder).size(px(16.)))
-                        .child(div().flex_1().truncate().child(tab.title())),
+                        .child(if let Some(root) = self.browser.clouds.root(tab.path()) {
+                            self.browser.clouds.glyph(root, 16.)
+                        } else {
+                            icon("folder")
+                                .text_color(p.folder)
+                                .size(px(16.))
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(self.browser.clouds.tab_title(tab)),
+                        ),
                 )
                 .child(
                     div()

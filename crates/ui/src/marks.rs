@@ -28,7 +28,6 @@ pub(crate) struct Mark {
 #[derive(Default, Clone)]
 pub(crate) struct Priority {
     manual: HashSet<PathBuf>,
-    usage: std::collections::HashMap<PathBuf, u32>,
 }
 #[derive(Default)]
 pub(crate) struct Marks {
@@ -42,7 +41,6 @@ impl Priority {
     pub(crate) fn for_test(path: PathBuf) -> Self {
         Self {
             manual: HashSet::from([path]),
-            ..Default::default()
         }
     }
 }
@@ -62,16 +60,12 @@ impl Marks {
             list.truncate(256);
         }
         self.recent = files;
-        self.refresh_usage(view.remember_files && view.frequent_first);
     }
-    fn refresh_usage(&mut self, enabled: bool) {
-        let use_map = &mut Arc::make_mut(&mut self.pins).usage;
-        use_map.clear();
-        if enabled {
-            use_map.extend(self.recent.iter().map(|f| (f.path.clone(), f.opens)));
-        }
+    #[cfg(test)]
+    pub fn opened(&mut self, path: PathBuf) {
+        self.opened_with_size(path, None)
     }
-    pub fn opened(&mut self, path: PathBuf, frequent: bool) {
+    pub fn opened_with_size(&mut self, path: PathBuf, size: Option<u64>) {
         if !path.is_absolute() {
             return;
         }
@@ -80,11 +74,16 @@ impl Marks {
             .iter()
             .position(|f| f.path == path)
             .map_or(1, |i| entries.remove(i).opens.saturating_add(1));
-        entries.insert(0, xfm_core::FileUse { path, opens });
+        entries.insert(
+            0,
+            xfm_core::FileUse {
+                path,
+                opens,
+                size,
+                last_opened: Some(std::time::SystemTime::now()),
+            },
+        );
         entries.truncate(256);
-        if frequent {
-            self.refresh_usage(true);
-        }
     }
     pub fn from_saved(saved: Vec<FileMark>) -> Self {
         let mut marks = Self::default();
@@ -137,7 +136,6 @@ impl Marks {
     }
     fn apply(&mut self, changes: &xfm_filesystem::PathChanges) {
         if !self.recent.is_empty() {
-            let enabled = !self.pins.usage.is_empty();
             let mut seen = HashSet::new();
             // 只应用已提交的路径映射, 先按原路径计算, 交换名称时不会串到另一个文件.
             Arc::make_mut(&mut self.recent).retain_mut(|item| {
@@ -158,7 +156,6 @@ impl Marks {
                 }
                 seen.insert(item.path.clone())
             });
-            self.refresh_usage(enabled);
         }
         // 同时计算所有映射后再写入, 避免批量交换文件名时覆盖另一项的标记
         let updates: Vec<_> = self
@@ -197,62 +194,43 @@ impl Listing {
             return self;
         }
         self.order = self.normal_order.clone();
-        if priority.manual.is_empty() && priority.usage.is_empty() {
+        if priority.manual.is_empty() {
             return self;
         }
         let entries = &self.directory.entries;
         // 只为命中的文件保存行号. 分组仍是最外层, 先在各组置顶, 再调整非置顶文件的顺序.
-        let mut hits = Vec::new();
-        for (row, &i) in self.normal_order.iter().enumerate() {
-            let e = &entries[i];
-            if priority.manual.contains(&e.path) {
-                hits.push((row, None));
-            } else if e.kind == xfm_core::Kind::File
-                && let Some(&n) = priority.usage.get(&e.path)
-            {
-                hits.push((row, Some(std::cmp::Reverse(n))));
-            }
-        }
+        let hits: Vec<_> = self
+            .normal_order
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &i)| priority.manual.contains(&entries[i].path).then_some(row))
+            .collect();
         if hits.is_empty() {
             return self;
         }
         let bucket = |i: usize| self.sort.extra.group.map(|k| entries[i].bucket(k));
         let normal = &self.normal_order;
         let order = Arc::make_mut(&mut self.order);
-        for group in hits.chunk_by_mut(|a, b| bucket(normal[a.0]) == bucket(normal[b.0])) {
-            let first = group[0].0;
+        for group in hits.chunk_by(|&a, &b| bucket(normal[a]) == bucket(normal[b])) {
+            let first = group[0];
             let key = bucket(normal[first]);
             let start = if key.is_some() {
                 normal[..first].partition_point(|&i| bucket(i) < key)
             } else {
                 0
             };
-            let end = group[group.len() - 1].0 + 1;
-            // 只改组头至最后一条命中的区间. 置顶优先, 相同次数按原排序.
-            group.sort_unstable_by_key(|&(row, rank)| (rank, row));
-            let count = group.partition_point(|p| p.1.is_none());
+            let end = group[group.len() - 1] + 1;
             let mut dest = order[start..end].iter_mut();
-            for (&(row, _), slot) in group[..count].iter().zip(&mut dest) {
-                *slot = normal[row];
+            for (&row, slot) in group.iter().zip(&mut dest) {
+                *slot = normal[row]
             }
-            let unpinned = normal[start..end]
-                .iter()
-                .copied()
-                .filter(|&i| !priority.manual.contains(&entries[i].path));
-            let mut files =
-                group[count..]
+            for (slot, i) in dest.zip(
+                normal[start..end]
                     .iter()
-                    .map(|&(row, _)| normal[row])
-                    .chain(unpinned.clone().filter(|&i| {
-                        entries[i].kind == xfm_core::Kind::File
-                            && !priority.usage.contains_key(&entries[i].path)
-                    }));
-            for (slot, i) in dest.zip(unpinned) {
-                *slot = if entries[i].kind == xfm_core::Kind::File {
-                    files.next().unwrap_or(i)
-                } else {
-                    i
-                };
+                    .copied()
+                    .filter(|&i| !priority.manual.contains(&entries[i].path)),
+            ) {
+                *slot = i
             }
         }
         self
@@ -261,7 +239,6 @@ impl Listing {
     pub(crate) fn pinned(self, pins: &HashSet<PathBuf>) -> Self {
         self.ranked(&Priority {
             manual: pins.clone(),
-            ..Default::default()
         })
     }
 }
@@ -411,19 +388,26 @@ mod tests {
     use super::*;
     use xfm_core::{Directory, Entry, Kind, Sort};
     #[test]
+    fn recording_alone_never_promotes_executables() {
+        let mut marks = Marks::default();
+        let path = std::env::temp_dir().join("ZProbe.exe");
+        marks.opened(path.clone());
+        marks.opened(path.clone());
+        assert_eq!(marks.recent[0].opens, 2);
+        assert!(marks.pins.manual.is_empty());
+    }
+    #[test]
     fn recent_is_bounded_and_opt_out_discards_history() {
         let root = std::env::temp_dir();
         let mut m = Marks::default();
         for i in 0..270 {
-            m.opened(root.join(i.to_string()), true);
+            m.opened(root.join(i.to_string()));
         }
-        m.opened(root.join("200"), true);
+        m.opened(root.join("200"));
         assert_eq!(m.recent.len(), 256);
         assert_eq!(m.recent[0].opens, 2);
-        assert_eq!(m.pins.usage.len(), 256);
         m.restore_recent(m.recent.clone(), &Default::default());
         assert!(m.recent.is_empty());
-        assert!(m.pins.usage.is_empty());
     }
     #[test]
     fn ranking_preserves_group_boundaries_and_manual_pins() {
@@ -450,14 +434,17 @@ mod tests {
                 sort,
             );
             let mut p = Priority::default();
-            p.usage.insert("d.zip".into(), 9);
-            p.usage.insert("c.txt".into(), 1);
             p.manual.insert("e.zip".into());
-            assert_eq!(&*base.ranked(&p).order, &[2, 0, 4, 3, 1]);
+            let original = base.order.clone();
+            let mut expected = original.to_vec();
+            let index = expected.iter().position(|&i| i == 4).unwrap();
+            expected.remove(index);
+            expected.insert(2, 4);
+            assert_eq!(&*base.ranked(&p).order, expected.as_slice());
         }
     }
     #[test]
-    fn ranking_sparse_usage_in_large_grouped_list() {
+    fn ranking_sparse_pins_in_large_grouped_list() {
         let entries = (0..100_000)
             .map(|i| {
                 let name = format!("{i:06}.txt");
@@ -486,8 +473,8 @@ mod tests {
         let mut priority = Priority::default();
         for i in 0..256 {
             priority
-                .usage
-                .insert(format!("{:06}.txt", 99_999 - i).into(), 256 - i);
+                .manual
+                .insert(format!("{:06}.txt", 99_999 - i).into());
         }
         let mut times = Vec::new();
         for _ in 0..5 {
@@ -499,11 +486,11 @@ mod tests {
                     .order
                     .iter()
                     .copied()
-                    .eq((99_744..100_000).rev().chain(0..99_744))
+                    .eq((99_744..100_000).chain(0..99_744))
             );
         }
         times.sort();
-        eprintln!("100k entries, 256 frequent, median {:?}", times[2]);
+        eprintln!("100k entries, 256 pinned, median {:?}", times[2]);
     }
     #[test]
     fn usage_tracks_tree_moves_swaps_and_deleted_files() {
@@ -511,10 +498,10 @@ mod tests {
         let a = std::env::temp_dir().join("src");
         let b = a.with_file_name("dst");
         let c = a.with_file_name("gone");
-        m.opened(c.clone(), true);
-        m.opened(a.join("item"), true);
-        m.opened(a.join("item"), true);
-        m.opened(b.join("item"), true);
+        m.opened(c.clone());
+        m.opened(a.join("item"));
+        m.opened(a.join("item"));
+        m.opened(b.join("item"));
         assert_eq!(m.paths().count(), 3);
         m.apply(&BTreeMap::from([
             (a.clone(), Some(b.clone())),
@@ -523,7 +510,6 @@ mod tests {
         ]));
         assert_eq!(m.recent.len(), 2);
         assert_eq!(m.recent[0].path, a.join("item"));
-        assert_eq!(m.pins.usage[&b.join("item")], 2);
     }
     #[test]
     fn pinning_preserves_sort_filters_and_restores_exact_order() {
@@ -553,8 +539,8 @@ mod tests {
         ]);
         let base = Listing::new(dir.clone(), Sort::default());
         let mut priority = Priority::default();
-        priority.usage.insert("a/z".into(), 4);
-        assert_eq!(&*base.clone().ranked(&priority).order, &[1, 2, 0]);
+
+        assert_eq!(base.clone().ranked(&priority).order, base.order);
         priority.manual.insert("a/a".into());
         assert_eq!(&*base.clone().ranked(&priority).order, &[0, 1, 2]);
         let list = base.clone().pinned(&pins);

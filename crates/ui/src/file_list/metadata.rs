@@ -174,6 +174,8 @@ impl Workspace {
         });
         let local = crate::browser::drive_for(&self.browser.places, self.pane(id).tab().path())
             == Some(xfm_platform::DriveKind::Fixed);
+
+        let local = local || self.cloud_path(self.pane(id).tab().path());
         if !media && !local {
             return;
         }

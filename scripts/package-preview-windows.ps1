@@ -16,7 +16,7 @@ try {
     $stage = New-Item -ItemType Directory -Path "$temp/XFM"
     Copy-Item -LiteralPath $Executable -Destination "$stage/XFM.exe"
     Copy-Item -LiteralPath LICENSE -Destination "$stage/LICENSE.txt"
-    Copy-Item -LiteralPath packaging/Preview.txt -Destination $stage
+    Copy-Item -LiteralPath packaging/Preview.txt -Destination "$stage/Readme.txt"
     Copy-Item -LiteralPath vendor/gpui/LICENSE-APACHE -Destination "$stage/GPUI-LICENSE.txt"
     $licenses = cargo tree --locked --offline -p xfm --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p} | {l}'
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read license information' }
@@ -31,7 +31,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, "$temp/preview.zip",
         [IO.Compression.CompressionLevel]::SmallestSize, $true)
     Expand-Archive -LiteralPath "$temp/preview.zip" -DestinationPath "$temp/check"
-    $expected = 'LICENSE.txt','GPUI-LICENSE.txt','Preview.txt','ThirdParty.txt','XFM.exe'
+    $expected = 'LICENSE.txt','GPUI-LICENSE.txt','Readme.txt','ThirdParty.txt','XFM.exe'
     if (Compare-Object $expected (Get-ChildItem "$temp/check/XFM" -Force -Recurse).Name) { throw 'Unexpected ZIP contents' }
     foreach ($name in $expected) {
         $source = if ($name -eq 'XFM.exe') { $Executable } else { Join-Path $stage.FullName $name }

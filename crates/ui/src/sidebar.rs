@@ -308,6 +308,7 @@ fn capacity_row(
 pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("favorites", "收藏夹"),
     ("common", "常用目录"),
+    ("cloud", "云盘"),
     #[cfg(windows)]
     ("portable", "便携设备"),
     ("volumes", "磁盘与位置"),
@@ -379,6 +380,9 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
         .copied()
         .enumerate()
         .filter(|(_, (key, _))| {
+            if *key == "cloud" && workspace.browser.clouds.rows.is_empty() {
+                return false;
+            }
             #[cfg(windows)]
             if *key == "portable" {
                 return !workspace.browser.portable.is_empty() && !workspace.sidebar_hidden(key);
@@ -396,6 +400,17 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 .iter()
                 .enumerate()
                 .filter(|(_, place)| {
+                    if key == "volumes"
+                        && !workspace.sidebar_hidden("cloud")
+                        && workspace
+                            .browser
+                            .clouds
+                            .rows
+                            .iter()
+                            .any(|r| !r.offline && r.path == place.path)
+                    {
+                        return false;
+                    }
                     (place.kind != PlaceKind::Volume
                         || !workspace.item_hidden("volume", &place.path))
                         && !workspace
@@ -651,6 +666,13 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                     cx.notify();
                                 })),
                         )
+                        .when(key == "cloud", |heading| {
+                            heading.child(
+                                tool("add-cloud", "plus", Some(xfm_core::tr("添加云盘"))).on_click(
+                                    cx.listener(|ws, _, w, cx| ws.edit_cloud(None, w, cx)),
+                                ),
+                            )
+                        })
                         .when(key == "volumes", |heading| {
                             heading.child(
                                 tool(
@@ -708,6 +730,39 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                         ),
                 )
                 .when(!collapsed, |rows| {
+                    let rows = rows.when(key == "cloud", |rows| {
+                        rows.children(workspace.browser.clouds.rows.iter().enumerate().map(
+                            |(index, row)| {
+                                let owner = cx.weak_entity();
+                                let item = row.clone();
+                                let edit = item.clone();
+                                let label = if row.offline {
+                                    format!("{} ({})", row.label, xfm_core::tr("不可用"))
+                                } else {
+                                    row.label.clone()
+                                };
+                                let tip = format!(
+                                    "{}\n{}",
+                                    row.path.display(),
+                                    xfm_core::tr("文件更改可能同步到其他设备")
+                                );
+                                location_with_icon(
+                                    workspace.browser.clouds.glyph(row, 16.),
+                                    label,
+                                    current == row.path,
+                                    p,
+                                )
+                                .id(("cloud-root", index))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |ws, _, w, cx| {
+                                    ws.open_cloud(item.clone(), false, w, cx)
+                                }))
+                                .context_menu(move |menu, _, _| {
+                                    Workspace::cloud_actions(menu, &owner, edit.clone())
+                                })
+                            },
+                        ))
+                    });
                     // 优先展示无盘符设备, 避免磁盘较多时入口落到文件驿站的分隔线下方
                     #[cfg(windows)]
                     let rows = rows.when(key == "portable", |d| {
@@ -718,7 +773,8 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                             SYSTEM_PLACES
                                 .into_iter()
                                 .filter(|(key, _, _)| {
-                                    !workspace.hidden_common_places.iter().any(|s| s == key)
+                                    (*key != "dashboard" || workspace.desktop.dashboard.enabled)
+                                        && !workspace.hidden_common_places.iter().any(|s| s == key)
                                 })
                                 .map(|(key, symbol, title)| {
                                     let home = key == "dashboard";
@@ -890,6 +946,14 @@ pub(crate) fn preference_key(kind: PlaceKind) -> Option<&'static str> {
 }
 
 fn location_row(symbol: &'static str, label: String, selected: bool, p: Palette) -> Div {
+    location_with_icon(
+        icon(symbol).text_color(if selected { p.accent } else { p.muted }),
+        label,
+        selected,
+        p,
+    )
+}
+fn location_with_icon(glyph: impl IntoElement, label: String, selected: bool, p: Palette) -> Div {
     div()
         .flex()
         .items_center()
@@ -905,7 +969,7 @@ fn location_row(symbol: &'static str, label: String, selected: bool, p: Palette)
                 .font_weight(FontWeight::MEDIUM)
         })
         .when(!selected, |row| row.hover(|style| style.bg(p.hover)))
-        .child(icon(symbol).text_color(if selected { p.accent } else { p.muted }))
+        .child(glyph)
         .child(div().truncate().child(label))
 }
 

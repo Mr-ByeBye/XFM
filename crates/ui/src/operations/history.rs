@@ -330,6 +330,7 @@ impl Workspace {
             deferred_conflict: None,
             cancelling: false,
             deleting: false,
+            recycling: false,
             replay: Some(Replay {
                 total,
                 renaming: record.items.iter().all(Undo::is_rename),

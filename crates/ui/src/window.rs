@@ -1,9 +1,11 @@
 pub(crate) mod bin;
+
+pub(crate) mod cloud;
 pub(crate) mod collection;
 mod compare;
 #[cfg(windows)]
 pub(crate) mod computer;
-mod dashboard;
+pub(crate) mod dashboard;
 mod external;
 mod menu_state;
 pub(crate) mod network;
@@ -507,13 +509,13 @@ impl Pane {
             .update(cx, |state, cx| state.set_value(path, window, cx));
     }
 
-    fn sync_filter_hint(&self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn sync_filter_hint(&self, window: &mut Window, cx: &mut App) {
         let placeholder = if self.tab().analysis.is_some() {
             xfm_core::tr("筛选分析结果").into()
         } else if xfm_core::is_bin(self.tab().path()) {
             xfm_core::tr("筛选回收站名称或原位置").into()
         } else if self.tab().virtual_location() {
-            xfm_core::tr("请先进入磁盘再搜索").into()
+            xfm_core::tr("搜索全部本地磁盘").into()
         } else {
             match self.tab().search.scope {
                 crate::search::Scope::Tree => {
@@ -650,7 +652,7 @@ pub struct Workspace {
     #[cfg(target_os = "macos")]
     pub(crate) mac_app_labels: Vec<String>,
     #[cfg(target_os = "macos")]
-    mac_caption: Option<(PathBuf, bool, bool)>,
+    mac_caption: Option<(PathBuf, String, bool)>,
     #[cfg(target_os = "macos")]
     pub(crate) shell_menu_open: bool,
     #[cfg(windows)]
@@ -795,7 +797,16 @@ impl Workspace {
         marks.restore_recent(recent_files, &desktop.view);
         let home_directory = home_directory.filter(|path| path.is_absolute());
         let startup = home_directory.as_deref().unwrap_or(home);
-        let [left, right] = panes.map(|pane| Pane::new(startup, home, pane, window, cx));
+        let [left, right] = panes.map(|mut pane| {
+            if !desktop.dashboard.enabled {
+                for tab in &mut pane.tabs {
+                    if xfm_core::is_dashboard(&tab.path) {
+                        tab.path = startup.to_owned()
+                    }
+                }
+            }
+            Pane::new(startup, home, pane, window, cx)
+        });
         let mut panes = [
             left,
             right,
@@ -1182,6 +1193,10 @@ impl Workspace {
         }) {
             return;
         }
+
+        if self.network_step(pane, forward, window, cx) {
+            return;
+        }
         #[cfg(windows)]
         if let Some(page) = &self.pane(pane).tab().portable
             && (page.visible() || forward)
@@ -1239,6 +1254,9 @@ impl Workspace {
     }
 
     pub(crate) fn up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network_up(self.active, cx) {
+            return;
+        }
         let tab = self.pane(self.active).tab();
         if tab.analysis.is_some() {
             if let Some(parent) = tab.path().parent() {
@@ -1395,6 +1413,7 @@ impl Workspace {
         let from_pair = pane.tab().split_pair;
         let changed = index < pane.tabs.len() && index != pane.current;
         if changed {
+            pane.tab().network.cancel_reads_on_hide();
             self.leave_locked_path(id);
         }
         let pane = &mut self.panes[id.index()];
@@ -1850,7 +1869,28 @@ impl Workspace {
             return panel.child(self.dashboard(id, width, cx));
         }
         if xfm_core::is_network(tab.path()) {
-            return panel.child(self.network_view(id, width, cx));
+            let content = self.network_view(id, width, cx);
+            let bounds = self.list_bounds[id.index()].clone();
+
+            let content = div()
+                .id(("network-content", id.index()))
+                .relative()
+                .when(self.accepts_upload(id), |d| {
+                    d.child(
+                        gpui::canvas(move |b, _, _| bounds.set(Some(b)), |_, (), _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                })
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .key_context("XfmFileList")
+                .track_focus(&pane.list_focus)
+                .child(content);
+            return panel.child(content);
         }
         if xfm_core::is_bin(tab.path()) {
             return panel.child(self.bin_list(id, width, cx));
@@ -2026,6 +2066,7 @@ impl Render for Workspace {
         }
         #[cfg(target_os = "macos")]
         self.sync_mac_caption(window, cx);
+        self.load_home_icons(window, cx);
         let drag_action = self.drag_action_label(window);
         let footer_hint = drag_action
             .or(self
@@ -2715,37 +2756,32 @@ impl Workspace {
     fn sync_mac_caption(&mut self, window: &Window, cx: &mut Context<Self>) {
         let path = self.pane(self.active).tab().path();
         let settings = self.macos_settings;
+        let title = if settings.title_path {
+            self.caption_path()
+        } else {
+            self.browser
+                .clouds
+                .root(path)
+                .map_or_else(|| crate::tab::path_title(path), |row| row.label.clone())
+        };
+        let folder_icon = settings.title_folder_icon && !xfm_core::is_network(path);
         if self
             .mac_caption
             .as_ref()
-            .is_some_and(|(current, full_path, folder_icon)| {
-                current == path
-                    && *full_path == settings.title_path
-                    && *folder_icon == settings.title_folder_icon
+            .is_some_and(|(current, last, icon)| {
+                current == path && last == &title && *icon == folder_icon
             })
         {
             return;
         }
         let path = path.to_owned();
-        self.mac_caption = Some((
-            path.clone(),
-            settings.title_path,
-            settings.title_folder_icon,
-        ));
-        let title = if settings.title_path {
-            path.to_string_lossy().into_owned()
-        } else {
-            crate::tab::path_title(&path)
-        };
+        self.mac_caption = Some((path.clone(), title.clone(), folder_icon));
         let platform = self.browser.platform.clone();
         window.defer(cx, move |window, _| {
             if let Some(view) = crate::context_menu::macos::appkit_view(window) {
                 // 视图从当前窗口借用,原生标题栏保留 macOS 的菜单栏与交通灯.
                 unsafe {
-                    platform.mac_window_directory(
-                        view,
-                        settings.title_folder_icon.then_some(path.as_path()),
-                    );
+                    platform.mac_window_directory(view, folder_icon.then_some(path.as_path()));
                 }
             }
             window.set_window_title(&title);

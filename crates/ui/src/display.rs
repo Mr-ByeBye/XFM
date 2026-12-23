@@ -164,6 +164,8 @@ impl crate::window::Workspace {
         }
         self.activate_pane(id, w, cx);
         self.pane(id).list_focus.focus(w);
+
+        self.prepare_object_display(id, Display::Details, w, cx);
         let pane = &mut self.panes[id.index()];
         pane.column_scroll.set_offset(Default::default());
         let tab = pane.tab_mut();
@@ -182,7 +184,9 @@ impl crate::window::Workspace {
         tab.sort.descending = false;
         tab.sort.extra = Default::default();
         tab.scroll = Default::default();
-        self.change_view(id, w, cx);
+        if !xfm_core::is_network(tab.path()) {
+            self.change_view(id, w, cx);
+        }
         self.remember(w);
         cx.notify();
     }
@@ -241,6 +245,8 @@ impl crate::window::Workspace {
             self.remember(window);
             cx.notify();
         }
+
+        self.prepare_object_display(id, mode, window, cx);
         let tab = self.panes[id.index()].tab_mut();
         if tab.display == mode {
             return;
@@ -248,12 +254,14 @@ impl crate::window::Workspace {
         let scroll = tab.scroll.0.borrow().base_handle.clone();
         if tab.virtual_location() {
             #[cfg(windows)]
-            self.browser.drives.restore_anchor(
-                tab,
-                &scroll,
-                mode,
-                scroll.bounds().size.width.into(),
-            );
+            if tab.computer() {
+                self.browser.drives.restore_anchor(
+                    tab,
+                    &scroll,
+                    mode,
+                    scroll.bounds().size.width.into(),
+                );
+            }
         } else if mode.preset() != Display::Photos && tab.display.preset() != Display::Photos {
             zoom::restore_anchor(tab, &scroll, mode);
         }

@@ -65,7 +65,10 @@ impl Workspace {
             return;
         }
         let api = self.browser.platform.clone();
-        let sequence = api.clipboard_sequence();
+        let Some(sequence) = api.clipboard_sequence().filter(|s| *s != 0) else {
+            self.shell_menu_feedback(xfm_core::tr("系统剪贴板没有可用的文件列表"), cx);
+            return;
+        };
         let started = std::time::Instant::now();
         self.operations.reading_clipboard = Some(started);
         self.operations.cancel_read = Arc::default();
@@ -82,7 +85,7 @@ impl Workspace {
         .detach();
         cx.spawn_in(w, async move |weak, cx| {
             let result = cx
-                .background_spawn(async move { api.read_paste(content, device, &cancel) })
+                .background_spawn(async move { api.read_paste(content, device, sequence, &cancel) })
                 .await;
             let _ = weak.update_in(cx, |v, w, cx| {
                 if v.operations.reading_clipboard != Some(started) {
@@ -93,12 +96,15 @@ impl Workspace {
                 if v.privacy.active() || w.has_active_dialog(cx) {
                     return;
                 }
-                if sequence.is_none() || v.browser.platform.clipboard_sequence() != sequence {
-                    v.shell_menu_feedback(xfm_core::tr("剪贴板已更改, 请重新粘贴"), cx);
-                    return;
-                }
                 match result {
-                    Ok(data) => finish(v, data, w, cx),
+                    // 延迟提供的格式在读取时可能推进序号. 子进程已在独占期间校验原序号.
+                    Ok((current, data))
+                        if current != 0
+                            && v.browser.platform.clipboard_sequence() == Some(current) =>
+                    {
+                        finish(v, data, w, cx)
+                    }
+                    Ok(_) => v.shell_menu_feedback(xfm_core::tr("剪贴板已更改, 请重新粘贴"), cx),
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                         v.shell_menu_feedback(xfm_core::tr("剪贴板响应超时, 已停止等待"), cx)
                     }
@@ -116,7 +122,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use xfm_platform::PasteData;
-        if self.paste_device(&parent, w, cx) {
+        if self.paste_bucket_files(&parent, cx) || self.paste_device(&parent, w, cx) {
             return;
         }
         let tab = self.pane(pane).tab();
@@ -137,6 +143,11 @@ impl Workspace {
             }
             match data {
                 PasteData::Device(req) => v.receive_shell(req, Ok(parent), w, cx),
+                PasteData::Virtual(source) => v.queue_device(
+                    xfm_filesystem::PortableCopy::virtual_files(source, parent),
+                    w,
+                    cx,
+                ),
                 PasteData::Files(f) if f.cut => {
                     v.confirm_move(f.paths, parent, Some(f.sequence), w, cx)
                 }

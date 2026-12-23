@@ -338,6 +338,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if xfm_core::is_network(self.pane(pane).tab().path()) {
+            self.refresh_network(pane, cx);
+            return;
+        }
         #[cfg(windows)]
         {
             self.refresh_portable_devices(true, cx);

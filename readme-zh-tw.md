@@ -6,9 +6,9 @@
 
 [官方網站](https://mr-byebye.github.io/XFM/) · [線上體驗](https://mr-byebye.github.io/XFM/#try) · [下載 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [回報問題](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122207 · 更新內容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122207) — 右鍵修改檔案屬性, 分欄瀏覽資料夾, 在預覽中編輯 ZIP, 修正 Word 視窗最大化後逐字換行的問題
+[**v2026122315 - 更新內容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122315) - 管理 S3, R2, WebDAV 和 SFTP 檔案, 在自訂首頁一鍵開啟雙欄資料夾組合
 
-![雙欄、分頁和檔案驛站](docs/screenshots/traditional.png)
+![XFM Home](docs/screenshots/xfm-2315-home.png)
 
 - 支援單欄、左右雙欄和上下雙欄. 用工作區儲存分頁和配置, 按快速鍵切換.
 - 依檔名搜尋, 在目前的資料夾快速篩選, 按空白鍵預覽檔案和資料夾.
@@ -17,7 +17,7 @@
 
 ## 開始使用
 
-Windows 版解壓縮到可寫入的資料夾後執行 `XFM.exe`. Mac 版開啟 DMG, 將 XFM 拖到應用程式資料夾. Mac 預覽版僅使用本機簽章, 尚未經過 Apple 公證.
+Windows 版解壓縮到可寫入的資料夾後執行 `XFM.exe`. Mac 版開啟 DMG, 將 XFM 拖到應用程式資料夾. Mac 版僅使用本機簽章, 尚未經過 Apple 公證.
 
 介面預設跟隨系統. 在 **設定 > 外觀與佈景主題** 下拉選單中選擇簡體中文、繁體中文、英文或日文, 切換立即生效.
 

@@ -1,4 +1,4 @@
-//! 明确连接才启动传输, 列表和凭据只留在当前页. 只允许单层枚举和下载单个普通文件
+//! 明确连接才启动传输, 列表和凭据只留在当前页. 批量任务通过受限会话执行
 use percent_encoding::percent_decode_str;
 #[cfg(windows)]
 use std::os::windows::{ffi::OsStringExt, process::CommandExt};
@@ -18,6 +18,8 @@ use url::Url;
 #[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 mod dav;
+
+pub mod object;
 mod sftp;
 
 const MAX_ITEMS: usize = 10000;
@@ -25,6 +27,16 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 const BLOCK: usize = 64 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
+impl Permit {
+    fn acquire(background: bool) -> io::Result<Self> {
+        ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < if background { 2 } else { 3 }).then_some(n + 1)
+            })
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(Self)
+    }
+}
 impl Drop for Permit {
     fn drop(&mut self) {
         ACTIVE.fetch_sub(1, Ordering::AcqRel);
@@ -58,14 +70,38 @@ fn system() -> io::Result<std::path::PathBuf> {
 }
 #[derive(Clone, Default)]
 pub struct Progress {
+    background: bool,
+    activity: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     bytes: Arc<AtomicU64>,
+    aggregate: Option<Arc<AtomicU64>>,
+    upload: std::sync::OnceLock<Arc<std::sync::Mutex<[u8; 32]>>>,
 }
 enum Completion {
     Http,
     SftpClose,
 }
 impl Progress {
+    // 每个批量上传子任务独立记录实际使用的分片会话. 普通文件不分配记录.
+    fn remember_upload(&self, token: [u8; 32]) {
+        if self.aggregate.is_some() {
+            let slot = self
+                .upload
+                .get_or_init(|| Arc::new(std::sync::Mutex::new(token)));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = token;
+        }
+    }
+    fn remembered_upload(&self) -> Option<[u8; 32]> {
+        self.upload
+            .get()
+            .map(|slot| *slot.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    pub fn thumbnail() -> Self {
+        Self {
+            background: true,
+            ..Default::default()
+        }
+    }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -76,7 +112,10 @@ impl Progress {
         self.bytes.load(Ordering::Relaxed)
     }
     fn advance(&self, bytes: u64) {
-        self.bytes.store(bytes, Ordering::Relaxed);
+        let prev = self.bytes.swap(bytes, Ordering::Relaxed);
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.fetch_add(bytes.saturating_sub(prev), Ordering::Relaxed);
+        }
     }
     fn check(&self) -> io::Result<()> {
         if self.is_cancelled() {
@@ -93,12 +132,7 @@ impl Progress {
         + Send,
     ) -> io::Result<T> {
         self.check()?;
-        ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < 3).then_some(n + 1)
-            })
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let _permit = Permit;
+        let _permit = Permit::acquire(self.background)?;
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         let mut child = cmd
@@ -121,12 +155,13 @@ impl Progress {
                 }
             };
             let mut clock = Instant::now();
-            let mut count = self.bytes();
+            let mut count = (self.bytes(), self.activity.load(Ordering::Relaxed));
             let mut stopped = false;
             while !worker.is_finished() {
                 std::thread::sleep(Duration::from_millis(50));
-                if count != self.bytes() {
-                    count = self.bytes();
+                let current = (self.bytes(), self.activity.load(Ordering::Relaxed));
+                if count != current {
+                    count = current;
                     clock = Instant::now();
                 }
                 if self.check().is_err() || clock.elapsed() > Duration::from_secs(30) {
@@ -177,6 +212,7 @@ pub struct Entry {
     pub name: String,
     pub folder: bool,
     pub bytes: Option<u64>,
+    version: Option<String>,
 }
 impl Location {
     pub fn parse(address: &str, user: &str, password: String) -> io::Result<Self> {
@@ -230,6 +266,16 @@ impl Location {
     }
     pub fn address(&self) -> String {
         text(self.url.as_str()).unwrap_or_else(|_| self.url.to_string())
+    }
+
+    pub fn breadcrumbs(&self) -> Vec<String> {
+        let url = self.url.as_str().trim_end_matches('/');
+        let mut parts = url
+            .rsplitn(self.depth + 1, '/')
+            .map(|s| text(s).unwrap_or_else(|_| s.to_owned()))
+            .collect::<Vec<_>>();
+        parts.reverse();
+        parts
     }
     pub fn secure_shell(&self) -> bool {
         self.url.scheme() == "sftp"
@@ -339,10 +385,20 @@ mod tests {
             let mut entry = Entry {
                 name: "test #% 中文".into(),
                 folder: true,
+                version: None,
                 bytes: None,
             };
             let sub = base.child(&entry).unwrap();
             assert_eq!(sub.parent().unwrap().url, base.url);
+
+            {
+                let first = root.trim_end_matches('/');
+                assert_eq!(base.breadcrumbs(), [first]);
+                assert_eq!(sub.breadcrumbs(), [first, entry.name.as_str()]);
+                let deep = sub.child(&entry).unwrap();
+                assert_eq!(deep.breadcrumbs(), [first, &entry.name, &entry.name]);
+                assert_eq!(deep.parent().unwrap().breadcrumbs(), sub.breadcrumbs());
+            }
             assert!(base.parent().is_none());
             for name in ["..", "a/b", r"a\b", "a\n"] {
                 entry.name = name.into();

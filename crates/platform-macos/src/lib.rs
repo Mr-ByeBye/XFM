@@ -24,7 +24,9 @@ use xfm_platform::{Place, PlaceKind, Platform};
 
 pub struct Mac;
 
+mod bucket_key;
 mod caption;
+mod cloud;
 mod console;
 mod context_menu;
 mod drag;
@@ -59,6 +61,31 @@ pub fn set_app_icon(png: &[u8]) {
 }
 
 impl Platform for Mac {
+    fn bucket_key(&self, id: &str) -> io::Result<Vec<u8>> {
+        bucket_key::get(id)
+    }
+
+    fn set_bucket_key(&self, id: &str, data: Option<&[u8]>) -> io::Result<()> {
+        bucket_key::set(id, data)
+    }
+
+    fn cloud_roots(&self) -> io::Result<Vec<xfm_platform::CloudRoot>> {
+        cloud::roots()
+    }
+
+    fn cloud_identity(&self, path: &Path) -> io::Result<String> {
+        cloud::identity(path)
+    }
+
+    fn explore_directory(&self, path: &Path) -> io::Result<()> {
+        run_open(
+            Command::new("/usr/bin/open")
+                .arg("-b")
+                .arg("com.apple.finder")
+                .arg(path),
+        )
+    }
+
     fn folder_handler(
         &self,
         change: Option<(xfm_platform::FolderHandler, bool)>,

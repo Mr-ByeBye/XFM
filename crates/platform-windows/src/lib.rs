@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod bucket_key;
+mod cloud;
 mod network;
 use std::{
     ffi::OsString,
@@ -146,6 +148,12 @@ fn drive_kind(root: &Path) -> xfm_platform::DriveKind {
 }
 
 impl Platform for Windows {
+    fn bucket_key(&self, id: &str) -> io::Result<Vec<u8>> {
+        bucket_key::read(id)
+    }
+    fn set_bucket_key(&self, id: &str, data: Option<&[u8]>) -> io::Result<()> {
+        bucket_key::set(id, data)
+    }
     fn integration(
         &self,
         change: Option<(xfm_platform::Integration, xfm_platform::Integration)>,
@@ -293,6 +301,15 @@ impl Platform for Windows {
     fn cloud_status(&self, path: &Path) -> Option<xfm_platform::CloudStatus> {
         network::cloud(path)
     }
+    fn cloud_roots(&self) -> io::Result<Vec<xfm_platform::CloudRoot>> {
+        cloud::discover()
+    }
+    fn cloud_identity(&self, path: &Path) -> io::Result<String> {
+        cloud::verify(path)
+    }
+    fn explore_directory(&self, path: &Path) -> io::Result<()> {
+        open_in_explorer(path)
+    }
     fn server_shares(&self, host: &str) -> io::Result<Vec<PathBuf>> {
         network::shares(host)
     }
@@ -333,6 +350,53 @@ impl Platform for Windows {
             label: string(&label),
             file_system: string(&fs),
             space,
+        }
+    }
+    fn map_network_drive(
+        &self,
+        owner: std::num::NonZeroIsize,
+        share: &str,
+        drive: Option<char>,
+        persist: bool,
+    ) -> io::Result<bool> {
+        use windows::{
+            Win32::NetworkManagement::WNet::*,
+            core::{PCWSTR, PWSTR},
+        };
+        if share.contains('\0') || drive.is_some_and(|c| !c.is_ascii_uppercase()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut remote: Vec<_> = share.encode_utf16().chain([0]).collect();
+        let mut local = [drive.unwrap_or_default() as u16, 58, 0];
+        let resource = NETRESOURCEW {
+            dwType: RESOURCETYPE_DISK,
+            lpRemoteName: PWSTR(remote.as_mut_ptr()),
+            lpLocalName: if drive.is_some() {
+                PWSTR(local.as_mut_ptr())
+            } else {
+                PWSTR::null()
+            },
+            ..Default::default()
+        };
+        let flags = if persist && drive.is_some() {
+            CONNECT_INTERACTIVE | CONNECT_UPDATE_PROFILE
+        } else {
+            CONNECT_INTERACTIVE
+        };
+        // SAFETY: 两个 UTF-16 缓冲区在同步调用期间有效, 凭据提示由系统托管, 不接管已有映射
+        let result = unsafe {
+            WNetAddConnection3W(
+                Some(HWND(owner.get() as *mut _)),
+                &resource,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                flags,
+            )
+        };
+        match result.0 {
+            0 => Ok(true),
+            u32::MAX | 1223 => Ok(false),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
         }
     }
     fn drive_roots(&self) -> Vec<PathBuf> {
@@ -481,9 +545,10 @@ impl Platform for Windows {
         &self,
         content: bool,
         device: bool,
+        sequence: u32,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<xfm_platform::PasteData> {
-        interaction::paste(content, device, cancel)
+    ) -> io::Result<(u32, xfm_platform::PasteData)> {
+        interaction::paste(content, device, sequence, cancel)
     }
     fn clear_clipboard_cut(&self, hwnd: std::num::NonZeroIsize, sequence: u32) -> io::Result<()> {
         clipboard::clear(hwnd, sequence)

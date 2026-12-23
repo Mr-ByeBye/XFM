@@ -46,8 +46,6 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.address_completion = source.address_completion;
             v.address_navigation = source.address_navigation;
             v.hidden_count = source.hidden_count;
-            v.remember_files = source.remember_files;
-            v.frequent_first = source.frequent_first;
             v.photo_folders = source.photo_folders;
             v.photo_others = source.photo_others;
             v.full_row_selection = source.full_row_selection;
@@ -119,6 +117,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             }
             d.view_keys = defaults.view_keys;
         }
+        Category::Dashboard => d.dashboard.reset_layout(),
         Category::Backup => d.backup = defaults.backup,
         // 索引需要调用 Workspace 的切换逻辑,不能提前改偏好.
         Category::Search | Category::Toolbar | Category::About => {}
@@ -198,7 +197,7 @@ pub(super) fn restore_page(
         }
         Category::Backup => ws.schedule_backups(w, cx),
         Category::Integration => ws.sync_tray(w, cx),
-        Category::Keys | Category::About => {}
+        Category::Dashboard | Category::Keys | Category::About => {}
     }
 }
 
@@ -324,6 +323,9 @@ impl Settings {
                     Category::Integration if cfg!(windows) => tr(
                         "恢复启动与托盘, 外部打开与呼出, 保留启动密码, 排除目录, 系统设置和未应用草稿",
                     ),
+                    Category::Dashboard => {
+                        tr("仅恢复首页布局和筛选, 保留目录组合, 固定项和记录设置")
+                    }
                     Category::Panels => tr("含显示方式快捷键和树形列表, 保留按目录记忆的视图"),
                     Category::Keys => tr("含显示方式快捷键, 保留工作区和全局呼出快捷键"),
                     Category::Integration => tr("保留启动密码"),

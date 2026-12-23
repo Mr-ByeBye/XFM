@@ -1,4 +1,4 @@
-XFM for macOS  |  预览版安装说明
+XFM for macOS  |  安装说明
 
 1. 先退出旧版 XFM (Command+Q), 再打开 DMG
 2. 把 XFM.app 拖到 Applications (应用程序), 等待复制完成
@@ -6,7 +6,7 @@ XFM for macOS  |  预览版安装说明
 
 首次打开
 
-此预览版只有本地测试签名, 尚未使用 Developer ID 签名或经过 Apple 公证
+此版本使用本地签名, 尚未使用 Developer ID 签名或经过 Apple 公证
 请先核对来源和发布方提供的 SHA-256, 无法确认时不要运行
 如果 macOS 提示无法验证开发者, 先尝试打开一次
 随后前往 "系统设置 > 隐私与安全性", 找到 XFM 对应的 "仍要打开", 按系统提示确认

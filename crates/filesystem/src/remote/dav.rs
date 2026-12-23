@@ -112,7 +112,11 @@ pub(super) fn get(
 ) -> io::Result<()> {
     request(loc, false, bytes.unwrap_or(u64::MAX), p, out)
 }
-fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
+pub(super) fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
+    entries(root, document(body)?.root_element())
+}
+
+pub(super) fn document(body: &str) -> io::Result<roxmltree::Document<'_>> {
     let doc = roxmltree::Document::parse_with_options(
         body,
         roxmltree::ParsingOptions {
@@ -121,11 +125,14 @@ fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
         },
     )
     .map_err(|_| invalid())?;
-    let dav = |n: roxmltree::Node<'_, '_>, tag: &str| n.has_tag_name(("DAV:", tag));
-    let multi = doc.root_element();
-    if !dav(multi, "multistatus") {
+    if !doc.root_element().has_tag_name(("DAV:", "multistatus")) {
         return Err(invalid());
     }
+    Ok(doc)
+}
+
+pub(super) fn entries(root: &Url, multi: roxmltree::Node<'_, '_>) -> io::Result<Vec<Entry>> {
+    let dav = |n: roxmltree::Node<'_, '_>, tag: &str| n.has_tag_name(("DAV:", tag));
     let base = text(root.path())?;
     let mut entries = vec![];
     for r in multi.children().filter(|n| dav(*n, "response")) {
@@ -167,6 +174,7 @@ fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
         {
             continue;
         }
+        let mut version = None;
         let mut folder = None;
         let mut bytes = None;
         for ps in r.children().filter(|n| dav(*n, "propstat")) {
@@ -185,6 +193,9 @@ fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
                 if dav(n, "resourcetype") {
                     folder = Some(n.children().any(|c| dav(c, "collection")));
                 }
+                if dav(n, "getetag") {
+                    version = n.text().map(|v| v.trim().to_owned());
+                }
                 if dav(n, "getcontentlength") {
                     bytes = n.text().and_then(|s| s.trim().parse().ok());
                 }
@@ -196,6 +207,7 @@ fn parse(root: &Url, body: &str) -> io::Result<Vec<Entry>> {
             }
             entries.push(Entry {
                 name: name.into(),
+                version,
                 folder,
                 bytes: if folder { None } else { bytes },
             });

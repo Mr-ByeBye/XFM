@@ -67,6 +67,22 @@ impl Workspace {
     }
 }
 
+// 右键使用已绘制单元格的坐标. 滚轮事件可能已经改变 offset, 下一帧尚未绘制.
+#[derive(Default)]
+struct PaintedCells(Vec<(gpui::Bounds<gpui::Pixels>, usize)>);
+impl PaintedCells {
+    fn hit(&self, point: gpui::Point<gpui::Pixels>, details: bool) -> Option<usize> {
+        self.0
+            .iter()
+            .find(|(b, _)| {
+                point.y >= b.top()
+                    && point.y < b.bottom()
+                    && (details || point.x >= b.left() && point.x < b.right())
+            })
+            .map(|(_, i)| *i)
+    }
+}
+
 pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) -> Div {
     let pane = workspace.pane(id);
     let tab = pane.tab();
@@ -127,6 +143,12 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
     let bands = wall
         .as_ref()
         .map_or_else(|| count.div_ceil(grid.cols), |w| w.bands);
+    let cells_frame = Rc::new(RefCell::new(PaintedCells::default()));
+    let painted = cells_frame.clone();
+    let order = tab
+        .visible()
+        .map(|list| (list.snapshot.clone(), list.order.clone()));
+    let serial = tab.id;
     let items = uniform_list(
         ("file-list", tab.id),
         bands,
@@ -269,7 +291,20 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                 .into_any_element()
                             })
                         });
-                        div().flex().w_full().h(grid.height).children(cells)
+                        let painted = painted.clone();
+                        div()
+                            .flex()
+                            .w_full()
+                            .h(grid.height)
+                            .children(cells)
+                            .on_children_prepainted(move |bounds, _, _| {
+                                painted.borrow_mut().0.extend(
+                                    bounds
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(col, b)| (b, begin + col)),
+                                );
+                            })
                     })
                     .collect();
                 if !icons.is_empty() {
@@ -285,6 +320,29 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
 
     // 菜单弹层打开后会遮挡列表的鼠标事件.在构建新菜单时直接按视口命中,
     // 避免紧接着在另一行按右键时,列表收不到用于记录目标的按下事件.
+    let menu_target = move |this: &Workspace, point: gpui::Point<gpui::Pixels>| -> Option<Entry> {
+        let tab = this.pane(id).tab();
+        let bounds = base_scroll.bounds();
+        if tab.id != serial || !bounds.contains(&point) || !this.item_hit(id, point) {
+            return None;
+        }
+        let list = tab.visible()?;
+        let (snapshot, order) = order.as_ref()?;
+        if !std::sync::Arc::ptr_eq(snapshot, &list.snapshot)
+            || !std::sync::Arc::ptr_eq(order, &list.order)
+        {
+            return None;
+        }
+        let row = if tab.photos.wall.is_some() {
+            tab.hit_index(
+                point.x - bounds.left(),
+                point.y - bounds.top() - base_scroll.offset().y,
+            )
+        } else {
+            cells_frame.borrow().hit(point, mode.details())?
+        };
+        list.entry(row).cloned()
+    };
     let menu_view = cx.weak_entity();
     #[cfg(target_os = "macos")]
     let native_right = workspace.macos_settings.native_menu && id != PaneId::Results;
@@ -310,7 +368,19 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
             d.child(crate::photos::bar(workspace, id, cx))
         })
         .child({
-            let body = div().id(("file-list-body", id.index()));
+            let dest = tab.id;
+            let body = div()
+                .id(("file-list-body", id.index()))
+                .when(id != PaneId::Results, |d| {
+                    d.drag_over::<crate::window::network::ObjectDrag>(move |s, _, _, _| {
+                        s.bg(p.selected)
+                    })
+                    .on_drop(cx.listener(
+                        move |ws, drag: &crate::window::network::ObjectDrag, _, cx| {
+                            ws.drop_objects(drag, id, dest, cx)
+                        },
+                    ))
+                });
             #[cfg(windows)]
             let body = body.when(id != PaneId::Results, |d| {
                 d.drag_over::<crate::window::computer::device::DeviceDrag>(move |s, _, _, _| {
@@ -491,17 +561,7 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                     cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
                         this.activate_pane(id, w, cx);
                         let point = e.position;
-                        let bounds = base_scroll.bounds();
-                        let tab = this.pane(id).tab();
-                        let entry = (bounds.contains(&point) && this.item_hit(id, point))
-                            .then(|| {
-                                let row = tab.hit_index(
-                                    point.x - bounds.left(),
-                                    point.y - bounds.top() - base_scroll.offset().y,
-                                );
-                                tab.visible()?.entry(row).cloned()
-                            })
-                            .flatten();
+                        let entry = menu_target(this, point);
                         if let Some(file) = entry.clone()
                             && this.start_file_drag(id, file, point)
                         {
@@ -518,23 +578,10 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
             } else {
                 body.context_menu(move |menu, window, cx| {
                     let point = window.mouse_position();
-                    let bounds = base_scroll.bounds();
                     let (_target, native) = menu_view
                         .update(cx, |this, cx| {
                             this.activate_pane(id, window, cx);
-                            let target = (bounds.contains(&point) && this.item_hit(id, point))
-                                .then(|| {
-                                    let row = this.pane(id).tab().hit_index(
-                                        point.x - bounds.left(),
-                                        point.y - bounds.top() - base_scroll.offset().y,
-                                    );
-                                    this.pane(id)
-                                        .tab()
-                                        .visible()
-                                        .and_then(|list| list.entry(row))
-                                        .cloned()
-                                })
-                                .flatten();
+                            let target = menu_target(this, point);
                             let opened = this.open_platform_context_menu(
                                 id,
                                 point,
@@ -1293,6 +1340,35 @@ pub(crate) use xfm_core::format_size;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_hit_uses_painted_rows_even_when_scroll_has_advanced() {
+        use gpui::{Bounds, point, size};
+        let grid = Display::Details.grid(480.);
+        let h = f32::from(grid.height);
+        let first = 99_980;
+        let top = 77.25;
+        let mut frame = PaintedCells::default();
+        for i in 0..20 {
+            frame.0.push((
+                Bounds::new(
+                    point(px(0.), px(top + i as f32 * h)),
+                    size(px(480.), grid.height),
+                ),
+                first + i,
+            ));
+        }
+        let mouse = point(px(90.), px(top + 17.75 * h));
+        let pending_offset = -(first as f32 + 0.5) * h;
+        assert_eq!(grid.row(mouse.y - px(top) - px(pending_offset)), first + 18);
+        assert_eq!(frame.hit(mouse, true), Some(first + 17));
+        assert_eq!(
+            frame.hit(point(px(20.), px(top + 18. * h)), true),
+            Some(first + 18)
+        );
+        assert_eq!(frame.hit(point(px(20.), px(top + 20. * h)), true), None);
+        assert_eq!(frame.hit(point(px(490.), mouse.y), false), None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

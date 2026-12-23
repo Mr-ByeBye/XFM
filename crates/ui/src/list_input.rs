@@ -24,7 +24,7 @@ pub fn selection_mode(modifiers: Modifiers) -> SelectionMode {
     }
 }
 
-fn additive(modifiers: Modifiers) -> bool {
+pub(crate) fn additive(modifiers: Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.platform
     } else {
@@ -45,6 +45,7 @@ fn begin_box_selection(blank: bool, dragging_item: bool) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Files(PaneId, usize),
+    Bucket(PaneId, usize),
     Station { height: Pixels, extend: bool },
 }
 
@@ -87,6 +88,28 @@ impl MarqueeArea {
 }
 
 impl Marquee {
+    pub(crate) fn bucket(
+        pane: PaneId,
+        serial: usize,
+        event: &MouseDownEvent,
+        scroll: &gpui::ScrollHandle,
+    ) -> Self {
+        let mut marker = Self::station(event, scroll, px(1.));
+        marker.target = Target::Bucket(pane, serial);
+        marker
+    }
+    pub(crate) fn bucket_area(
+        &self,
+        pane: PaneId,
+        serial: usize,
+        grid: Grid,
+        scroll: &gpui::ScrollHandle,
+    ) -> Option<MarqueeArea> {
+        if self.target != Target::Bucket(pane, serial) {
+            return None;
+        }
+        self.region(grid, scroll.bounds(), scroll.offset().y)
+    }
     pub(crate) fn station(
         event: &MouseDownEvent,
         scroll: &gpui::ScrollHandle,
@@ -323,7 +346,7 @@ impl Workspace {
         let Some(drag) = &mut self.marquee else {
             return;
         };
-        if let Target::Files(pane, tab) = drag.target
+        if let Target::Files(pane, tab) | Target::Bucket(pane, tab) = drag.target
             && self.panes[pane.index()].tab().id != tab
         {
             self.marquee = None;
@@ -358,6 +381,12 @@ impl Workspace {
         let scroll = match drag.target {
             Target::Files(pane, id) if self.pane(pane).tab().id == id => {
                 self.pane(pane).tab().scroll.0.borrow().base_handle.clone()
+            }
+            Target::Bucket(pane, id) if self.pane(pane).tab().id == id => {
+                let Some(scroll) = self.bucket_scroll(pane) else {
+                    return false;
+                };
+                scroll
             }
             Target::Station { .. } if self.station_focused(window) && !self.privacy.active() => {
                 self.collection.scroll_handle()
@@ -398,6 +427,10 @@ impl Workspace {
         drag.end = position;
         let (pane, id) = match drag.target {
             Target::Files(pane, id) => (pane, id),
+            Target::Bucket(pane, id) => {
+                self.finish_bucket_marquee(pane, id, &drag, cx);
+                return;
+            }
             Target::Station { height, extend } => {
                 if !self.collection_busy() && !self.privacy.active() {
                     if let Some(area) = drag.station_area(&self.collection.scroll_handle()) {
@@ -453,6 +486,9 @@ impl Workspace {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.bucket_selection(true, cx) {
+            return;
+        }
         #[cfg(windows)]
         if let Some(page) = self.panes[self.file_target().index()]
             .tab_mut()
@@ -472,6 +508,9 @@ impl Workspace {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.bucket_selection(false, cx) {
+            return;
+        }
         if self.file_drag.is_some() {
             self.cancel_file_drag(cx);
             return;
@@ -494,6 +533,9 @@ impl Workspace {
     }
 
     pub fn move_selection(&mut self, motion: RowMotion, extend: bool, cx: &mut Context<Self>) {
+        if self.move_bucket(motion, extend, cx) {
+            return;
+        }
         self.name_prefix = None;
         #[cfg(windows)]
         if self.pane(self.file_target()).tab().computer() {
@@ -540,6 +582,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = self.file_target();
+
+        if self.enter_bucket(id, directories_only, window, cx) {
+            return;
+        }
         let tab = self.pane(id).tab();
         #[cfg(windows)]
         if tab.computer() {

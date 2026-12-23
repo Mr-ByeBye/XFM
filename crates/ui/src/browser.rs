@@ -130,6 +130,8 @@ pub struct Browser {
     pub(crate) searches: crate::search::Workers,
     pub(crate) platform: Arc<dyn Platform>,
     pub places: Vec<Place>,
+
+    pub(crate) clouds: crate::window::cloud::State,
     #[cfg(windows)]
     pub(crate) portable: Vec<xfm_platform::PortableDevice>,
     #[cfg(windows)]
@@ -217,6 +219,8 @@ impl Browser {
             searches: Default::default(),
             network: crate::window::network::Storage::new(index_path.as_deref()),
             places: Vec::new(),
+
+            clouds: Default::default(),
             #[cfg(windows)]
             portable: Vec::new(),
             #[cfg(windows)]
@@ -246,6 +250,10 @@ impl Workspace {
             self.check_zip_recovery(window, cx);
             #[cfg(windows)]
             self.watch_portable_devices(cx);
+
+            self.watch_clouds(window, cx);
+
+            self.watch_bucket_profiles(window, cx);
             #[cfg(windows)]
             self.prepare_native_menu(window);
         }
@@ -280,6 +288,10 @@ impl Workspace {
                     if weak
                         .update_in(cx, |this, window, cx| {
                             let initial = this.browser.loading_places;
+
+                            if changed && !initial && !measure {
+                                this.refresh_clouds(false, cx);
+                            }
                             if !initial && this.browser.places == places {
                                 return;
                             }
@@ -425,7 +437,12 @@ impl Workspace {
             self.cancel_inline_rename(cx);
         }
         let tab = self.panes[pane.index()].tab_mut();
-        if let Some(request) = tab.navigation.begin(intent) {
+        if let Some(mut request) = tab.navigation.begin(intent) {
+            if !self.desktop.dashboard.enabled && xfm_core::is_dashboard(&request.path) {
+                let home = self.home_directory.as_deref().unwrap_or(&self.system_home);
+                tab.navigation.replace_dashboard(home);
+                request.path = home.to_owned();
+            }
             tab.reveal = None;
             if xfm_core::is_network(tab.path()) && !xfm_core::is_network(&request.path) {
                 // 不等慢目录读完才取消. 若打开失败, 原页面仍能显示取消结果.
@@ -560,7 +577,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tab = self.panes[pane.index()].tab_mut();
-        // 切回标签时不能用旧目录刷新覆盖尚未提交的跳转, 也不要重发网络页的服务器查询
+        // 切回时仅更新本窗口已修改的对象目录, 普通网络页不重复查询.
+        if xfm_core::is_network(tab.path()) && tab.navigation.pending().is_none() {
+            self.refresh_dirty_bucket(pane, cx);
+            return;
+        }
         if tab.analysis.is_some()
             || tab.navigation.pending().is_some()
             || xfm_core::is_network(tab.path())
@@ -1001,11 +1022,27 @@ impl Workspace {
             }
         }
         if path_changed {
+            let tab = self.pane(key.0).tab();
+            if key.0 != PaneId::Results
+                && tab.id == key.1
+                && tab.error.is_none()
+                && tab.listing.is_some()
+                && self.desktop.dashboard.enabled
+                && self.desktop.dashboard.remember_dirs
+                && !self.privacy.active()
+            {
+                let path = tab.path().to_owned();
+                self.desktop.dashboard.visit(path);
+            }
             self.remember(window);
         }
         cx.notify();
     }
 
+    fn track_file_use(&self) -> bool {
+        let view = &self.desktop.view;
+        !self.privacy.active() && view.remember_files && self.desktop.dashboard.enabled
+    }
     pub fn open_entry(
         &mut self,
         pane: PaneId,
@@ -1024,9 +1061,17 @@ impl Workspace {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let entries = self
+            .pane(pane)
+            .tab()
+            .visible()
+            .filter(|_| self.track_file_use())
+            .map(|l| l.directory.entries.clone());
         let open = cx.background_spawn(async move {
             let result = platform.open(&path);
-            (path, result)
+            let size = entries
+                .and_then(|entries| entries.iter().find(|e| e.path == path).and_then(|e| e.size));
+            (path, result, size)
         });
         let timer = cx.background_executor().timer(Duration::from_secs(2));
         let slow = cx.spawn(async move |weak, cx| {
@@ -1037,16 +1082,15 @@ impl Workspace {
             });
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (path, result) = open.await;
+            let (path, result, size) = open.await;
             drop(slow);
             weak.update_in(cx, |this, w, cx| {
                 this.browser.opening.finish(&path);
-                if result.is_ok() && this.desktop.view.remember_files && !this.privacy.active() {
-                    let frequent = this.desktop.view.frequent_first;
-                    this.marks.opened(path.clone(), frequent);
-                    if frequent {
-                        this.reorder_marks(cx);
-                    }
+                if result.is_ok()
+                    && this.track_file_use()
+                    && !this.desktop.dashboard.excluded(&path)
+                {
+                    this.marks.opened_with_size(path.clone(), size);
                     this.remember(w);
                     cx.notify();
                 }

@@ -58,7 +58,7 @@ plutil -lint "$contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$contents/Info.plist")" == "$version" ]]
 printf 'Bundle version: [%s]\n' "$version"
 cp LICENSE "$contents/Resources/LICENSE.txt"
-cp packaging/Preview.txt "$stage/"
+cp packaging/Preview.txt "$stage/Readme.txt"
 cp "packaging/macos/安装说明.txt" "$stage/"
 test -s "$stage/安装说明.txt"
 cp vendor/gpui/LICENSE-APACHE "$contents/Resources/GPUI-LICENSE.txt"
@@ -99,7 +99,7 @@ cmp "$mount/安装说明.txt" "packaging/macos/安装说明.txt"
 hdiutil detach "$mount" -quiet
 trap - EXIT
 printf 'Mounted image verified: XFM.app, Applications, installation guide\n'
-printf 'Preview image: %s\n' "$dmg"
+printf 'Disk image: %s\n' "$dmg"
 printf 'XFM_PREVIEW_BEGIN %s %s %s %s\n' "$tag" "$arch" "$(stat -f %z "$dmg")" "$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
 /usr/bin/base64 -b 16384 -i "$dmg"
 printf '\nXFM_PREVIEW_END\n'

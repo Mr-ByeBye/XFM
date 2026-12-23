@@ -13,6 +13,19 @@ pub struct DeletePlan {
     mode: DeleteMode,
 }
 
+impl DeletePlan {
+    pub fn recycling(&self) -> bool {
+        self.mode == DeleteMode::Recycle
+    }
+
+    // 仅用户主动切换到独立的永久删除确认框时调用. 保留原来的文件身份和父目录检查.
+    #[cfg(windows)]
+    pub fn for_permanent_confirmation(mut self) -> Self {
+        self.mode = DeleteMode::Permanent;
+        self
+    }
+}
+
 // 确认框展示前固定目录和每个项目的身份.只接收同一父目录中的直接子项.
 pub fn prepare_delete(
     ops: &dyn FileOps,

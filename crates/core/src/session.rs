@@ -297,6 +297,68 @@ fn header_menu_keeps_existing_defaults_and_explicit_hidden_choices() {
     assert_eq!(menu.shown(), &[Size]);
 }
 
+/// 仅保存非敏感定位信息. 登录信息不能随便携配置, 备份或布局复制.
+
+#[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct BucketProfile {
+    pub file_service: bool,
+    pub anonymous: bool,
+    pub id: String,
+    pub label: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub virtual_host: bool,
+    pub r2: bool,
+    pub remembered: bool,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CloudBookmark {
+    pub path: PathBuf,
+    pub alias: String,
+    pub identity: String,
+    pub registration: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct NetworkLayout {
+    pub storage_first: bool,
+    pub clouds: CloudSection,
+    pub clouds_collapsed: bool,
+    pub storage_collapsed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum CloudSection {
+    #[default]
+    Auto,
+    Show,
+    Hide,
+}
+
+#[cfg(test)]
+#[test]
+fn network_layout_migrates_old_sessions_and_remembers_hidden_groups() {
+    let mut desktop: DesktopPreferences =
+        serde_json::from_str(r#"{"network_add_collapsed":true}"#).unwrap();
+    assert_eq!(desktop.network_layout, NetworkLayout::default());
+    desktop.network_layout = NetworkLayout {
+        storage_first: true,
+        clouds: CloudSection::Hide,
+        clouds_collapsed: true,
+        storage_collapsed: true,
+    };
+    let saved = serde_json::to_vec(&desktop).unwrap();
+    let restored: DesktopPreferences = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(restored.network_layout, desktop.network_layout);
+    assert!(restored.network_add_collapsed);
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
@@ -306,6 +368,24 @@ pub struct DesktopPreferences {
     pub view_keys: ViewKeys,
     pub header_menu: HeaderMenu,
     pub network_locations: Vec<PathBuf>,
+
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cloud_bookmarks: Vec<CloudBookmark>,
+
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bucket_profiles: Vec<BucketProfile>,
+
+    pub object_cache_mib: u32,
+
+    pub object_cache_days: u32,
+
+    pub network_add_collapsed: bool,
+
+    pub network_layout: NetworkLayout,
+    pub dashboard: DashboardPreferences,
+
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_clouds: Vec<String>,
     pub separate_extension: bool,
     pub language: String,
     pub batch_folders: bool,
@@ -810,7 +890,6 @@ pub struct ViewOptions {
     pub ui_scale: u16,
     pub hide_lnk_extension: bool,
     pub remember_files: bool,
-    pub frequent_first: bool,
     pub restore_windows: bool,
     pub window_generation: u64,
     pub native_icon_extensions: NativeIconExtensions,
@@ -855,6 +934,10 @@ pub struct FileUse {
     #[serde(with = "native_path")]
     pub path: PathBuf,
     pub opens: u32,
+    #[serde(default)]
+    pub last_opened: Option<std::time::SystemTime>,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 impl Default for ViewOptions {
     fn default() -> Self {
@@ -865,7 +948,6 @@ impl Default for ViewOptions {
             ui_scale: 100,
             hide_lnk_extension: false,
             remember_files: false,
-            frequent_first: false,
             restore_windows: false,
             window_generation: 0,
             native_icon_extensions: NativeIconExtensions::default(),
@@ -1214,6 +1296,21 @@ impl Default for DesktopPreferences {
             view_keys: ViewKeys::default(),
             header_menu: HeaderMenu::default(),
             network_locations: Vec::new(),
+
+            cloud_bookmarks: Vec::new(),
+
+            bucket_profiles: Vec::new(),
+
+            object_cache_mib: 1024,
+
+            object_cache_days: 7,
+
+            network_add_collapsed: false,
+
+            network_layout: NetworkLayout::default(),
+            dashboard: Default::default(),
+
+            hidden_clouds: Vec::new(),
             separate_extension: true,
             language: String::new(),
             batch_folders: false,
@@ -1755,6 +1852,8 @@ impl FavoriteList {
     }
 }
 
+mod dashboard;
+pub use dashboard::*;
 mod native_path {
     use std::path::{Path, PathBuf};
 

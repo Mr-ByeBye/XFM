@@ -20,7 +20,7 @@ fn field(data: &[u8]) -> Vec<u8> {
     v.extend(data);
     v
 }
-fn attrs(b: &mut &[u8]) -> io::Result<(Option<u64>, u32)> {
+fn attrs(b: &mut &[u8]) -> io::Result<(Option<u64>, u32, Option<u32>)> {
     let flags = u32be(b)?;
     if flags & !0x8000000f != 0 {
         return Err(invalid());
@@ -36,9 +36,12 @@ fn attrs(b: &mut &[u8]) -> io::Result<(Option<u64>, u32)> {
         take(b, 8)?;
     }
     let mode = if flags & 4 != 0 { u32be(b)? } else { 0 };
-    if flags & 8 != 0 {
-        take(b, 8)?;
-    }
+    let modified = if flags & 8 != 0 {
+        u32be(b)?;
+        Some(u32be(b)?)
+    } else {
+        None
+    };
     if flags & 0x80000000 != 0 {
         let n = u32be(b)?;
         if n > 1024 {
@@ -49,7 +52,7 @@ fn attrs(b: &mut &[u8]) -> io::Result<(Option<u64>, u32)> {
             string(b)?;
         }
     }
-    Ok((bytes, mode & 0o170000))
+    Ok((bytes, mode & 0o170000, modified))
 }
 fn names(mut b: &[u8], rows: &mut Vec<Entry>) -> io::Result<()> {
     let count = u32be(&mut b)? as usize;
@@ -59,13 +62,14 @@ fn names(mut b: &[u8], rows: &mut Vec<Entry>) -> io::Result<()> {
     for _ in 0..count {
         let name = string(&mut b)?;
         string(&mut b)?;
-        let (bytes, mode) = attrs(&mut b)?;
+        let (bytes, mode, mtime) = attrs(&mut b)?;
         let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
         if component(name) && matches!(mode, 0o040000 | 0o100000) {
             rows.push(Entry {
                 name: name.into(),
+                version: mtime.map(|v| format!("\"{v}-{}\"", bytes.unwrap_or(0))),
                 folder: mode == 0o040000,
                 bytes,
             });
@@ -84,11 +88,12 @@ struct Channel<W, R> {
 impl<W: Write, R: Read> Channel<W, R> {
     fn send(&mut self, op: u8, body: &[u8]) -> io::Result<u32> {
         self.serial = self.serial.checked_add(1).ok_or_else(invalid)?;
-        self.input
-            .write_all(&(body.len() as u32 + 5).to_be_bytes())?;
-        self.input.write_all(&[op])?;
-        self.input.write_all(&self.serial.to_be_bytes())?;
-        self.input.write_all(body)?;
+        let mut packet = Vec::with_capacity(body.len() + 9);
+        packet.extend((body.len() as u32 + 5).to_be_bytes());
+        packet.push(op);
+        packet.extend(self.serial.to_be_bytes());
+        packet.extend(body);
+        self.input.write_all(&packet)?;
         self.input.flush()?;
         Ok(self.serial)
     }
@@ -113,6 +118,7 @@ impl<W: Write, R: Read> Channel<W, R> {
             match u32be(&mut data.as_slice())? {
                 0 if want == 101 => return Ok(None),
                 1 if op == 12 => return Ok(None),
+                2 => return Err(io::ErrorKind::NotFound.into()),
                 3 => return Err(io::ErrorKind::PermissionDenied.into()),
                 _ => return Err(invalid()),
             }
@@ -124,8 +130,10 @@ impl<W: Write, R: Read> Channel<W, R> {
     }
     fn open(&mut self, path: &[u8], folder: bool) -> io::Result<Vec<u8>> {
         // INIT 包使用版本号 3 代替普通请求编号
-        self.serial = 2;
-        self.request(1, &[], 2)?;
+        if self.serial == 0 {
+            self.serial = 2;
+            self.request(1, &[], 2)?;
+        }
         let mut body = field(path);
         if !folder {
             body.extend(1u32.to_be_bytes());
@@ -141,7 +149,7 @@ impl<W: Write, R: Read> Channel<W, R> {
     }
     fn size(&mut self, h: &[u8]) -> io::Result<u64> {
         let data = self.request(8, h, 105)?.ok_or_else(invalid)?;
-        let (size, mode) = attrs(&mut data.as_slice())?;
+        let (size, mode, _) = attrs(&mut data.as_slice())?;
         if mode != 0o100000 {
             return Err(invalid());
         }
@@ -158,6 +166,7 @@ impl<W: Write, R: Read> Channel<W, R> {
                 return Err(invalid());
             }
             names(&data, &mut rows)?;
+            p.activity.fetch_add(1, Ordering::Relaxed);
             p.advance(total);
         }
         self.request(4, &h, 101)?;
@@ -204,6 +213,7 @@ impl<W: Write, R: Read> Channel<W, R> {
                 *chunk = Some(bytes);
                 // 以已核实的响应字节更新活跃时间, 慢连接无需等整批按序落盘.
                 received += *n;
+                p.activity.fetch_add(1, Ordering::Relaxed);
                 p.advance(received);
             }
             for (_, n, chunk) in queue {
@@ -293,6 +303,8 @@ pub(super) fn get(
         },
     )
 }
+mod write;
+pub(super) use write::session;
 #[cfg(test)]
 mod tests {
     use super::*;

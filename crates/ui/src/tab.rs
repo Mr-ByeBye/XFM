@@ -215,6 +215,9 @@ impl DirectoryTab {
     }
 
     pub(crate) fn can_step(&self, forward: bool) -> bool {
+        if xfm_core::is_network(self.path()) && self.network.is_child() {
+            return !forward || self.network.can_forward();
+        }
         #[cfg(windows)]
         if let Some(page) = &self.portable
             && (page.visible() || forward)
@@ -229,6 +232,9 @@ impl DirectoryTab {
     }
 
     pub(crate) fn can_go_up(&self) -> bool {
+        if xfm_core::is_network(self.path()) {
+            return self.network.is_child();
+        }
         if self.analysis.is_some() {
             return self.path().parent().is_some();
         }

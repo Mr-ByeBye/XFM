@@ -135,7 +135,7 @@ impl Workspace {
                     && !self.tools.maximized
                     && self.operations.can_transfer()
                     && (self.dual || id == self.active)
-                    && (tab.listing.is_some() || tab.device().is_some())
+                    && (tab.listing.is_some() || tab.device().is_some() || self.accepts_upload(id))
                     && tab.preview.is_none()
                     && tab.navigation.pending().is_none())
                 .then_some(tab.id)
@@ -256,12 +256,20 @@ impl Workspace {
                         if tab.id != tab_id
                             || !this.operations.can_transfer()
                             || window.has_active_dialog(cx)
-                            || (this.drag_location(pane).is_none() && tab.device().is_none())
+                            || (this.drag_location(pane).is_none()
+                                && tab.device().is_none()
+                                && !this.accepts_upload(pane))
                         {
                             this.shell_menu_feedback(
                                 xfm_core::tr("目标已改变或有操作正在执行, 未复制"),
                                 cx,
                             );
+                            return;
+                        }
+                        if this.accepts_upload(pane) {
+                            if let xfm_platform::DropFiles::Paths(paths) = sources {
+                                this.upload_objects(pane, paths, window, cx)
+                            }
                             return;
                         }
                         if let Some(page) = tab.device() {
@@ -935,6 +943,21 @@ impl Workspace {
             self.insert_paths(&active.paths, window, cx);
             return;
         }
+        if !self.tools.maximized
+            && self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)
+            && let Some((to, index)) = self.upload_target(cursor)
+            && let Some(active) = drag.active
+        {
+            let serial = self.pane(to).tabs[index].id;
+            if self.pane(to).current != index {
+                self.switch_tab(to, index, window, cx);
+            }
+            if self.pane(to).tab().id == serial && self.accepts_upload(to) {
+                self.upload_objects(to, active.into_paths(), window, cx);
+            }
+            cx.notify();
+            return;
+        }
         #[cfg(windows)]
         if let Some(target) = self.device_drop_target(&drag, cursor)
             && let Some(active) = drag.active
@@ -1114,6 +1137,9 @@ impl Workspace {
             return Some(xfm_core::tr("加入文件驿站, 保留原文件"));
         }
         let active = drag.active.as_ref()?;
+        if self.upload_target(active.cursor).is_some() {
+            return Some(xfm_core::tr("上传"));
+        }
         #[cfg(windows)]
         if self.device_drop_target(drag, active.cursor).is_some() {
             return Some(xfm_core::tr(

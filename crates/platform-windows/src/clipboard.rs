@@ -88,11 +88,37 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
 }
 
 struct Open;
+fn open_error(error: windows::core::Error) -> io::Error {
+    // windows-rs 直接转 io::Error 会保留 HRESULT, 不能按 Win32 错误码 5 匹配.
+    if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+        io::Error::new(io::ErrorKind::WouldBlock, error)
+    } else {
+        error.into()
+    }
+}
 impl Open {
+    fn snapshot(expected: u32) -> io::Result<Self> {
+        // 仅读取子进程可短暂等待 rdpclip 提交新数据. 写入和窗口线程不在这里等待.
+        for _ in 0..6 {
+            match Self::new(None) {
+                Ok(open) => {
+                    check_sequence(expected, sequence())?;
+                    return Ok(open);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(16))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let open = Self::new(None)?;
+        check_sequence(expected, sequence())?;
+        Ok(open)
+    }
     fn new(hwnd: Option<NonZeroIsize>) -> io::Result<Self> {
         // 在打开它的线程同步使用, 不跨事件循环保留剪贴板
         unsafe {
-            OpenClipboard(hwnd.map(|h| HWND(h.get() as *mut _)))?;
+            OpenClipboard(hwnd.map(|h| HWND(h.get() as *mut _))).map_err(open_error)?;
         }
         Ok(Self)
     }
@@ -164,6 +190,15 @@ impl Drop for Owned {
 pub(super) fn sequence() -> u32 {
     // 只查询系统剪贴板的版本, 不打开或读取内容
     unsafe { GetClipboardSequenceNumber() }
+}
+pub(super) fn check_sequence(expected: u32, current: u32) -> io::Result<()> {
+    if expected == 0 || expected != current {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            xfm_core::tr("剪贴板已更改, 请重新粘贴"),
+        ));
+    }
+    Ok(())
 }
 
 fn write_one(owner: NonZeroIsize, format: u32, data: Owned) -> io::Result<()> {
@@ -300,10 +335,11 @@ pub(super) fn set(
         DROPEFFECT_COPY
     };
     let flag = Owned::new(&effect.0.to_le_bytes())?;
+    // 仅 OpenClipboard 失败且尚未改写任何内容时允许窗口延后重试.
     let open = Open::new(Some(hwnd))?;
     // 异步准备文件期间用户可能已复制别的内容. 独占剪贴板后再比对, 避免检查与清空之间的竞争.
-    if expected_sequence.is_some_and(|expected| expected == 0 || expected != sequence()) {
-        return Err(io::ErrorKind::Interrupted.into());
+    if let Some(expected) = expected_sequence {
+        check_sequence(expected, sequence())?;
     }
     unsafe {
         EmptyClipboard()?;
@@ -324,9 +360,9 @@ fn is_cut(bytes: &[u8]) -> io::Result<bool> {
     // 只有明确标为移动时才显示移动确认, 多种操作并存时采用复制
     Ok(flag == DROPEFFECT_MOVE.0)
 }
-pub(super) fn get() -> io::Result<ClipboardFiles> {
+pub(super) fn get(expected: u32) -> io::Result<ClipboardFiles> {
     let format = effect_format()?;
-    let open = Open::new(None)?;
+    let open = Open::snapshot(expected)?;
     if unsafe { IsClipboardFormatAvailable(FILES) }.is_err() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -345,6 +381,23 @@ pub(super) fn get() -> io::Result<ClipboardFiles> {
         sequence: unsafe { GetClipboardSequenceNumber() },
     })
 }
+
+// 仅取虚拟文件清单, FileContents 要在关闭剪贴板后由同一 STA 向 IDataObject 分项请求.
+pub(super) fn descriptors(expected: u32) -> io::Result<Option<(u32, Vec<u8>)>> {
+    let id = u32::from(crate::exchange::formats()[0].cfFormat);
+    let open = Open::snapshot(expected)?;
+    // SAFETY: 仅检查已注册的系统格式, 获取的内存由 Open::read 在独占期间复制.
+    if id == 0 || unsafe { IsClipboardFormatAvailable(id) }.is_err() {
+        return Ok(None);
+    }
+    let raw = open.read(id)?;
+    Ok(Some((sequence(), raw)))
+}
+pub(super) fn has_descriptors() -> bool {
+    let id = u32::from(crate::exchange::formats()[0].cfFormat);
+    // SAFETY: 只检查当前窗口站的格式, 不打开剪贴板或请求内容.
+    id != 0 && unsafe { IsClipboardFormatAvailable(id) }.is_ok()
+}
 pub(super) fn clear(hwnd: NonZeroIsize, sequence: u32) -> io::Result<()> {
     let _open = Open::new(Some(hwnd))?;
     // 任务执行期间可能已复制了其他内容, 此时保留新剪贴板
@@ -357,9 +410,9 @@ pub(super) fn clear(hwnd: NonZeroIsize, sequence: u32) -> io::Result<()> {
 }
 
 // 部分截图工具仅提供 CF_DIB, 在原有位图前补齐 BMP 文件头
-pub(super) fn content() -> io::Result<Vec<u8>> {
-    use windows::Win32::System::Ole::CF_UNICODETEXT;
-    let open = Open::new(None)?;
+pub(super) fn content(expected: u32) -> io::Result<(u32, Vec<u8>)> {
+    use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    let open = Open::snapshot(expected)?;
     for (tag, name) in [
         (3, w!("PNG")),
         (4, w!("GIF")),
@@ -371,17 +424,18 @@ pub(super) fn content() -> io::Result<Vec<u8>> {
         if id != 0 && unsafe { IsClipboardFormatAvailable(id) }.is_ok() {
             let mut out = vec![tag];
             out.extend(open.read(id)?);
-            return Ok(out);
+            return Ok((sequence(), out));
         }
     }
-    drop(open);
-    if let Some(mut bmp) = bitmap() {
+    if let Ok(dib) = open.read(CF_DIB.0.into())
+        && let Some(mut bmp) = dib_to_bmp(&dib)
+    {
         bmp.insert(0, 7);
-        return Ok(bmp);
+        return Ok((sequence(), bmp));
     }
     let id = u32::from(CF_UNICODETEXT.0);
     if unsafe { IsClipboardFormatAvailable(id) }.is_ok() {
-        let raw = Open::new(None)?.read(id)?;
+        let raw = open.read(id)?;
         let words: Vec<_> = raw
             .as_chunks::<2>()
             .0
@@ -392,17 +446,9 @@ pub(super) fn content() -> io::Result<Vec<u8>> {
             .collect();
         let mut out = vec![8];
         out.extend_from_slice(String::from_utf16_lossy(&words).as_bytes());
-        return Ok(out);
+        return Ok((sequence(), out));
     }
-    Ok(vec![0])
-}
-
-pub(super) fn bitmap() -> Option<Vec<u8>> {
-    let open = Open::new(None).ok()?;
-    let dib = open
-        .read(windows::Win32::System::Ole::CF_DIB.0 as u32)
-        .ok()?;
-    dib_to_bmp(&dib)
+    Ok((sequence(), vec![0]))
 }
 
 fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
@@ -494,6 +540,18 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn temporary_contention_is_only_reported_for_open_access_denied() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
+        assert_eq!(
+            open_error(E_ACCESSDENIED.into()).kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_ne!(
+            open_error(E_INVALIDARG.into()).kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
     #[test]
     fn only_explicit_move_is_cut() {
         assert!(is_cut(&DROPEFFECT_MOVE.0.to_le_bytes()).unwrap());

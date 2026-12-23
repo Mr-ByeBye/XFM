@@ -239,6 +239,10 @@ pub(crate) fn shortcut_target(path: &std::path::Path) -> Option<String> {
 }
 fn respond(data: &[u8]) -> Option<Vec<u8>> {
     match data {
+        [super::cloud::DISCOVER] => super::cloud::registrations(),
+        [super::cloud::VERIFY, raw @ ..] => {
+            super::cloud::identity(std::path::Path::new(std::str::from_utf8(raw).ok()?))
+        }
         [12] => bin::enumerate(),
         [PORTABLE] => device_list(&super::portable::devices().ok()?),
         [PROGRESS, state, n, raw @ ..] => set_progress(*state, *n, raw),

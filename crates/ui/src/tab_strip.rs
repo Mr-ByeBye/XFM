@@ -479,6 +479,7 @@ pub(crate) fn render(
                 }
             }))
         };
+        let clouds = &workspace.browser.clouds;
         let root = crate::tab::volume_root(tab.path());
         let symbol = if tab.locked_path.is_some() {
             path_lock_icon(tab.locked)
@@ -488,6 +489,8 @@ pub(crate) fn render(
             "disk"
         } else if xfm_core::is_dashboard(tab.path()) {
             "dashboard"
+        } else if xfm_core::is_network(tab.path()) && !tab.locked {
+            "database"
         } else if xfm_core::is_bin(tab.path()) {
             "trash"
         } else if tab.computer() {
@@ -525,6 +528,22 @@ pub(crate) fn render(
         };
         div()
             .id(("directory-tab", tab_id))
+            .when(
+                tab.path().is_absolute()
+                    && !tab.virtual_location()
+                    && !tab.search.active()
+                    && tab.preview.is_none(),
+                |d| {
+                    d.drag_over::<crate::window::network::ObjectDrag>(move |s, _, _, _| {
+                        s.bg(p.selected)
+                    })
+                    .on_drop(cx.listener(
+                        move |ws, drag: &crate::window::network::ObjectDrag, _, cx| {
+                            ws.drop_objects(drag, id, tab_id, cx)
+                        },
+                    ))
+                },
+            )
             .when(vertical, |d| d.w_full().min_w_0().overflow_hidden())
             .when(hover_close, |d| d.group("directory-tab"))
             .relative()
@@ -607,19 +626,29 @@ pub(crate) fn render(
                                         b.group_hover("directory-tab", |s| s.opacity(0.))
                                     })
                                     .child(
-                                        icon(symbol)
-                                            .monochrome(tab.color != TabColor::Default)
-                                            .text_color(
-                                                if tab.locked_path.is_some()
-                                                    && tab.color == TabColor::Default
-                                                {
-                                                    p.accent
-                                                } else if root && tab.color == TabColor::Default {
-                                                    p.muted
-                                                } else {
-                                                    color
-                                                },
-                                            ),
+                                        if matches!(symbol, "folder" | "disk")
+                                            && tab.analysis.is_none()
+                                            && !tab.locked
+                                            && let Some(row) = clouds.root(tab.path())
+                                        {
+                                            clouds.glyph(row, 16.)
+                                        } else {
+                                            icon(symbol)
+                                                .monochrome(tab.color != TabColor::Default)
+                                                .text_color(
+                                                    if tab.locked_path.is_some()
+                                                        && tab.color == TabColor::Default
+                                                    {
+                                                        p.accent
+                                                    } else if root && tab.color == TabColor::Default
+                                                    {
+                                                        p.muted
+                                                    } else {
+                                                        color
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        },
                                     ),
                             )
                             .when(hover_close, |b| {
@@ -657,7 +686,7 @@ pub(crate) fn render(
                     .when(tab.color != TabColor::Default, |label| {
                         label.text_color(color)
                     })
-                    .child(tab.title()),
+                    .child(clouds.tab_title(tab)),
             )
             .when(show_tips, |tab| {
                 tab.tooltip(move |w, cx| {
@@ -777,9 +806,9 @@ pub(crate) fn render(
                 let tab_id = tab.id;
                 menu = menu.item(
                     PopupMenuItem::new(if tab.group.is_empty() {
-                        tab.title()
+                        main.browser.clouds.tab_title(tab)
                     } else {
-                        format!("{} / {}", tab.group, tab.title())
+                        format!("{} / {}", tab.group, main.browser.clouds.tab_title(tab))
                     })
                     .checked(pane.current == index)
                     .on_click(move |_, w, cx| {

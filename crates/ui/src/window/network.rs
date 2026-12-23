@@ -1,10 +1,19 @@
-//! 独立的只读网络位置页. 缓存行不能成为文件命令或拖放的数据源
+//! 独立的网络位置页. 缓存行不能成为文件命令或拖放的数据源
 use super::*;
+
+use crate::display::Display;
 use gpui::uniform_list;
 use std::{collections::VecDeque, io, time::Duration};
 use xfm_core::tr;
 use xfm_filesystem::network::{self, Snapshot};
+
+mod bucket;
+pub(crate) use bucket::ObjectDrag;
+mod entries;
+
+mod path_bar;
 mod remote;
+use entries::DirectoryGrid;
 
 pub(super) fn server(text: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -34,7 +43,10 @@ enum Source {
 }
 #[derive(Default)]
 pub(crate) struct Page {
-    remote: Option<remote::Panel>,
+    trail: path_bar::Trail,
+
+    bucket: Option<bucket::Panel>,
+
     source: Source,
     loading: Option<Arc<()>>,
     error: Option<String>,
@@ -49,6 +61,9 @@ struct Write {
 
 #[derive(Default)]
 pub(crate) struct Storage {
+    #[cfg(windows)]
+    mapping: bool,
+    downloads: bucket::Downloads,
     root: Option<PathBuf>,
     pending: VecDeque<Write>,
     writing: Option<PathBuf>,
@@ -259,12 +274,10 @@ impl Workspace {
         }
     }
     pub(crate) fn refresh_network(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        if let Some(panel) = &self.pane(id).tab().network.remote {
-            if panel.busy() {
-                return;
-            }
-            return self.visit_remote(id, panel.location.clone(), cx);
+        if self.reload_network_child(id, cx) {
+            return;
         }
+
         let page = &mut self.panes[id.index()].tab_mut().network;
         let source = page.source.clone();
         *page = Page {
@@ -273,6 +286,7 @@ impl Workspace {
         };
         cx.notify();
         if matches!(source, Source::Home) {
+            self.refresh_clouds(false, cx);
             return;
         }
         let storage = &mut self.browser.network;
@@ -355,21 +369,15 @@ impl Workspace {
     pub(super) fn network_view(&self, id: PaneId, width: f32, cx: &Context<Self>) -> Div {
         let tab = self.pane(id).tab();
         let page = &tab.network;
-        if let Some(panel) = &page.remote {
-            return self.remote_view(id, panel, width, cx);
+
+        if let Some(panel) = &page.bucket {
+            return self.bucket_view(id, panel, width, cx);
         }
-        let home = matches!(page.source, Source::Home);
-        let title = match &page.source {
-            Source::Home => tr("已保存的网络位置").to_string(),
-            Source::Server(host) => {
-                if cfg!(target_os = "macos") {
-                    format!("smb://{host}")
-                } else {
-                    format!(r"\\{host}")
-                }
-            }
-            Source::Cache(path) => format!("{} - {}", tr("离线清单 (只读)"), path.display()),
-        };
+
+        if matches!(page.source, Source::Home) {
+            return self.storage_home(id, width, cx);
+        }
+
         let p = self.palette;
         let mut body = div()
             .flex()
@@ -377,57 +385,8 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .px(theme::GAP)
-                    .h(theme::ADDRESS)
-                    .gap(theme::GAP)
-                    .bg(p.header)
-                    .when(!home, |d| {
-                        d.child(
-                            tool(("locations", id.index()), "back", Some(tr("网络位置"))).on_click(
-                                cx.listener(move |ws, _, _, cx| {
-                                    ws.panes[id.index()].tab_mut().network = Page::default();
-                                    cx.notify()
-                                }),
-                            ),
-                        )
-                    })
-                    .child(icon("database"))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .when(home, |d| {
-                        d.child(
-                            Button::new(("remote-connect", id.index()))
-                                .small()
-                                .outline()
-                                .label("WebDAV / SFTP")
-                                .on_click(
-                                    cx.listener(move |ws, _, w, cx| ws.connect_remote(id, w, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new(("enter-server", id.index()))
-                                .small()
-                                .outline()
-                                .label(tr("输入地址"))
-                                .on_click(
-                                    cx.listener(move |ws, _, w, cx| ws.edit_address(id, w, cx)),
-                                ),
-                        )
-                    })
-                    .when(!home, |d| {
-                        d.child(
-                            tool(("refresh-server", id.index()), "refresh", Some(tr("刷新")))
-                                .on_click(
-                                    cx.listener(move |ws, _, _, cx| ws.refresh_network(id, cx)),
-                                ),
-                        )
-                    }),
-            );
+            .overflow_hidden();
+
         let hint = |text: String| {
             div()
                 .flex_none()
@@ -456,101 +415,46 @@ impl Workspace {
             if count == 0 {
                 return body.child(hint(tr("没有可显示的项目").into()));
             }
+            let tiles = DirectoryGrid::new(self, id, width);
             return body.child(
-                uniform_list(("cached-folders", id.index()), count, move |range, _, _| {
-                    range
-                        .map(|i| {
-                            let (name, folder, size, modified) = &snap.rows[i];
-                            div()
-                                .w(px(width))
-                                .h(theme::ROW)
-                                .flex()
-                                .items_center()
-                                .px(theme::INSET)
-                                .gap(theme::GAP)
-                                .child(icon(if *folder { "folder" } else { "file" }))
-                                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                                .child(
-                                    div()
-                                        .w(px(95.))
-                                        .flex_none()
-                                        .text_right()
-                                        .text_color(p.muted)
-                                        .child(size.map(xfm_core::format_size).unwrap_or_default()),
-                                )
-                                .when(width > 480., |d| {
-                                    d.child(
-                                        div()
-                                            .w(px(146.))
-                                            .flex_none()
-                                            .text_right()
-                                            .text_color(p.muted)
-                                            .child(
-                                                modified
-                                                    .and_then(file_list::modified_text)
-                                                    .unwrap_or_default(),
-                                            ),
-                                    )
-                                })
-                        })
-                        .collect()
-                })
+                uniform_list(
+                    ("cached-folders", id.index()),
+                    count.div_ceil(tiles.grid.cols),
+                    move |range, _, _| range.map(|line| tiles.snapshot(&snap.rows, line)).collect(),
+                )
                 .flex_1()
                 .min_h_0(),
             );
         }
-        let paths = if home {
-            &self.desktop.network_locations
-        } else {
-            &page.rows
-        };
-        if home {
-            #[cfg(target_os = "macos")]
-            for (i, place) in self
-                .browser
-                .places
-                .iter()
-                .filter(|p| {
-                    p.drive_kind == Some(xfm_platform::DriveKind::Network)
-                        && !paths.contains(&p.path)
-                })
-                .take(8)
-                .enumerate()
-            {
-                body = body.child(
-                    self.network_row(id, i + paths.len(), &place.path, false, cx)
-                        .w(px(width)),
-                );
-            }
-            body=body.child(hint(tr(if cfg!(target_os="macos"){"输入 smb://服务器名 在 Finder 中连接, 挂载后可保存离线清单"}else{r"输入 \\服务器名 查看共享, 或打开网络目录后点击地址栏的数据库图标保存位置和离线清单"}).into()))
-                .child(hint(tr("仅缓存当前目录的非隐藏项目, 最多 4096 项, 不保存文件内容").into()));
-            if self.browser.network.root.is_none() {
-                body = body.child(hint(tr("当前配置不可写, 离线清单不可用").into()))
-            }
-            if !self.browser.network.failures.is_empty() {
-                body = body.child(hint(tr("部分离线清单未能更新或移除").into()))
-            }
-        } else if paths.is_empty() {
-            return body.child(hint(tr("未找到可见共享目录").into()));
-        }
+        let paths = &page.rows;
         let count = paths.len();
         if count == 0 {
-            return body;
+            return body.child(hint(tr("未找到可见共享目录").into()));
         }
+        let cols = self.pane(id).tab().display.grid(width).cols;
+
         let list = uniform_list(
             ("network-list", id.index()),
-            count,
+            count.div_ceil(cols),
             cx.processor(move |ws, range: std::ops::Range<usize>, _, cx| {
-                let page = &ws.pane(id).tab().network;
-                let paths = if home {
-                    &ws.desktop.network_locations
-                } else {
-                    &page.rows
-                };
+                let paths = &ws.pane(id).tab().network.rows;
                 range
-                    .filter_map(|i| {
-                        let path = paths.get(i)?;
-                        Some(ws.network_row(id, i, path, home, cx).w(px(width)))
+                    .map(|line| {
+                        let mut row = div().flex().w(px(width));
+                        let start = line * cols;
+                        for (offset, path) in paths
+                            .get(start..)
+                            .unwrap_or_default()
+                            .iter()
+                            .take(cols)
+                            .enumerate()
+                        {
+                            row = row.child(
+                                ws.network_row(id, start + offset, path, false, width, cx)
+                                    .w(px(width / cols as f32)),
+                            );
+                        }
+                        row
                     })
                     .collect::<Vec<_>>()
             }),
@@ -564,6 +468,7 @@ impl Workspace {
         i: usize,
         path: &Path,
         home: bool,
+        width: f32,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let p = self.palette;
@@ -574,22 +479,42 @@ impl Workspace {
         let allowed = self.browser.network.root.is_some();
         let name = path.display().to_string();
         let path = path.to_owned();
-        let entry = div()
-            .id(("open-share", i))
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(theme::GAP)
-            .cursor_pointer()
-            .child(icon("folder"))
-            .child(div().min_w_0().truncate().child(name.clone()))
+
+        let layout = bucket::home::Layout::new(self.pane(id).tab().display, width);
+
+        // 只使用侧边栏已有的卷信息, 不探测 NAS 路径.
+        let mounted = self.browser.places.iter().any(|place| {
+            place.drive_kind == Some(xfm_platform::DriveKind::Network)
+                && cloud::same(&place.path, &path)
+        });
+        let entry = layout.tile(
+            ("open-share", i),
+            p,
+            if mounted {
+                ("disk", p.muted)
+            } else {
+                ("folder-path", p.folder)
+            },
+            name.clone(),
+            if saved {
+                tr("已保存").into()
+            } else {
+                tr("网络位置").into()
+            },
+        );
+
+        let entry = entry
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx))
             .on_click(cx.listener(move |ws, _, w, cx| ws.navigate(id, target.clone(), w, cx)));
+
+        let text_cache = layout.detailed && width >= 540.;
         let cache = Button::new(("load-cache", i))
             .small()
             .ghost()
-            .label(tr("查看缓存"))
+            .when(text_cache, |d| d.label(tr("查看缓存")))
+            .when(!text_cache, |d| {
+                d.child(icon("database")).tooltip(tr("查看缓存"))
+            })
             .disabled(busy || !allowed)
             .on_click(cx.listener(move |ws, _, _, cx| {
                 ws.panes[id.index()].tab_mut().network.source = Source::Cache(cache_path.clone());
@@ -637,17 +562,12 @@ impl Workspace {
             ws.remember(w);
             cx.notify()
         }));
-        div()
-            .id(("share-row", i))
-            .h(theme::ADDRESS)
-            .px(theme::GAP)
-            .flex()
-            .items_center()
-            .gap(theme::GAP)
-            .hover(|d| d.bg(p.hover))
+
+        let (row, actions) = (layout.line(p), layout.controls());
+
+        row.id(("share-row", i))
             .child(entry)
-            .when(home, |row| row.child(cache))
-            .child(change)
+            .child(actions.when(home, |d| d.child(cache)).child(change))
     }
 }
 

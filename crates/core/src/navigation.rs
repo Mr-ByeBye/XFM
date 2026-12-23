@@ -80,6 +80,22 @@ impl Navigation {
         }
     }
 
+    // 替换虚拟首页时不改变导航游标, 也不复用正在读取的请求编号
+    pub fn replace_dashboard(&mut self, home: &Path) {
+        for path in &mut self.history {
+            if is_dashboard(path) {
+                *path = home.to_owned()
+            }
+        }
+        if let Some((request, _)) = &mut self.pending
+            && is_dashboard(&request.path)
+        {
+            request.path = home.to_owned()
+        }
+        if self.restore_fallback.as_deref().is_some_and(is_dashboard) {
+            self.restore_fallback = Some(home.to_owned())
+        }
+    }
     pub fn recover_restored(&mut self, failed: &Path) -> bool {
         if self.pending.is_some() || self.path() != failed {
             return false;
@@ -202,6 +218,15 @@ mod tests {
     use super::*;
     use crate::{ExternalFolders, PaneState, TabState};
 
+    #[test]
+    fn disabled_dashboard_keeps_history_cursor() {
+        let mut n = Navigation::new(DASHBOARD.into());
+        let next = n.begin(Intent::Open("next".into())).unwrap();
+        n.complete(next.id, true);
+        n.replace_dashboard(Path::new("home"));
+        assert_eq!(n.path(), Path::new("next"));
+        assert_eq!(n.begin(Intent::Back).unwrap().path, Path::new("home"));
+    }
     #[test]
     fn retry_after_failed_back_preserves_forward_history() {
         let mut nav = Navigation::new("a".into());

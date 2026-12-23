@@ -272,7 +272,7 @@ pub fn render(
         && workspace.windows_title_path
         && workspace.windows_title_path_left;
     let title = if !masked && workspace.windows_title_path {
-        workspace.pane(workspace.active).tab().address()
+        workspace.caption_path()
     } else {
         "XFM".into()
     };

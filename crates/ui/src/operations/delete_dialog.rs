@@ -13,7 +13,7 @@ pub(super) fn open(
     mode: DeleteMode,
     parent: PathBuf,
     summary: String,
-    count: usize,
+    (count, cloud, removable): (usize, bool, bool),
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -29,6 +29,8 @@ pub(super) fn open(
     } else {
         ("delete", 520., 210.)
     };
+    let offer = recycle && removable;
+    let height = height + if cloud { 30. } else { 0. } + if offer { 40. } else { 0. };
     let position = dialog_drag::DialogDrag::named(key, !fast, cx);
     let message = match (recycle, cfg!(target_os = "macos")) {
         (true, true) => tr("将所选项目移到废纸篓, 无法移入时停止"),
@@ -38,6 +40,8 @@ pub(super) fn open(
     };
     // 鼠标和键盘只允许取走一次已经核验的计划, 不再按当前选区重新生成.
     let pending = Rc::new(Cell::new(Some(plan)));
+    #[cfg(windows)]
+    let alternate = (pending.clone(), view.clone());
     let confirm = move |window: &mut Window, cx: &mut gpui::App| {
         if let Some(plan) = pending.take() {
             let _ = view.update(cx, |this, cx| {
@@ -97,6 +101,60 @@ pub(super) fn open(
                     .when(!recycle, |d| d.text_color(p.error))
                     .child(message),
             );
+        #[cfg(windows)]
+        let dialog = if offer {
+            let (pending, owner) = alternate.clone();
+            let parent = parent.clone();
+            let summary = summary.clone();
+            dialog.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(theme::SMALL_TEXT)
+                            .child(tr("存储卡或移动盘可能不支持回收站")),
+                    )
+                    .child(
+                        Button::new("review-permanent")
+                            .small()
+                            .outline()
+                            .label(tr("选择永久删除..."))
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                if let Some(plan) = pending.take() {
+                                    w.close_dialog(cx);
+                                    let _ = owner.update(cx, |this, cx| {
+                                        if !this.privacy.active() && this.operations.can_drag() {
+                                            open(
+                                                plan.for_permanent_confirmation(),
+                                                DeleteMode::Permanent,
+                                                parent.clone(),
+                                                summary.clone(),
+                                                (count, cloud, false),
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        } else {
+            dialog
+        };
+        let dialog = if cloud {
+            dialog.child(
+                div()
+                    .text_color(p.error)
+                    .child(tr("删除可能同步到其他设备, 云端恢复取决于服务商")),
+            )
+        } else {
+            dialog
+        };
         let dialog = if fast {
             dialog.child(tr("取消可能需要等待当前目录处理完毕, 已删除的内容不会恢复"))
         } else {

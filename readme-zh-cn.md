@@ -6,9 +6,9 @@
 
 [官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122207 · 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122207) — 右键修改文件属性, 分栏浏览目录, 在预览里编辑 ZIP, 修复 Word 最大化后逐字换行的问题
+[**v2026122315 - 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122315) - 管理 S3, R2, WebDAV 和 SFTP 文件, 在自定义首页一键打开双栏目录组合
 
-![深色主题和线条图标](docs/screenshots/dark.png)
+![XFM Home](docs/screenshots/xfm-2315-home.png)
 
 - 支持单栏、左右双栏和上下双栏. 用工作区保存标签页和布局, 按快捷键切换.
 - 按文件名搜索, 在当前目录快速筛选, 按空格预览文件和文件夹.
@@ -17,7 +17,7 @@
 
 ## 开始使用
 
-Windows 版解压到可写目录后运行 `XFM.exe`. Mac 版打开 DMG, 将 XFM 拖到应用程序文件夹. Mac 预览版仅使用本地签名, 尚未经过 Apple 公证.
+Windows 版解压到可写目录后运行 `XFM.exe`. Mac 版打开 DMG, 将 XFM 拖到应用程序文件夹. Mac 版仅使用本地签名, 尚未经过 Apple 公证.
 
 界面默认跟随系统. 在 **设置 > 外观与主题** 下拉菜单中选择简体中文、繁体中文、英语或日语, 切换立即生效.
 

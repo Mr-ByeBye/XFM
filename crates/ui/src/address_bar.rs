@@ -139,6 +139,21 @@ pub fn render(
         .border_b_1()
         .border_color(p.border)
         .min_w_0();
+    if xfm_core::is_dashboard(pane.tab().path()) && !pane.editing_address {
+        return bar
+            .gap_2()
+            .child(icon("dashboard").size(px(15.)))
+            .child(xfm_core::tr("首页"))
+            .child(div().flex_1())
+            .child(
+                tool(
+                    ("home-layout", id.index()),
+                    "settings",
+                    Some(xfm_core::tr("首页布局")),
+                )
+                .on_click(cx.listener(|ws, _, w, cx| ws.open_home_settings(w, cx))),
+            );
+    }
     if pane.editing_address {
         return completion::editor(bar, id, pane, width, p, window, cx);
     }
@@ -149,21 +164,27 @@ pub fn render(
     } else {
         (bar, width)
     };
+
+    if xfm_core::is_network(pane.tab().path()) {
+        return workspace.network_path_bar(id, bar, width, cx);
+    }
     #[cfg(windows)]
     if let Some(page) = pane.tab().device() {
         return bar.child(page.crumbs(id, width, p, cx));
     }
     let path = pane.tab().path();
-    let mut ancestors = path
-        .ancestors()
-        .filter(|entry| !entry.as_os_str().is_empty())
-        .collect::<Vec<_>>();
-    ancestors.reverse();
+    let clouds = &workspace.browser.clouds;
+    let (cloud, ancestors) = clouds.path_parts(path);
+    let title = |p: &Path| {
+        cloud
+            .filter(|root| crate::window::cloud::same(p, &root.path))
+            .map_or_else(|| path_title(p), |root| root.label.clone())
+    };
     // 始终为编辑保留空白热区, 溢出的祖先目录放入省略菜单
     let mut budget = width - 138.;
     let mut start = ancestors.len().saturating_sub(1);
     let cost = |path: &Path| {
-        42. + path_title(path)
+        42. + title(path)
             .chars()
             .map(|c| if c.is_ascii() { 7. } else { 13. })
             .sum::<f32>()
@@ -205,7 +226,7 @@ pub fn render(
         }
         let dest = location.to_path_buf();
         let current = dest == path;
-        let label = path_title(location);
+        let label = title(location);
         let mut short = label.clone();
         if current && cost(location) > (width - 140.).max(100.) {
             let keep = ((width - 194.) / 13.).max(3.) as usize;
@@ -229,7 +250,15 @@ pub fn render(
         let crumb = Button::new(("crumb", i))
             .ghost()
             .compact()
-            .child(icon(symbol).size(px(14.)))
+            .child(
+                if i == 0
+                    && let Some(root) = cloud
+                {
+                    clouds.glyph(root, 14.)
+                } else {
+                    icon(symbol).size(px(14.)).into_any_element()
+                },
+            )
             .child(short);
         row = row.child(
             crumb

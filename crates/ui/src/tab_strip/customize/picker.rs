@@ -46,7 +46,7 @@ impl Picker {
             let tab = &pane.tabs[i];
             Some(Choice {
                 key: tab.id,
-                title: tab.title(),
+                title: workspace.browser.clouds.tab_title(tab),
                 path: tab.address(),
                 group: tab.group.clone(),
             })

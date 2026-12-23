@@ -198,6 +198,7 @@ impl Workspace {
             }
             match data {
                 PasteData::Device(req) => v.receive_shell(req, Err((pane, row)), w, cx),
+                PasteData::Virtual(source) => v.virtual_upload(source, pane, row, w, cx),
                 PasteData::Files(f) if f.cut => {
                     v.device_push(target, f.paths, Some(f.sequence), w, cx)
                 }

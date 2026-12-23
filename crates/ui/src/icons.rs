@@ -35,11 +35,13 @@ color_assets!(
     "back",
     "batch-rename",
     "book",
+    "cache",
     "camera",
     "captions",
     "check",
     "chevron",
     "close",
+    "cloud",
     "code",
     "collection",
     "columns",
@@ -151,6 +153,14 @@ pub(crate) fn set_color_icons(value: bool, cx: &mut App) {
 
 // XFM 原型自绘线图标,使用一致的 24x24 网格和笔画.
 const ICONS: &[(&str, &str)] = &[
+    (
+        "cache",
+        "M3 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M3 6v11c0 1.6 3 3 7 3M19 6v4M3 11c0 1.6 3 3 7 3M22 17a5 5 0 1 1-10 0 5 5 0 0 1 10 0M17 14v3l2 1",
+    ),
+    (
+        "cloud",
+        "M7 19a5 5 0 1 1 0-10 6.5 6.5 0 0 1 12.5 2A4.2 4.2 0 0 1 18 19z",
+    ),
     (
         "menu-cut",
         "M9 6.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M9 17.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M8 9l13 11M8 15L21 4",

@@ -286,9 +286,8 @@ impl Workspace {
         }
         let pane_mode = self.desktop.preview.prefer_pane != alternate;
         // 收起不依赖选中项. 选择为空时, 普通空格也能收起从工具栏打开的窗格
-        let close_pane = |selected: bool| {
-            self.toolbar_settings.preview_pane.visible && (pane_mode || (!alternate && !selected))
-        };
+        let visible = self.toolbar_settings.preview_pane.visible;
+        let close_pane = |selected: bool| visible && (pane_mode || (!alternate && !selected));
         if self.station_focused(window) {
             let selection = self.collection.selected_preview();
             if close_pane(selection.is_some()) {
@@ -311,6 +310,10 @@ impl Workspace {
             return;
         }
         let pane = self.file_target();
+
+        if self.preview_bucket(pane, window, cx) {
+            return;
+        }
         let panel = self.pane(pane);
         let tab = panel.tab();
         if !panel.list_focus.is_focused(window) {
@@ -559,6 +562,10 @@ impl Workspace {
                                 cx.notify();
                             }
                         });
+
+                    if let Some(lease) = xfm_filesystem::remote::object::cache::pin(&entry.path) {
+                        cx.on_release(move |_, _| drop(lease)).detach();
+                    }
                     let mut preview =
                         Preview::new(owner, parent, origin, entry, platform, numbers, cx);
                     preview.layout = layout;

@@ -53,12 +53,16 @@ pub(crate) const COPY_FILES_LABEL: &str = "复制到系统文件剪贴板";
 
 fn brief_reason(error: &OperationError) -> String {
     let reason = match error.kind() {
+        #[cfg(windows)]
+        _ if error.reason.raw_os_error() == Some(19) => {
+            xfm_core::tr("设备受到写保护, 请检查读卡器或存储卡")
+        }
         _ if error.in_use() => xfm_core::tr("项目正在使用, 请关闭相关程序后重试"),
         _ if error.access_denied() => xfm_core::tr("访问被拒绝"),
         io::ErrorKind::AlreadyExists => xfm_core::tr("名称已存在"),
         io::ErrorKind::NotFound => xfm_core::tr("找不到文件或路径"),
         io::ErrorKind::StorageFull => xfm_core::tr("磁盘空间不足"),
-        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::Interrupted
             if error.reason.get_ref().is_some() =>
         {
             return error.reason.to_string();
@@ -135,6 +139,7 @@ struct Running {
     deferred_conflict: Option<Conflict>,
     cancelling: bool,
     deleting: bool,
+    recycling: bool,
     replay: Option<history::Replay>,
     creation_draft: Option<CreationDraft>,
     rename_editor: Option<Entity<InputState>>,
@@ -419,6 +424,9 @@ impl Workspace {
         command: FileCommand,
         hit: Option<&Entry>,
     ) -> bool {
+        if let Some(enabled) = self.bucket_command_enabled(pane, command) {
+            return enabled;
+        }
         let tab = self.pane(pane).tab();
         #[cfg(windows)]
         if let Some(page) = tab.device() {
@@ -511,6 +519,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bucket_command_enabled(pane, command).is_some() {
+            self.bucket_command(pane, command, window, cx);
+            return;
+        }
         #[cfg(windows)]
         if self.pane(pane).tab().device().is_some() {
             if self.can_file_command(pane, command, hit.as_ref()) {
@@ -661,6 +673,9 @@ impl Workspace {
                 self.paste_windows(pane, parent, window, cx);
                 #[cfg(target_os = "macos")]
                 let sources = {
+                    if self.paste_bucket_files(&parent, cx) {
+                        return;
+                    }
                     let sequence = self.browser.platform.mac_clipboard_sequence();
                     let sources = self.browser.platform.mac_paste_files();
                     if sequence.is_none()
@@ -778,7 +793,23 @@ impl Workspace {
                     .map(|name| name.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(", ");
-                delete_dialog::open(plan, mode, parent, summary, paths.len(), window, cx);
+
+                let cloud = paths.iter().any(|p| this.cloud_path(p));
+
+                let removable = cfg!(windows)
+                    && matches!(
+                        crate::browser::drive_for(&this.browser.places, &parent),
+                        Some(xfm_platform::DriveKind::Removable)
+                    );
+                delete_dialog::open(
+                    plan,
+                    mode,
+                    parent,
+                    summary,
+                    (paths.len(), cloud, removable),
+                    window,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1297,6 +1328,7 @@ impl Workspace {
             None
         };
         let deleting = matches!(operation, Operation::Delete(_));
+        let recycling = matches!(&operation, Operation::Delete(plan) if plan.recycling());
         let creation_draft = match &operation {
             Operation::CreatePaths { plan, .. } => Some(CreationDraft {
                 kind: plan.kind(),
@@ -1341,6 +1373,7 @@ impl Workspace {
             deferred_conflict: None,
             cancelling: false,
             deleting,
+            recycling,
             replay: None,
             creation_draft,
             rename_editor,
@@ -1425,6 +1458,10 @@ impl Workspace {
 
     fn show_conflict(&mut self, conflict: Conflict, window: &mut Window, cx: &mut Context<Self>) {
         let moving = self.operations.queue.moving();
+
+        let cloud = self.cloud_path(&conflict.target.path)
+            || (moving && self.cloud_path(&conflict.source.path));
+
         let Some(running) = &mut self.operations.running else {
             return;
         };
@@ -1485,7 +1522,7 @@ impl Workspace {
                         xfm_core::tr("复制冲突")
                     }),
                     px(620.),
-                    px(345.),
+                    px(if cloud { 379. } else { 345. }),
                 )
                 .overlay_closable(false)
                 .close_button(false)
@@ -1503,6 +1540,13 @@ impl Workspace {
                         .child(conflict_item(xfm_core::tr("源项目"), &conflict.source, p))
                         .child(div().h(px(1.)).bg(p.border))
                         .child(conflict_item(xfm_core::tr("目标项目"), &conflict.target, p))
+                        .when(cloud, |body| {
+                            body.child(
+                                div()
+                                    .text_color(p.error)
+                                    .child(xfm_core::tr("文件更改可能同步到其他设备")),
+                            )
+                        })
                         .when(!moving && conflict.kind.allows(Decision::Merge), |body| {
                             body.child(xfm_core::tr("合并目录时, 内部同名文件会按文件冲突规则处理"))
                         })
@@ -1548,6 +1592,9 @@ impl Workspace {
     }
 
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirm_bucket_exit(window, cx) {
+            return false;
+        }
         if self.protect_zip(true, window, cx, |ws, w, cx| {
             if ws.should_close(w, cx) {
                 w.remove_window();
@@ -1653,6 +1700,8 @@ impl Workspace {
                     "已处理 {done} 项, 已提交的移动会保留",
                     &[format!("{}", done)],
                 )
+            } else if running.recycling {
+                xfm_core::i18n::render("已回收 {done} 项, 未自动转为永久删除", &[done.to_string()])
             } else if running.deleting {
                 xfm_core::i18n::render(
                     "已完成 {done} 个所选项, 未完成的文件夹可能已删除部分内容",

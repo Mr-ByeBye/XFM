@@ -26,6 +26,13 @@ pub struct Place {
     pub path: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CloudRoot {
+    pub path: PathBuf,
+    pub provider: String,
+    pub registration: String,
+}
+
 /// 设备 ID 仅用于与本次系统枚举核对, 不作为路径或会话数据
 #[cfg(windows)]
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -546,6 +553,9 @@ impl DropEvent {
 pub enum PasteData {
     Files(ClipboardFiles),
     Device(ShellRequest),
+    Virtual(std::sync::Arc<dyn ExportFiles>),
+    /// 仅接收本地路径的目标不请求虚拟文件内容.
+    VirtualAvailable,
     Text(String),
     Image(Vec<u8>, &'static str),
     Empty,
@@ -707,6 +717,13 @@ pub enum CloudStatus {
 }
 
 pub trait Platform: Send + Sync {
+    fn bucket_key(&self, _id: &str) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn set_bucket_key(&self, _id: &str, _data: Option<&[u8]>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn cloud_status(&self, _path: &Path) -> Option<CloudStatus> {
         None
     }
@@ -792,6 +809,16 @@ pub trait Platform: Send + Sync {
         }
     }
     #[cfg(windows)]
+    fn map_network_drive(
+        &self,
+        _owner: std::num::NonZeroIsize,
+        _share: &str,
+        _drive: Option<char>,
+        _persist: bool,
+    ) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(windows)]
     fn drive_roots(&self) -> Vec<PathBuf> {
         Vec::new()
     }
@@ -812,6 +839,18 @@ pub trait Platform: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
     fn places(&self) -> Vec<Place>;
+
+    fn cloud_roots(&self) -> io::Result<Vec<CloudRoot>> {
+        Ok(Vec::new())
+    }
+
+    fn cloud_identity(&self, _path: &Path) -> io::Result<String> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn explore_directory(&self, _path: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     #[cfg(windows)]
     fn device_epoch(&self) -> usize {
         0
@@ -1258,8 +1297,9 @@ pub trait Platform: Send + Sync {
         &self,
         _content: bool,
         _device: bool,
+        _sequence: u32,
         _cancel: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<PasteData> {
+    ) -> io::Result<(u32, PasteData)> {
         Err(io::ErrorKind::Unsupported.into())
     }
     #[cfg(windows)]

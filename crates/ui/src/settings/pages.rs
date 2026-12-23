@@ -8,6 +8,7 @@ impl Settings {
         match self.category {
             Category::Appearance => self.appearance(main, p, cx),
             Category::Panels => self.panels(main, p, cx),
+            Category::Dashboard => self.dashboard_settings(main, p, cx),
             Category::Visibility => self.sidebar_settings(p, cx),
             Category::Toolbar => div()
                 .child(self.section(Group::TabButtons, p, cx, || self.tab_buttons(main, p, cx)))
@@ -520,9 +521,6 @@ impl Settings {
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("在地址栏显示导航按钮"),xfm_core::tr("分别控制每栏的后退, 前进, 向上和刷新, 编辑地址时隐藏"),visibility::OptionKey::AddressNavigation,opts.address_navigation,p,cx))))
         .child(self.section(Group::List,p,cx,||div()
-            .child(self.view_switch(xfm_core::tr("记住文件使用频率"),xfm_core::tr("仅在本地记录最近打开的 256 个文件, 关闭时清空当前记录"),visibility::OptionKey::RememberFiles,opts.remember_files,p,cx))
-            .when(opts.remember_files, |d| d.child(divider(p)).child(self.view_switch(xfm_core::tr("常用文件优先"),xfm_core::tr("保留置顶和文件夹顺序, 优先显示打开次数较多的文件"),visibility::OptionKey::FrequentFirst,opts.frequent_first,p,cx)))
-            .child(divider(p))
             .child(self.view_switch(xfm_core::tr("显示隐藏项数量"),xfm_core::tr("在文件列表底栏显示当前目录中未显示的隐藏项数量"),visibility::OptionKey::HiddenCount,opts.hidden_count,p,cx))
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("显示文件夹大小"),xfm_core::tr("后台统计本地文件夹, 大目录可能增加磁盘读取和 CPU 占用, 按大小排序会统计整个列表"),visibility::OptionKey::FolderSizes,opts.folder_sizes,p,cx))

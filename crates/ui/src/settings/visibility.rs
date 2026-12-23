@@ -12,7 +12,6 @@ pub(super) enum OptionKey {
     Multiple,
     RestoreWindows,
     RememberFiles,
-    FrequentFirst,
     Lines,
     AddressNewTab,
     AddressCompletion,
@@ -59,13 +58,7 @@ impl OptionKey {
                 }
                 opts.restore_windows = checked;
             }
-            Self::RememberFiles => {
-                opts.remember_files = checked;
-                if !checked {
-                    opts.frequent_first = false;
-                }
-            }
-            Self::FrequentFirst => opts.frequent_first = checked && opts.remember_files,
+            Self::RememberFiles => opts.remember_files = checked,
             Self::Lines => opts.hide_lines = !checked,
             Self::AddressNewTab => opts.address_new_tab = checked,
             Self::AddressNavigation => opts.address_navigation = checked,
@@ -343,6 +336,9 @@ impl Settings {
                         }
                     } else if key == "common" {
                         for (key, _, label) in crate::sidebar::SYSTEM_PLACES {
+                            if key == "dashboard" && !main.desktop.dashboard.enabled {
+                                continue;
+                            }
                             rows = rows.child(divider(p)).child(self.view_switch(
                                 xfm_core::tr("常用位置"),
                                 xfm_core::tr(label),

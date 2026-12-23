@@ -1,5 +1,5 @@
 //! 交互式窗口和剪贴板使用独立的一次性进程, 不占用图标服务, 不重放请求
-use crate::{clipboard, shell_worker::Worker};
+use crate::{clipboard, receive::attachment, shell_worker::Worker};
 use std::{
     io::{self, ErrorKind, Read, Write},
     sync::atomic::{AtomicBool, Ordering},
@@ -86,18 +86,29 @@ pub(crate) fn tray_message(hwnd: isize, action: u8, text: &str) -> io::Result<bo
         Ok(request(TRAY, &data, 3)? == [1])
     })
 }
-pub(crate) fn paste(content: bool, device: bool, cancel: &AtomicBool) -> io::Result<PasteData> {
+pub(crate) fn paste(
+    content: bool,
+    device: bool,
+    sequence: u32,
+    cancel: &AtomicBool,
+) -> io::Result<(u32, PasteData)> {
     static BUSY: AtomicBool = AtomicBool::new(false);
     exclusive(&BUSY, || {
         let deadline = Instant::now() + Duration::from_secs(8);
-        let response = Worker::start_for(PASTE)
-            .and_then(|p| p.probe(vec![content as u8, device as u8], deadline, cancel))
-            .inspect_err(|e| {
-                if e.kind() != ErrorKind::Interrupted {
-                    crate::diagnostics::failure("paste", e.kind())
-                }
-            })?;
-        decode(&response)
+        let mut request = vec![content as u8, device as u8];
+        request.extend(sequence.to_le_bytes());
+        let worker = Worker::start_for(PASTE)?;
+        let response = worker.probe(request, deadline, cancel).inspect_err(|e| {
+            if e.kind() != ErrorKind::Interrupted {
+                crate::diagnostics::failure("paste", e.kind())
+            }
+        })?;
+        let until = Instant::now() + Duration::from_secs(3600);
+        decode(&response, || {
+            // 每次只允许发送一个块. 取消或停滞时回收子进程, 不把整个文件放入管道缓冲区.
+            let deadline = until.min(Instant::now() + Duration::from_secs(30));
+            worker.probe(vec![NEXT], deadline, cancel)
+        })
     })
 }
 pub fn text_sequence() -> Option<u32> {
@@ -114,7 +125,9 @@ pub fn text_sequence() -> Option<u32> {
     .then(clipboard::sequence)
 }
 pub fn read_text() -> Option<String> {
-    match paste(true, false, &AtomicBool::new(false)).ok()? {
+    let (seq, data) = paste(true, false, clipboard::sequence(), &AtomicBool::new(false)).ok()?;
+    clipboard::check_sequence(seq, clipboard::sequence()).ok()?;
+    match data {
         PasteData::Text(s) => Some(s),
         PasteData::Files(files) => Some(
             files
@@ -127,34 +140,111 @@ pub fn read_text() -> Option<String> {
         _ => None,
     }
 }
-fn decode(data: &[u8]) -> io::Result<PasteData> {
-    Ok(match data {
-        [0] => PasteData::Empty,
-        [cut @ (1 | 2), a, b, c, d, raw @ ..] => PasteData::Files(ClipboardFiles {
+const DESCRIPTORS: u8 = 11;
+const BLOCK: u8 = 12;
+const COMPLETE: u8 = 13;
+const NEXT: u8 = 14;
+const VIRTUAL_AVAILABLE: u8 = 15;
+
+fn invalid_attachment(failure: xfm_platform::DropFailure) -> io::Error {
+    use xfm_platform::DropFailure::*;
+    io::Error::other(xfm_core::tr(match failure {
+        Depth => "虚拟文件目录层级过深",
+        Limit => "剪贴板文件超过 4096 项或 1 GiB, 请分批复制",
+        Invalid => "剪贴板文件不完整或格式不受支持",
+        Timeout => "剪贴板已更改, 请重新粘贴",
+        Storage => "无法暂存剪贴板文件, 请检查临时目录和磁盘空间",
+    }))
+}
+fn failed(raw: &[u8]) -> io::Error {
+    io::Error::other(String::from_utf8_lossy(raw).into_owned())
+}
+fn decode(
+    data: &[u8],
+    mut next: impl FnMut() -> io::Result<Vec<u8>>,
+) -> io::Result<(u32, PasteData)> {
+    if let [10, raw @ ..] = data {
+        return Err(failed(raw));
+    }
+    let [kind, a, b, c, d, raw @ ..] = data else {
+        return Err(ErrorKind::InvalidData.into());
+    };
+    let sequence = u32::from_le_bytes([*a, *b, *c, *d]);
+    let content = match *kind {
+        0 if raw.is_empty() => PasteData::Empty,
+        VIRTUAL_AVAILABLE if raw.is_empty() => PasteData::VirtualAvailable,
+        1 | 2 => PasteData::Files(ClipboardFiles {
             paths: clipboard::decode(raw)?,
-            cut: *cut == 2,
-            sequence: u32::from_le_bytes([*a, *b, *c, *d]),
+            cut: *kind == 2,
+            sequence,
         }),
-        [tag @ 3..=7, bytes @ ..] => PasteData::Image(
-            bytes.to_vec(),
-            ["png", "gif", "jpg", "svg", "bmp"][usize::from(*tag - 3)],
+        tag @ 3..=7 => PasteData::Image(
+            raw.to_vec(),
+            ["png", "gif", "jpg", "svg", "bmp"][usize::from(tag - 3)],
         ),
-        [8, raw @ ..] => {
-            PasteData::Text(String::from_utf8(raw.to_vec()).map_err(|_| ErrorKind::InvalidData)?)
-        }
-        [9, raw @ ..] => {
+        8 => PasteData::Text(String::from_utf8(raw.to_vec()).map_err(|_| ErrorKind::InvalidData)?),
+        9 => {
             let selection = serde_json::from_slice(raw)?;
             PasteData::Device(Box::new(move || Ok(selection)))
         }
-        [10, raw @ ..] => return Err(io::Error::other(String::from_utf8_lossy(raw).into_owned())),
+        DESCRIPTORS => {
+            let items = attachment::manifest(raw).map_err(invalid_attachment)?;
+            let mut staging = attachment::Staging::new(&items).map_err(invalid_attachment)?;
+            loop {
+                match next()?.as_slice() {
+                    [BLOCK, bytes @ ..] => staging.append(bytes).map_err(invalid_attachment)?,
+                    [COMPLETE] => break,
+                    [10, error @ ..] => return Err(failed(error)),
+                    _ => return Err(ErrorKind::InvalidData.into()),
+                }
+            }
+            PasteData::Virtual(staging.finish(items).map_err(invalid_attachment)?)
+        }
         _ => return Err(ErrorKind::InvalidData.into()),
-    })
+    };
+    Ok((sequence, content))
+}
+
+fn send_block(frame: &[u8]) -> io::Result<()> {
+    write(&mut io::stdout().lock(), frame)?;
+    if read(&mut io::stdin().lock())? != [NEXT] {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn virtual_files(raw: &[u8], sequence: u32) -> io::Result<Vec<u8>> {
+    // 远程桌面常只给出 FileGroupDescriptorW 和按索引读取的 FileContents.
+    // SAFETY: 此处只在隔离进程的 OLE STA 调用, 所有接口在 OleUninitialize 前释放.
+    let items = attachment::manifest(raw).map_err(invalid_attachment)?;
+    let object = unsafe { windows::Win32::System::Ole::OleGetClipboard()? };
+    clipboard::check_sequence(sequence, clipboard::sequence())?;
+    let mut header = vec![DESCRIPTORS];
+    header.extend(sequence.to_le_bytes());
+    header.extend_from_slice(raw);
+    send_block(&header)?;
+    let mut frame = Vec::new();
+    attachment::pump(
+        &object,
+        &items,
+        || sequence == clipboard::sequence(),
+        |block| {
+            frame.clear();
+            frame.push(BLOCK);
+            frame.extend_from_slice(block);
+            send_block(&frame).map_err(|_| xfm_platform::DropFailure::Storage)
+        },
+    )
+    .map_err(invalid_attachment)?;
+    clipboard::check_sequence(sequence, clipboard::sequence())?;
+    Ok(vec![COMPLETE])
 }
 fn snapshot(data: &[u8]) -> io::Result<Vec<u8>> {
-    let [content, device] = data else {
+    let [content, device, a, b, c, d] = data else {
         return Err(ErrorKind::InvalidInput.into());
     };
-    match clipboard::get() {
+    let sequence = u32::from_le_bytes([*a, *b, *c, *d]);
+    match clipboard::get(sequence) {
         Ok(files) => {
             let mut out = vec![if files.cut { 2 } else { 1 }];
             out.extend(files.sequence.to_le_bytes());
@@ -164,17 +254,33 @@ fn snapshot(data: &[u8]) -> io::Result<Vec<u8>> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    if *device != 0
-        && let Some(resolve) = crate::receive::clipboard()?
-    {
-        let mut out = vec![9];
-        serde_json::to_writer(&mut out, &resolve()?)?;
-        return Ok(out);
+    if *device != 0 {
+        let shell = crate::receive::clipboard()
+            .map_err(io::Error::from)
+            .and_then(|source| source.map(|resolve| resolve()).transpose());
+        if let Ok(Some(selection)) = &shell {
+            let mut out = vec![9];
+            out.extend(sequence.to_le_bytes());
+            serde_json::to_writer(&mut out, selection)?;
+            return Ok(out);
+        }
+        if let Some((seq, raw)) = clipboard::descriptors(sequence)? {
+            return virtual_files(&raw, seq);
+        }
+        shell?;
     }
     if *content != 0 {
-        clipboard::content()
+        let (seq, mut out) = clipboard::content(sequence)?;
+        out.splice(1..1, seq.to_le_bytes());
+        Ok(out)
     } else {
-        Ok(vec![0])
+        let mut out = vec![if *device == 0 && clipboard::has_descriptors() {
+            VIRTUAL_AVAILABLE
+        } else {
+            0
+        }];
+        out.extend(sequence.to_le_bytes());
+        Ok(out)
     }
 }
 
@@ -215,24 +321,120 @@ pub fn run_if_requested(dialog: fn(&[u8]) -> io::Result<Vec<u8>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
+    fn descriptor(names: &[(&str, Option<u64>)]) -> Vec<u8> {
+        let mut data = vec![DESCRIPTORS, 29, 0, 0, 0];
+        data.extend((names.len() as u32).to_le_bytes());
+        for &(name, size) in names {
+            let mut record = vec![0; size_of::<FILEDESCRIPTORW>()];
+            macro_rules! field {
+                ($id:ident, $value:expr) => {{
+                    let start = std::mem::offset_of!(FILEDESCRIPTORW, $id);
+                    record[start..start + 4].copy_from_slice(&($value as u32).to_le_bytes());
+                }};
+            }
+            field!(dwFlags, FD_ATTRIBUTES.0 | FD_FILESIZE.0);
+            if let Some(n) = size {
+                field!(nFileSizeHigh, n >> 32);
+                field!(nFileSizeLow, n);
+            } else {
+                field!(dwFileAttributes, 16);
+            }
+            let offset = std::mem::offset_of!(FILEDESCRIPTORW, cFileName);
+            for (i, c) in name.encode_utf16().enumerate() {
+                record[offset + i * 2..offset + i * 2 + 2].copy_from_slice(&c.to_le_bytes())
+            }
+            data.extend(record);
+        }
+        data
+    }
+    fn plain(data: &[u8]) -> io::Result<PasteData> {
+        decode(data, || panic!("unexpected virtual file request")).map(|(_, data)| data)
+    }
     #[test]
     fn bounded_frames_and_invalid_results() {
         assert!(read(&mut &u32::MAX.to_le_bytes()[..]).is_err());
         assert!(read(&mut &[4, 0, 0, 0, 1][..]).is_err());
-        assert!(decode(&[2, 1, 0, 0, 0]).is_err());
-        assert!(decode(&[8, 255]).is_err());
-        assert!(decode(&[9]).is_err());
+        assert!(plain(&[2, 1, 0, 0, 0]).is_err());
+        assert!(plain(&[8, 1, 0, 0, 0, 255]).is_err());
+        assert!(plain(&[9, 1, 0, 0, 0]).is_err());
     }
     #[test]
     fn cut_keeps_sequence_and_unicode() {
         let paths = [std::path::PathBuf::from(r"C:\资料\a b.txt")];
         let mut data = vec![2, 7, 0, 0, 0];
         data.extend(clipboard::encode(&paths).unwrap());
-        let PasteData::Files(files) = decode(&data).unwrap() else {
+        let PasteData::Files(files) = plain(&data).unwrap() else {
             panic!()
         };
         assert!(files.cut);
         assert_eq!(files.sequence, 7);
         assert_eq!(files.paths, paths);
+    }
+    #[test]
+    fn remote_descriptor_is_only_copied_after_a_complete_stream() {
+        let data = descriptor(&[
+            (r"子目录\hello.txt", Some(3)),
+            ("empty.txt", Some(0)),
+            ("空目录", None),
+        ]);
+        let mut parts = [
+            vec![BLOCK, 10],
+            vec![BLOCK, 20, 30],
+            vec![BLOCK],
+            vec![BLOCK],
+            vec![COMPLETE],
+        ]
+        .into_iter();
+        let (seq, PasteData::Virtual(files)) = decode(&data, || Ok(parts.next().unwrap())).unwrap()
+        else {
+            panic!("virtual files expected");
+        };
+        assert_eq!(seq, 29);
+        let items = files.manifest().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items[0].entry.folder && items[3].entry.folder);
+        assert_eq!(items[1].relative, r"子目录\hello.txt");
+        for i in [1, 2, 1] {
+            let mut bytes = Vec::new();
+            files
+                .stream(&items[i].entry, Default::default(), &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, if i == 1 { vec![10, 20, 30] } else { vec![] });
+        }
+    }
+    #[test]
+    fn redirected_files_reject_interrupted_oversized_or_unsafe_payloads() {
+        for (name, size) in [(r"..\file", 1), ("a:", 1), ("a", (1 << 30) + 1)] {
+            assert!(plain(&descriptor(&[(name, Some(size))])).is_err());
+        }
+        let data = descriptor(&[("x", Some(2))]);
+        for frames in [
+            vec![vec![BLOCK, 1], vec![BLOCK]],
+            vec![vec![BLOCK, 1, 2], vec![COMPLETE]],
+            vec![vec![BLOCK, 1, 2, 3]],
+            vec![vec![BLOCK, 1, 2], vec![BLOCK], vec![10, b'x']],
+            vec![vec![BLOCK, 1, 2], vec![BLOCK], vec![BLOCK]],
+            vec![vec![BLOCK, 1, 2], vec![BLOCK]],
+        ] {
+            let mut parts = frames.into_iter();
+            assert!(decode(&data, || parts.next().ok_or(ErrorKind::Interrupted.into())).is_err());
+        }
+    }
+    #[test]
+    fn redirected_content_checks_generation_and_paths_only_do_not_request_bytes() {
+        assert!(clipboard::check_sequence(0, 0).is_err());
+        assert!(clipboard::check_sequence(13, 14).is_err());
+        assert!(clipboard::check_sequence(14, 14).is_ok());
+        assert!(matches!(
+            plain(&[VIRTUAL_AVAILABLE, 14, 0, 0, 0]),
+            Ok(PasteData::VirtualAvailable)
+        ));
+        let (seq, PasteData::Text(value)) =
+            decode(&[8, 14, 0, 0, 0, b'h', b'i'], || unreachable!()).unwrap()
+        else {
+            panic!("text expected");
+        };
+        assert_eq!((seq, value.as_str()), (14, "hi"));
     }
 }

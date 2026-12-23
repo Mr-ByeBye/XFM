@@ -6,9 +6,9 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 [Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122207 · What’s new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122207) — Edit file attributes, browse in columns, update ZIPs in preview and read Word documents in maximized windows
+[**v2026122315 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122315) - Manage S3, R2, WebDAV and SFTP files, or open a pair of folders from Home
 
-![XFM with two panes, tabs and the File Shelf](docs/screenshots/dual-pane.png)
+![XFM Home](docs/screenshots/xfm-2315-home.png)
 
 - Browse in one pane or split the window horizontally or vertically. Save tabs and layouts as workspaces and switch with a shortcut.
 - Search indexed file names, filter the current folder and preview files or folders with Space.
@@ -17,7 +17,7 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 ## Getting started
 
-On Windows, extract the ZIP to a writable folder and run `XFM.exe`. On macOS, open the DMG and drag XFM into Applications. The Mac preview is locally signed and has not been notarized.
+On Windows, extract the ZIP to a writable folder and run `XFM.exe`. On macOS, open the DMG and drag XFM into Applications. The Mac app is locally signed and has not been notarized.
 
 XFM follows your system language by default. Switch instantly between English, Simplified Chinese, Traditional Chinese and Japanese in **Settings > Appearance**.
 

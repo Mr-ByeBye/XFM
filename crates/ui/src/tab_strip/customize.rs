@@ -465,7 +465,7 @@ impl Workspace {
                 };
                 (
                     xfm_core::tr("重命名标签页"),
-                    Some(tab.title()),
+                    Some(self.browser.clouds.tab_title(tab)),
                     xfm_core::tr("仅更改标签名称, 留空恢复目录名称").to_string(),
                 )
             }

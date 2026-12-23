@@ -23,6 +23,7 @@ use xfm_platform::DropFailure as Failure;
 use xfm_platform::{DropFiles, ExportFiles, ExportItem, PortableEntry};
 
 const LIMIT: u64 = 1 << 30;
+const BLOCK: usize = 256 * 1024;
 const MAX_ITEMS: usize = 4096;
 struct Medium(STGMEDIUM);
 impl Drop for Medium {
@@ -57,7 +58,7 @@ impl Medium {
     }
 }
 
-fn manifest(bytes: &[u8]) -> Result<Vec<ExportItem>, Failure> {
+pub(crate) fn manifest(bytes: &[u8]) -> Result<Vec<ExportItem>, Failure> {
     let count = u32::from_le_bytes(
         bytes
             .get(..4)
@@ -183,19 +184,98 @@ pub(crate) fn capture(
     progress: &super::bounded::Progress,
 ) -> Result<DropFiles, Failure> {
     let until = Instant::now() + Duration::from_millis(925);
-    let [desc, mut content, _] = crate::exchange::formats();
+    let [desc, _, _] = crate::exchange::formats();
     // SAFETY: 代理仅在当前 OLE 单元调用, 介质已交给 RAII 包装
-    let mut items =
+    let items =
         Medium(unsafe { data.GetData(&desc) }.map_err(|_| Failure::Invalid)?).bytes(manifest)?;
-    let mut file = tempfile::tempfile().map_err(|_| Failure::Storage)?;
-    let mut offsets = HashMap::new();
-    let mut total = 0u64;
-    let mut block = vec![0u8; 256 * 1024];
-    for item in items.iter_mut().filter(|item| !item.entry.folder) {
-        if Instant::now() >= until || !progress.touch() {
+    let mut staging = Staging::new(&items)?;
+    pump(
+        data,
+        &items,
+        || Instant::now() < until && progress.touch(),
+        |chunk| staging.append(chunk),
+    )?;
+    Ok(DropFiles::Virtual(staging.finish(items)?))
+}
+
+// 拖入和剪贴板都将每个文件写入独立的快照区间. 空帧标记文件末尾, 允许零字节文件.
+pub(crate) struct Staging {
+    file: File,
+    sizes: Vec<Option<u64>>,
+    total: u64,
+    start: u64,
+    index: usize,
+}
+impl Staging {
+    pub(crate) fn new(items: &[ExportItem]) -> Result<Self, Failure> {
+        Ok(Self {
+            file: tempfile::tempfile().map_err(|_| Failure::Storage)?,
+            sizes: items
+                .iter()
+                .filter(|i| !i.entry.folder)
+                .map(|i| i.entry.bytes)
+                .collect(),
+            total: 0,
+            start: 0,
+            index: 0,
+        })
+    }
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        let size = self.sizes.get_mut(self.index).ok_or(Failure::Invalid)?;
+        self.total = self
+            .total
+            .checked_add(bytes.len() as u64)
+            .ok_or(Failure::Limit)?;
+        if self.total > LIMIT || bytes.len() > BLOCK {
+            return Err(Failure::Limit);
+        }
+        let n = self.total - self.start;
+        if size.is_some_and(|expected| n > expected || bytes.is_empty() && n != expected) {
+            return Err(Failure::Invalid);
+        }
+        if bytes.is_empty() {
+            *size = Some(n);
+            self.start = self.total;
+            self.index += 1;
+        } else {
+            self.file.write_all(bytes).map_err(|_| Failure::Storage)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(
+        self,
+        mut items: Vec<ExportItem>,
+    ) -> Result<Arc<dyn ExportFiles>, Failure> {
+        if self.index != self.sizes.len() {
+            return Err(Failure::Invalid);
+        }
+        let mut offsets = HashMap::new();
+        let mut pos = 0;
+        for (item, size) in items.iter_mut().filter(|i| !i.entry.folder).zip(self.sizes) {
+            offsets.insert(item.entry.id.clone(), pos);
+            item.entry.bytes = size;
+            pos += size.ok_or(Failure::Invalid)?;
+        }
+        Ok(Arc::new(Snapshot {
+            items,
+            offsets,
+            file: self.file,
+        }))
+    }
+}
+
+pub(crate) fn pump(
+    data: &IDataObject,
+    items: &[ExportItem],
+    ready: impl Fn() -> bool,
+    mut send: impl FnMut(&[u8]) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let [_, mut content, _] = crate::exchange::formats();
+    let mut block = vec![0u8; BLOCK];
+    for item in items.iter().filter(|item| !item.entry.folder) {
+        if !ready() {
             return Err(Failure::Timeout);
         }
-        let start = total;
         content.lindex = item.entry.id.parse().map_err(|_| Failure::Invalid)?;
         content.tymed = (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32;
         // SAFETY: 数据对象和返回的介质在当前 STA 有效, 校验 tymed 后才读联合体
@@ -204,7 +284,7 @@ pub(crate) fn capture(
             // SAFETY: 只在本介质被释放前借用 IStream, 每次只允许写入这块缓冲区
             let stream = unsafe { medium.0.u.pstm.as_ref() }.ok_or(Failure::Invalid)?;
             loop {
-                if Instant::now() >= until || !progress.touch() {
+                if !ready() {
                     return Err(Failure::Timeout);
                 }
                 let mut n = 0;
@@ -214,15 +294,7 @@ pub(crate) fn capture(
                 if n == 0 {
                     break;
                 }
-                total += n as u64;
-                if total > LIMIT {
-                    return Err(Failure::Limit);
-                }
-                if item.entry.bytes.is_some_and(|size| total - start > size) {
-                    return Err(Failure::Invalid);
-                }
-                file.write_all(block.get(..n as usize).ok_or(Failure::Invalid)?)
-                    .map_err(|_| Failure::Storage)?;
+                send(block.get(..n as usize).ok_or(Failure::Invalid)?)?;
             }
         } else if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
             return Err(Failure::Invalid);
@@ -230,34 +302,22 @@ pub(crate) fn capture(
             // GlobalSize 可能包含分配器对齐的尾部, 只接收声明了有效长度的内存附件
             let n = item.entry.bytes.ok_or(Failure::Invalid)?;
             medium.bytes(|bytes| {
-                total = total.checked_add(n).ok_or(Failure::Limit)?;
-                if total > LIMIT {
-                    return Err(Failure::Limit);
-                }
                 for block in bytes
                     .get(..n as usize)
                     .ok_or(Failure::Invalid)?
-                    .chunks(256 * 1024)
+                    .chunks(BLOCK)
                 {
-                    if Instant::now() >= until || !progress.touch() {
+                    if !ready() {
                         return Err(Failure::Timeout);
                     }
-                    file.write_all(block).map_err(|_| Failure::Storage)?;
+                    send(block)?;
                 }
                 Ok(())
             })?;
         }
-        if item.entry.bytes.is_some_and(|size| total - start != size) {
-            return Err(Failure::Invalid);
-        }
-        item.entry.bytes = Some(total - start);
-        offsets.insert(item.entry.id.clone(), start);
+        send(&[])?;
     }
-    Ok(DropFiles::Virtual(Arc::new(Snapshot {
-        items,
-        offsets,
-        file,
-    })))
+    Ok(())
 }
 
 #[test]

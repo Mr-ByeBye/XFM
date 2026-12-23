@@ -22,7 +22,7 @@ enum Edit {
     Remove(usize),
 }
 
-fn description(layout: &WorkspaceLayout) -> String {
+pub(super) fn description(layout: &WorkspaceLayout) -> String {
     let [left, right] = &layout.panes;
     if !layout.dual {
         return xfm_core::i18n::render(
@@ -67,7 +67,12 @@ impl Workspace {
         }
     }
 
-    fn switch_workspace(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn switch_workspace(
+        &mut self,
+        index: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.privacy.active()
             || !self.operations.can_switch_workspace(cx)
             || self.station_pending()
@@ -104,6 +109,7 @@ impl Workspace {
         } else {
             PaneId::Left
         };
+        let fallback = (!self.desktop.dashboard.enabled).then(|| self.home().to_owned());
         for (id, state) in [PaneId::Left, PaneId::Right].into_iter().zip(layout.panes) {
             let old: Vec<_> = self.pane(id).tabs.iter().map(|t| t.id).collect();
             for key in old {
@@ -123,6 +129,11 @@ impl Workspace {
                     if !t.group.is_empty() && !self.tab_groups.iter().any(|g| g.name == t.group) {
                         t.group.clear();
                         t.group_member = None;
+                    }
+                    if let Some(home) = &fallback
+                        && xfm_core::is_dashboard(&t.path)
+                    {
+                        t.path = home.clone()
                     }
                     let path = t.path.clone();
                     DirectoryTab::restored(first + i, t, &path)

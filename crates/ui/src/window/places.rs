@@ -2,6 +2,8 @@
 use super::computer::{computer_mode, drive_grid, reveal};
 use super::*;
 
+use crate::display::Display;
+
 impl Workspace {
     #[cfg(target_os = "macos")]
     pub(crate) fn open_place(&mut self, bin: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -16,6 +18,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.privacy.active() {
+            return;
+        }
+        if location == xfm_core::DASHBOARD && !self.desktop.dashboard.enabled {
+            self.new_tab_at(self.active, self.home().to_owned(), w, cx);
             return;
         }
         let active = self.active;
@@ -180,9 +186,25 @@ impl Workspace {
         tab.error = None;
         tab.returned_from = None;
         #[cfg(windows)]
-        let mode = computer_mode(&self.desktop.view);
+        let mode = if network {
+            self.desktop
+                .view
+                .directory_view(tab.path())
+                .map(Display::restored)
+                .unwrap_or_default()
+        } else {
+            computer_mode(&self.desktop.view)
+        };
         #[cfg(not(windows))]
         if changed {
+            if network {
+                tab.display = self
+                    .desktop
+                    .view
+                    .directory_view(tab.path())
+                    .map(Display::restored)
+                    .unwrap_or_default();
+            }
             tab.scroll = Default::default();
             tab.zoom_wheel = Default::default();
         }
@@ -194,7 +216,7 @@ impl Workspace {
             tab.zoom_wheel = Default::default();
             // 从磁盘根目录返回时, 继续显示原盘符, 即使它在大图标视图的首屏之外.
             let drives = &self.browser.drives;
-            if let Some(index) = drives.selection(tab) {
+            if !network && let Some(index) = drives.selection(tab) {
                 let layout = drives.layout(drive_grid(mode, width.into()).cols);
                 reveal(&tab.scroll.0.borrow().base_handle, &layout, index);
             }
