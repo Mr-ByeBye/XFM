@@ -110,6 +110,8 @@ impl Workspace {
                                         id,
                                         if current.bucket == "SFTP" {
                                             "sftp://"
+                                        } else if current.ftp.is_some() {
+                                            "ftps://"
                                         } else {
                                             "https://"
                                         },

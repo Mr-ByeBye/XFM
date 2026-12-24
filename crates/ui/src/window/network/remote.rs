@@ -5,7 +5,10 @@ use gpui_component::{
     checkbox::Checkbox,
     dialog::DialogButtonProps,
     input::{Input, InputState},
+    radio::RadioGroup,
 };
+use std::{cell::Cell, rc::Rc};
+use xfm_core::{FtpOptions, FtpSecurity};
 use xfm_filesystem::remote::{Location, object::Connection};
 impl Page {
     pub(crate) fn cancel_reads_on_hide(&self) {
@@ -47,7 +50,17 @@ impl Workspace {
         }
         let view = cx.weak_entity();
         let serial = self.pane(id).tab().id;
+        let ftp = initial_url == "ftps://";
+        let settings = Rc::new(Cell::new(
+            previous.as_ref().and_then(|p| p.ftp).unwrap_or_default(),
+        ));
         let (caption, placeholder, help, invalid_hint) = match initial_url {
+            "ftps://" => (
+                tr("连接 FTP / FTPS"),
+                "host[:port]/path",
+                tr("只读, 留空用户名可匿名访问, FTPS 验证服务器证书"),
+                tr("请核对 FTP 地址和加密方式, 用户名和密码请单独填写"),
+            ),
             "https://" => (
                 tr("连接 WebDAV"),
                 "https://host/dav/",
@@ -81,18 +94,29 @@ impl Workspace {
                 .default_value(
                     previous
                         .as_ref()
-                        .map(|p| p.endpoint.clone())
+                        .map(|p| {
+                            if ftp {
+                                p.endpoint
+                                    .split_once("://")
+                                    .map_or(p.endpoint.as_str(), |(_, address)| address)
+                                    .to_owned()
+                            } else {
+                                p.endpoint.clone()
+                            }
+                        })
                         .unwrap_or_default(),
                 )
                 .placeholder(placeholder)
         });
         let user = cx.new(|cx| InputState::new(w, cx).placeholder(tr("用户名")));
-        let password = (initial_url != "sftp://").then(|| {
-            cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder(tr("WebDAV 密码 (可选)"))
-                    .masked(true)
-            })
+        let password = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(if ftp {
+                    tr("密码")
+                } else {
+                    tr("WebDAV 密码 (可选)")
+                })
+                .masked(true)
         });
         let p = self.palette;
         let title = crate::operations::dialog_drag::DialogDrag::named("remote-connect", true, cx);
@@ -107,6 +131,8 @@ impl Workspace {
             let label = label.clone();
             let saved = saved.clone();
             let remember = remember.clone();
+            let current = settings.get();
+            let plain = ftp && current.security == FtpSecurity::Plain;
             let options = div()
                 .flex()
                 .gap_3()
@@ -127,32 +153,99 @@ impl Workspace {
                             }),
                     )
                 })
-                .child({
-                    let save = saved.clone();
-                    let login = remember.clone();
-                    Checkbox::new("remote-remember")
-                        .label(tr("记住登录信息"))
-                        .checked(login.get())
-                        .on_click(move |v, w, _| {
-                            login.set(*v);
-                            if *v {
-                                save.set(true)
-                            }
-                            w.refresh()
-                        })
+                .when(!plain, |d| {
+                    d.child({
+                        let save = saved.clone();
+                        let login = remember.clone();
+                        Checkbox::new("remote-remember")
+                            .label(tr("记住登录信息"))
+                            .checked(login.get())
+                            .on_click(move |v, w, _| {
+                                login.set(*v);
+                                if *v {
+                                    save.set(true)
+                                }
+                                w.refresh()
+                            })
+                    })
                 });
             let fields = div()
                 .id("connection-fields")
-                .max_h(px(281.))
+                .max_h(px(if ftp { 395. } else { 281. }))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .when(ftp, |d| {
+                    let security = settings.clone();
+                    let data = settings.clone();
+                    let login = remember.clone();
+                    let error = invalid.clone();
+                    d.child(
+                        RadioGroup::horizontal("ftp-security")
+                            .children([
+                                format!("{} (21)", tr("显式 FTPS")),
+                                format!("{} (990)", tr("隐式 FTPS")),
+                                tr("FTP (明文)").to_owned(),
+                            ])
+                            .selected_index(Some(match current.security {
+                                FtpSecurity::ExplicitTls => 0,
+                                FtpSecurity::ImplicitTls => 1,
+                                FtpSecurity::Plain => 2,
+                            }))
+                            .on_click(move |i, w, _| {
+                                let mode = match *i {
+                                    1 => FtpSecurity::ImplicitTls,
+                                    2 => FtpSecurity::Plain,
+                                    _ => FtpSecurity::ExplicitTls,
+                                };
+                                if mode == FtpSecurity::Plain {
+                                    login.set(false);
+                                }
+                                security.set(FtpOptions {
+                                    security: mode,
+                                    ..security.get()
+                                });
+                                error.set(None);
+                                w.refresh()
+                            }),
+                    )
+                    .child(
+                        RadioGroup::horizontal("ftp-data")
+                            .children([tr("被动模式"), tr("主动模式")])
+                            .selected_index(Some(usize::from(current.active)))
+                            .on_click(move |i, w, _| {
+                                data.set(FtpOptions {
+                                    active: *i == 1,
+                                    ..data.get()
+                                });
+                                w.refresh()
+                            }),
+                    )
+                })
                 .child(Input::new(&endpoint))
                 .child(Input::new(&label))
                 .child(Input::new(&user))
-                .when_some(password.as_ref(), |d, value| d.child(Input::new(value)))
+                .child(Input::new(&password))
                 .child(options)
+                .when(plain, |d| {
+                    d.child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(p.error)
+                            .whitespace_normal()
+                            .child(tr("明文 FTP 会暴露账号, 密码和文件内容, 仅用于可信网络")),
+                    )
+                })
+                .when(ftp && current.active, |d| {
+                    d.child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(p.muted)
+                            .whitespace_normal()
+                            .child(tr("主动模式需要服务器回连, 防火墙或路由器可能阻止连接")),
+                    )
+                })
                 .child(
                     div()
                         .text_size(theme::SMALL_TEXT)
@@ -162,15 +255,19 @@ impl Workspace {
                             p.muted
                         })
                         .whitespace_normal()
-                        .child(hint),
+                        .child(if plain && invalid.get().is_none() {
+                            tr("只读, 不记住明文 FTP 密码")
+                        } else {
+                            hint
+                        }),
                 );
             title
                 .standard(
                     d,
                     w,
                     caption,
-                    500.,
-                    if password.is_some() { 425. } else { 380. },
+                    if ftp { 540. } else { 500. },
+                    if ftp { 535. } else { 425. },
                 )
                 .confirm()
                 .button_props(
@@ -188,19 +285,19 @@ impl Workspace {
                         && !raw.contains("://")
                         && !raw.starts_with('/')
                     {
-                        complete = format!("{initial_url}{raw}");
+                        let scheme = if plain { "ftp://" } else { initial_url };
+                        complete = format!("{scheme}{raw}");
                         &complete
                     } else {
                         raw
                     };
-                    let Some(loc) = Location::parse(
-                        address,
-                        name.read(cx).value().trim(),
-                        secret
-                            .as_ref()
-                            .map(|s| s.read(cx).value().to_string())
-                            .unwrap_or_default(),
-                    )
+                    let user = name.read(cx).value();
+                    let password = secret.read(cx).value().to_string();
+                    let Some(loc) = (if ftp {
+                        Location::ftp(address, user.trim(), password, current)
+                    } else {
+                        Location::parse(address, user.trim(), password)
+                    })
                     .ok()
                     .filter(|loc| {
                         initial_url.is_empty() || loc.secure_shell() == (initial_url == "sftp://")

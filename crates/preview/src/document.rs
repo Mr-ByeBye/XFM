@@ -37,12 +37,39 @@ pub struct Text {
     pub body: String,
     pub runs: Vec<Run>,
     pub pages: Vec<Page>,
+    pub rows: Vec<MarkdownRow>,
+}
+
+pub use markdown::mdast::AlignKind;
+pub struct MarkdownRow {
+    pub start: usize,
+    pub kind: RowKind,
+}
+pub enum RowKind {
+    Task(bool),
+    Table {
+        header: bool,
+        align: Arc<[AlignKind]>,
+        cells: Vec<Range<usize>>,
+    },
 }
 impl Text {
     fn retained_bytes(&self) -> usize {
         self.body.capacity()
             + self.runs.capacity() * size_of::<Run>()
             + self.pages.capacity() * size_of::<Page>()
+            + self.rows.capacity() * size_of::<MarkdownRow>()
+            + self
+                .rows
+                .iter()
+                .map(|row| match &row.kind {
+                    RowKind::Table { align, cells, .. } => {
+                        align.len() * size_of::<AlignKind>()
+                            + cells.capacity() * size_of::<Range<usize>>()
+                    }
+                    RowKind::Task(_) => 0,
+                })
+                .sum::<usize>()
     }
     fn new(body: String) -> Self {
         let pages = pages(&body);
@@ -50,6 +77,7 @@ impl Text {
             body,
             pages,
             runs: Vec::new(),
+            rows: Vec::new(),
         }
     }
     fn push_run(runs: &mut Vec<Run>, range: Range<usize>, ink: Ink) {
@@ -103,6 +131,12 @@ impl Text {
             Node::Blockquote(_) => self.push("> ", Ink::Comment),
             Node::ListItem(n) => {
                 self.line();
+                if let Some(done) = n.checked {
+                    self.rows.push(MarkdownRow {
+                        start: self.body.len(),
+                        kind: RowKind::Task(done),
+                    });
+                }
                 self.push(
                     match n.checked {
                         Some(true) => "[x] ",
@@ -111,6 +145,41 @@ impl Text {
                     },
                     Ink::Keyword,
                 );
+            }
+            // 记录解析器确认的单元格边界, 不按可转义的竖线再次拆分. 大表沿用纯文本路径
+            Node::Table(table)
+                if (1..=16).contains(&table.align.len())
+                    && table.children.len().saturating_mul(table.align.len()) <= 2048 =>
+            {
+                self.line();
+                let align: Arc<[AlignKind]> = table.align.clone().into();
+                for (index, row) in table.children.iter().enumerate() {
+                    let Some(children) = row.children() else {
+                        continue;
+                    };
+                    let start = self.body.len();
+                    let mut cells = Vec::with_capacity(children.len());
+                    for (col, child) in children.iter().enumerate() {
+                        if col > 0 {
+                            self.push("  |  ", Ink::Comment);
+                        }
+                        let begin = self.body.len();
+                        self.markdown(child, ink, depth + 2);
+                        cells.push(begin..self.body.len());
+                    }
+                    if cells.len() <= align.len() && !self.body[start..].contains('\n') {
+                        self.rows.push(MarkdownRow {
+                            start,
+                            kind: RowKind::Table {
+                                header: index == 0,
+                                align: align.clone(),
+                                cells,
+                            },
+                        });
+                    }
+                    self.body.push('\n');
+                }
+                return;
             }
             _ => {}
         }
@@ -276,24 +345,6 @@ pub struct Shape {
     pub picture: Option<usize>,
     pub text: String,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FigureSize {
-    pub width: f32,
-    pub height: f32,
-    pub fraction: Option<f32>,
-    pub superscript: bool,
-    pub inline: bool,
-}
-impl FigureSize {
-    pub fn fit(self, available: f32, scale: f32) -> [f32; 2] {
-        let width = self
-            .fraction
-            .map_or(self.width * scale, |v| available * v)
-            .min(available)
-            .max(1.);
-        [width, (width * self.height / self.width).clamp(1., 32768.)]
-    }
-}
 #[derive(Default)]
 pub struct Book {
     pub paper: Option<Paper>,
@@ -306,8 +357,6 @@ pub struct Book {
     pub breaks: Vec<usize>,
     pub cells: Vec<usize>,
     pub figures: Vec<(usize, usize)>,
-    pub dark_glyphs: Vec<(usize, usize)>,
-    pub figure_sizes: Vec<(usize, FigureSize)>,
     pub pictures: Vec<Vec<u8>>,
 }
 struct Content {
@@ -543,7 +592,6 @@ impl Document {
             + 2 * size_of::<usize>()
             + self.book().map_or(0, |b| {
                 b.pictures.iter().map(Vec::capacity).sum::<usize>()
-                    + b.figure_sizes.capacity() * size_of::<(usize, FigureSize)>()
                     + b.layouts.capacity() * size_of::<(usize, Slide)>()
                     + b.layouts
                         .iter()
@@ -612,6 +660,35 @@ mod tests {
         assert_eq!(decode(vec![255, 254, 45, 78, 135, 101]).unwrap().0, "中文");
         assert!(decode(b"\0\0\0\0".to_vec()).is_none());
         assert_eq!(decode(b"\xef\xbb\xbfA\r\nB".to_vec()).unwrap().0, "A\nB");
+    }
+    #[test]
+    fn markdown_structured_rows_preserve_selection_offsets_and_source() {
+        let md = "- [ ] open\n- [x] done\n\n| key | value |\n| :--- | ---: |\n| a\\|b | **中文** |\n| blank | |";
+        let doc = Document::parse("md", md.as_bytes()).unwrap();
+        let text = doc.text(false);
+        assert_eq!(doc.text(true).body, md);
+        assert!(doc.text(true).rows.is_empty());
+        assert_eq!(text.rows.len(), 5);
+        assert!(matches!(text.rows[0].kind, RowKind::Task(false)));
+        assert!(matches!(text.rows[1].kind, RowKind::Task(true)));
+        assert!(matches!(
+            text.rows[2].kind,
+            RowKind::Table { header: true, .. }
+        ));
+        let RowKind::Table { align, cells, .. } = &text.rows[3].kind else {
+            panic!()
+        };
+        assert_eq!(align[1], AlignKind::Right);
+        assert_eq!(&text.body[cells[0].clone()], "a|b");
+        assert_eq!(&text.body[cells[1].clone()], "中文");
+        assert_eq!(
+            doc.locate(false, "中文", false, 0, false).unwrap(),
+            cells[1]
+        );
+        let RowKind::Table { cells, .. } = &text.rows[4].kind else {
+            panic!()
+        };
+        assert!(cells[1].is_empty());
     }
     #[test]
     fn markdown_find_and_jump() {

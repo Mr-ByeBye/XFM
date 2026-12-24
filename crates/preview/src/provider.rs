@@ -38,10 +38,7 @@ const FALLBACK_PIXELS: &str = "缩略图生成失败, 原图超过完整解码�
 const FALLBACK_MEMORY: &str = "缩略图生成失败, 完整解码需要的像素内存超过 64 MiB";
 
 // 普通预览,缩放回退和大图头部检查共用格式分派与解码预算
-pub(crate) fn still_decoder(
-    data: &[u8],
-    format: ImageFormat,
-) -> Result<impl ImageDecoder + '_, &'static str> {
+fn still_decoder(data: &[u8], format: ImageFormat) -> Result<impl ImageDecoder + '_, &'static str> {
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
     reader.limits(limits());
     reader.into_decoder().map_err(decode_error)
@@ -84,6 +81,12 @@ pub struct PdfPage {
 }
 
 pub enum Output<I> {
+    /// 原图尚未解码完成. 草图不计入正式缓存, 不解除高清帧的超时检查
+    JpegDraft {
+        image: Option<I>,
+        source: (u32, u32),
+        edge: u32,
+    },
     Summary(xfm_filesystem::preview::Summary),
 
     Album(
@@ -99,7 +102,6 @@ pub enum Output<I> {
     Archive(Box<super::archive::Archive>),
     Workbook(Arc<crate::table::Xlsx>),
     Delimited(Document, Arc<crate::table::Sheet>),
-    Reading(Box<crate::reading::Opened>),
     Document(Document),
     Text(document::stream::Slice, document::stream::Port),
     TextUpdate(u64, document::stream::Update),
@@ -136,6 +138,7 @@ pub struct PaneOptions {
 
 enum Target {
     Window(Option<StationSource>),
+    Jpeg(Box<dyn Fn((u32, u32)) -> u32 + Send + Sync>),
     Pane(PaneOptions),
 
     Album(PaneOptions, bool),
@@ -148,7 +151,6 @@ impl Target {
     }
 }
 struct Request<I> {
-    reading_root: Option<std::path::PathBuf>,
     render: fn(RgbaImage) -> I,
     file: Entry,
     target: Target,
@@ -198,7 +200,6 @@ impl<I: Clone + Send + 'static> Workers<I> {
 /// 每个窗口独占一个 Provider. render 只在后台封装 BGRA 帧, 不操作窗口.
 /// I 应为可共享的轻量句柄
 pub struct Provider<I> {
-    reading_root: Option<std::path::PathBuf>,
     tx: Sender<Request<I>>,
     render: fn(RgbaImage) -> I,
     workers: Arc<Workers<I>>,
@@ -228,7 +229,6 @@ impl<I: Clone + Send + 'static> Provider<I> {
         let weak = rx.downgrade();
         workers.start(rx, true)?;
         Ok(Self {
-            reading_root: None,
             tx,
             render,
             workers,
@@ -236,10 +236,6 @@ impl<I: Clone + Send + 'static> Provider<I> {
             extra: AtomicBool::new(false),
             ahead: prefetch::Queue::default(),
         })
-    }
-    pub fn with_reading_root(mut self, root: Option<std::path::PathBuf>) -> Self {
-        self.reading_root = root;
-        self
     }
     pub fn request(
         &self,
@@ -249,6 +245,16 @@ impl<I: Clone + Send + 'static> Provider<I> {
         show_hidden: bool,
     ) -> Receiver<Output<I>> {
         self.enqueue(file, edge, Target::Window(station), 0, show_hidden)
+    }
+
+    /// 独立窗口仅提供尺寸计算规则, 文件读取和草图解码仍在原有预览工作线程执行
+    pub fn request_jpeg(
+        &self,
+        file: Entry,
+        edge: u32,
+        fit: impl Fn((u32, u32)) -> u32 + Send + Sync + 'static,
+    ) -> Receiver<Output<I>> {
+        self.enqueue(file, edge, Target::Jpeg(Box::new(fit)), 0, false)
     }
 
     /// 未指定策略的固定窗格仅在后台确认本地可读后才解析内容.
@@ -349,7 +355,6 @@ impl<I: Clone + Send + 'static> Provider<I> {
             eprintln!("无法启动备用预览线程: {e}");
         }
         let _ = self.tx.force_send(Request {
-            reading_root: self.reading_root.clone(),
             render: self.render,
             file,
             edge,
@@ -372,7 +377,7 @@ fn bgra(mut pixels: RgbaImage) -> RgbaImage {
     }
     pixels
 }
-pub(crate) fn limits() -> Limits {
+fn limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
@@ -389,7 +394,7 @@ fn is_split_archive(path: &std::path::Path, ext: &str) -> bool {
                 .is_some_and(|v| v.eq_ignore_ascii_case(std::ffi::OsStr::new("7z"))))
 }
 fn supported(ext: &str) -> bool {
-    (!ext.eq_ignore_ascii_case("epub") && crate::embedded::supports(ext))
+    crate::embedded::supports(ext)
         || [
             "png", "bmp", "gif", "webp", "ico", "jpg", "jpeg", "jpe", "tif", "tiff", "svg", "avif",
         ]
@@ -534,6 +539,7 @@ impl<I: Clone + Send + 'static> Request<I> {
 
         let (station, options) = match &self.target {
             Target::Window(source) => (source.as_ref(), None),
+            Target::Jpeg(_) => (None, None),
             Target::Pane(opts) => (opts.station.as_ref(), Some(opts)),
 
             Target::Album(opts, automatic) => return self.album(platform, opts, *automatic),
@@ -712,32 +718,6 @@ impl<I: Clone + Send + 'static> Request<I> {
             let _ = self.out.send_blocking(Output::NativePreview);
             return;
         }
-        if access.readable() && entry.kind == Kind::File && ext == "epub" && child_id.is_none() {
-            let result = xfm_filesystem::preview::with_checked_file(
-                platform,
-                &entry.path,
-                expected,
-                read_limit,
-                &|| self.out.is_closed(),
-                |file, _| {
-                    crate::epub::open(
-                        file.try_clone()?,
-                        &entry.path,
-                        self.reading_root.as_deref(),
-                        &|| self.out.is_closed(),
-                    )
-                },
-            );
-            let output = match result {
-                Ok(book) => Output::Reading(Box::new(book)),
-                Err(_) => Output::Info(
-                    None,
-                    xfm_core::tr("EPUB 无法打开, 文件损坏, 受保护或超出限制"),
-                ),
-            };
-            let _ = self.out.send_blocking(output);
-            return;
-        }
         if access.readable() && entry.kind == Kind::File && crate::embedded::supports(&ext) {
             let cancelled = || self.out.is_closed();
             let max = crate::album::limit(&ext, access == PreviewAccess::Network, 32);
@@ -760,13 +740,13 @@ impl<I: Clone + Send + 'static> Request<I> {
                 self.frame(pixels, source, Duration::ZERO);
                 return;
             }
-            if ext != "epub" {
-                let _ = self.out.send_blocking(Output::Info(
-                    None,
-                    xfm_core::tr("未找到可用的内嵌预览, 文件可能已损坏或超出限制"),
-                ));
-                return;
-            }
+            let reason = if ext == "epub" {
+                xfm_core::tr("未找到可用的 EPUB 封面")
+            } else {
+                xfm_core::tr("未找到可用的内嵌预览, 文件可能已损坏或超出限制")
+            };
+            let _ = self.out.send_blocking(Output::Info(None, reason));
+            return;
         }
         let reason = if !access.readable() {
             match access {
@@ -917,19 +897,25 @@ impl<I: Clone + Send + 'static> Request<I> {
         } else if entry.kind != Kind::File || !supported(&ext) {
             xfm_core::tr("文件信息")
         } else {
-            // 超过内容缓存阈值的本地相机照片直接用同一只读句柄缩放.
-            // 早期读取失败时仍沿用原有受限回退, 不放宽网络,驿站或链接策略.
-            if cfg!(target_os = "macos")
+            // 原文件或高清帧超过缓存预算时直接从同一只读句柄缩放
+            // 读取失败时仍沿用原有受限回退, 不放宽网络, 驿站或链接策略
+            if cfg!(any(windows, target_os = "macos"))
                 && local
                 && read_limit == usize::MAX
                 && matches!(ext.as_str(), "jpg" | "jpeg" | "jpe")
                 && entry.size.is_some_and(|n| {
-                    n > crate::cache::IMAGE_INPUT_LIMIT as u64 && n <= 32 * 1024 * 1024
+                    (n > crate::cache::IMAGE_INPUT_LIMIT as u64
+                        || (matches!(self.target, Target::Jpeg(_)) && n > 1024 * 1024))
+                        && n <= 32 * 1024 * 1024
                 })
-                && let Ok((pixels, source)) =
-                    large::decode(platform, &entry.path, expected, &ext, self.edge, || {
-                        self.out.is_closed()
-                    })
+                && let Ok((pixels, source)) = large::decode(
+                    platform,
+                    &entry.path,
+                    expected,
+                    &ext,
+                    |data, size, orientation| self.jpeg_edge(data, size, orientation, true),
+                    || self.out.is_closed(),
+                )
             {
                 if !self.out.is_closed() {
                     self.frame(pixels, source, Duration::ZERO);
@@ -952,7 +938,16 @@ impl<I: Clone + Send + 'static> Request<I> {
                     // 网络缓存也仅用实际内容摘要命中. 路径和时间戳相同不代表内容相同.
                     let cacheable =
                         local || (station.is_none() && access == PreviewAccess::Network);
-                    match self.decode(platform, &ext, &data, cacheable.then_some(cache)) {
+                    let edge = if local
+                        && matches!(self.target, Target::Jpeg(_))
+                        && let Some((size, orientation)) = large::jpeg_header(&data)
+                    {
+                        self.jpeg_edge(&data, size, orientation, false)
+                            .unwrap_or(self.edge)
+                    } else {
+                        self.edge
+                    };
+                    match self.decode_at(platform, &ext, &data, cacheable.then_some(cache), edge) {
                         Ok(()) => return,
                         Err(reason) => reason,
                     }
@@ -968,7 +963,9 @@ impl<I: Clone + Send + 'static> Request<I> {
                             &entry.path,
                             expected,
                             &ext,
-                            self.edge,
+                            |data, size, orientation| {
+                                self.jpeg_edge(data, size, orientation, false)
+                            },
                             || self.out.is_closed(),
                         ) {
                             Ok((pixels, source)) => {
@@ -1025,6 +1022,39 @@ impl<I: Clone + Send + 'static> Request<I> {
             })
             .ok()
     }
+    fn jpeg_edge(
+        &self,
+        data: &[u8],
+        size: (u32, u32),
+        orientation: Orientation,
+        try_stream: bool,
+    ) -> Option<u32> {
+        let Target::Jpeg(fit) = &self.target else {
+            return Some(self.edge);
+        };
+        let source = crate::album::displayed(size, orientation);
+        let edge = fit(source).clamp(1, 4096);
+        // 可缓存的帧保留按内容摘要命中的路径, 回退前不发送重复草图
+        if try_stream
+            && (size.0.max(size.1) <= edge
+                || (self
+                    .file
+                    .size
+                    .is_some_and(|n| n <= crate::cache::IMAGE_INPUT_LIMIT as u64)
+                    && crate::cache::fits_scaled_image(size, edge)))
+        {
+            return None;
+        }
+        let draft = crate::album::jpeg_draft(data, size, orientation, &|| self.out.is_closed());
+        if !self.out.is_closed() {
+            let _ = self.out.send_blocking(Output::JpegDraft {
+                image: draft.map(self.render),
+                source,
+                edge,
+            });
+        }
+        Some(edge)
+    }
     fn decode(
         &self,
         platform: &dyn Platform,
@@ -1032,10 +1062,23 @@ impl<I: Clone + Send + 'static> Request<I> {
         data: &[u8],
         cache: Option<&Mutex<Cache<I>>>,
     ) -> Result<(), &'static str> {
+        self.decode_at(platform, ext, data, cache, self.edge)
+    }
+    fn decode_at(
+        &self,
+        platform: &dyn Platform,
+        ext: &str,
+        data: &[u8],
+        cache: Option<&Mutex<Cache<I>>>,
+        edge: u32,
+    ) -> Result<(), &'static str> {
+        if self.out.is_closed() {
+            return Err(READ_ERROR);
+        }
         if ext == "ico" && data.starts_with(&[0, 0, 1, 0]) {
             return self.icon(data, cache);
         }
-        let key = Key::image(cache.is_some(), ext, self.edge, data);
+        let key = Key::image(cache.is_some(), ext, edge, data);
         if let Some(Payload::Image { frame, source, .. }) =
             cache.and_then(|c| lookup(c, key.as_ref()))
         {
@@ -1052,7 +1095,7 @@ impl<I: Clone + Send + 'static> Request<I> {
             return Err(DECODE_ERROR);
         }
         let (pixels, source) = if ext == "svg" {
-            svg(data, self.edge).ok_or(xfm_core::tr("无法解析 SVG 图片"))?
+            svg(data, edge).ok_or(xfm_core::tr("无法解析 SVG 图片"))?
         } else {
             let fmt = image::guess_format(data).map_err(decode_error)?;
             match fmt {
@@ -1069,7 +1112,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                         .animate(|| image::codecs::webp::WebPDecoder::new(Cursor::new(data)).ok());
                 }
                 ImageFormat::Avif => platform
-                    .decode_preview(data, self.edge)
+                    .decode_preview(data, edge)
                     .and_then(|bitmap| oriented(bitmap, Orientation::NoTransforms))
                     .ok_or(xfm_core::tr("无法解码 AVIF, 请检查图片或系统解码器"))?,
                 ImageFormat::Jpeg
@@ -1077,7 +1120,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                 | ImageFormat::WebP
                 | ImageFormat::Ico
                 | ImageFormat::Tiff
-                | ImageFormat::Bmp => still(platform, data, fmt, self.edge, 100_000_000, || {
+                | ImageFormat::Bmp => still(platform, data, fmt, edge, 100_000_000, || {
                     self.out.is_closed()
                 })?,
                 _ => return Err(DECODE_ERROR),
@@ -1484,7 +1527,6 @@ mod tests {
         assert!(docked.recv_blocking().is_err(), "docked animation played");
         let (out, rx) = async_channel::bounded(1);
         let mut request = Request {
-            reading_root: None,
             render: Arc::new,
             target: Target::Pane(PaneOptions::default()),
             icon_size: 0,

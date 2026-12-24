@@ -60,6 +60,8 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             d.show_capacity = defaults.show_capacity;
             v.hide_collection = source.hide_collection;
             v.compact_station = source.compact_station;
+            v.station_thumbnails = source.station_thumbnails;
+            v.station_thumb_size = source.station_thumb_size;
             v.ask_collection_format = source.ask_collection_format;
             v.collection_in_tools = source.collection_in_tools;
             v.compact_drives = source.compact_drives;
@@ -81,6 +83,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
         }
         Category::Operations => {
             d.direct_folder = defaults.direct_folder;
+            d.click_rename = defaults.click_rename;
             d.separate_extension = defaults.separate_extension;
             d.delete_mode = defaults.delete_mode;
             d.delete_with_enter = defaults.delete_with_enter;

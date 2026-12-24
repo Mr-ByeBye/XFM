@@ -5,6 +5,13 @@ use std::collections::VecDeque;
 // 仅在同一个预览窗口内复用. 文件仍要经过带限额的读取和前后检查,
 // 用实际内容区分同名,同长度,时间戳相同的替换或原地修改
 const LIMIT: usize = 16 * 1024 * 1024;
+
+// 与 Windows 缩放后的 BGRA 像素尺寸一致. 超出缓存预算时可直接从只读句柄解码
+pub(super) fn fits_scaled_image((w, h): (u32, u32), edge: u32) -> bool {
+    let major = w.max(h).max(1);
+    let scaled = |d| (u64::from(d) * u64::from(edge.min(major)) / u64::from(major)).max(1);
+    scaled(w) * scaled(h) <= (LIMIT / 4) as u64
+}
 // 当前图片及前后两张邻图仍共用原有字节预算.
 const COUNT: usize = 3;
 pub(super) const IMAGE_INPUT_LIMIT: usize = 8 * 1024 * 1024;
@@ -84,6 +91,15 @@ impl<I> Cache<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaled_jpeg_uses_actual_pixel_budget() {
+        assert!(fits_scaled_image((7680, 4320), 2048));
+        assert!(fits_scaled_image((4096, 4096), 2048));
+        assert!(fits_scaled_image((8192, 1024), 4096));
+        assert!(!fits_scaled_image((4320, 7680), 3328));
+        assert!(!fits_scaled_image((7680, 4320), 3328));
+    }
+
     fn key(b: u8) -> Key {
         Key::image(true, "png", 1500, &[b]).unwrap()
     }

@@ -1,4 +1,4 @@
-//! 独立窗口按当前显示顺序浏览图片. 索引只保存可见行号, 目录或排序变化就失效.
+//! 两种预览按当前显示顺序浏览图片. 索引只保存可见行号, 目录或排序变化就失效
 use super::*;
 use crate::tab::Listing;
 use std::sync::Weak;
@@ -69,11 +69,39 @@ impl Index {
 }
 
 impl Preview {
+    // 窗格只能带动它正在跟随的单选项, 不让旧画面改变其他标签或多选
+    pub(crate) fn follows_photo(&self, owner: &Workspace) -> bool {
+        let Origin::List(pane, id) = self.origin else {
+            return false;
+        };
+        let tab = owner.pane(pane).tab();
+        self.pane.is_some()
+            && is_image(&self.entry)
+            && !owner.keep_locked_preview()
+            && !owner.privacy.active()
+            && owner.file_drag.is_none()
+            && owner.file_target() == pane
+            && tab.id == id
+            && tab.preview.is_none()
+            && tab.navigation.pending().is_none()
+            && tab.listing.is_some()
+            && tab.selection.single_path() == Some(self.entry.path.as_path())
+    }
+
+    pub(super) fn can_browse_photo(&self, cx: &gpui::App) -> bool {
+        self.pane.is_none()
+            || self.album_single()
+            || self
+                .owner
+                .read_with(cx, |owner, _| self.follows_photo(owner))
+                .unwrap_or(false)
+    }
+
     fn photo_list(&self, cx: &gpui::App) -> Option<Listing> {
         let Origin::List(pane, id) = self.origin else {
             return None;
         };
-        if self.pane.is_some() || !is_image(&self.entry) {
+        if !is_image(&self.entry) {
             return None;
         }
         self.owner
@@ -129,7 +157,9 @@ impl Preview {
     }
 
     pub(super) fn prefetch_neighbors(&self, win: &Window, cx: &gpui::App) {
-        if self.source.is_some()
+        // 窗格已有独立的网络预读策略, 不按主窗口尺寸重复预读
+        if self.pane.is_none()
+            && self.source.is_some()
             && let Some(idx) = &self.gallery.index
             && let Some(provider) = &self.provider
             && let Some(list) = self.photo_list(cx)
@@ -154,7 +184,7 @@ impl Preview {
             .map(|index| (index.position + 1, index.rows.len()))
     }
 
-    pub(super) fn browse(
+    pub(crate) fn browse(
         &mut self,
         delta: isize,
         images: bool,
@@ -170,7 +200,7 @@ impl Preview {
         if !self.dock_confirm && delta != 0 && self.photo_step(delta, window, cx) {
             return;
         }
-        if self.pane.is_some() || self.dock_confirm || delta == 0 {
+        if self.dock_confirm || delta == 0 || !self.can_browse_photo(cx) {
             return;
         }
         let images = images && is_image(&self.entry);
@@ -255,7 +285,15 @@ impl Preview {
             if !images {
                 self.gallery = Gallery::default();
             }
-            self.change_file(file, origin, window, cx);
+            if let Some(pane) = &self.pane {
+                let hidden = pane.show_hidden;
+                let leaving = self.take_picture(window, cx);
+                self.show_in_pane(origin, file, hidden, Bookmark::default(), window, cx);
+                self.leaving = leaving;
+                cx.notify();
+            } else {
+                self.change_file(file, origin, window, cx);
+            }
         } else if images {
             self.flash(
                 if next {
@@ -287,6 +325,29 @@ mod tests {
             details: Default::default(),
         }
     }
+    #[test]
+    fn wheel_steps_between_images_in_display_order_and_rejects_a_stale_position() {
+        let mut list = Listing::new(
+            Directory {
+                entries: ["01.png", "02.txt", "03.png"].map(entry).into(),
+                skipped: 0,
+            },
+            Default::default(),
+        );
+        list.order = vec![2, 1, 0].into();
+        let mut gallery = Index::build(&list, "03.png".as_ref()).unwrap();
+        let mut wheel = picture::Wheel::default();
+        let down = wheel.turns(gpui::ScrollDelta::Lines(point(0., -3.)));
+        assert_eq!(gallery.moved(down), Some(2));
+        assert!(gallery.matches(&list, "01.png".as_ref()));
+        assert!(!gallery.matches(&list, "03.png".as_ref()));
+        assert_eq!(gallery.moved(down), None);
+        let up = wheel.turns(gpui::ScrollDelta::Lines(point(0., 3.)));
+        assert_eq!(gallery.moved(up), Some(0));
+        list.snapshot = Arc::new(());
+        assert!(!gallery.matches(&list, "03.png".as_ref()));
+    }
+
     #[test]
     fn photo_order_follows_visible_rows_and_never_wraps() {
         let mut list = Listing::new(

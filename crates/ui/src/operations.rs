@@ -612,7 +612,7 @@ impl Workspace {
                         .map(Path::to_owned)
                         .collect()
                 };
-                self.open_batch(paths, window, cx);
+                self.open_batch(paths, matches!(command, FileCommand::Rename), window, cx);
             }
             FileCommand::BatchRename => {}
             FileCommand::Rename => {

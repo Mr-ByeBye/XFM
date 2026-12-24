@@ -1,6 +1,6 @@
 mod book;
 mod live;
-pub(in crate::preview) mod reading;
+mod markdown;
 use super::{Preview, theme};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, MouseButton, MouseDownEvent,
@@ -18,18 +18,12 @@ pub(crate) struct Position {
 }
 use xfm_preview::document::{Document, Ink, Text};
 
-#[derive(Default)]
-struct PagePictures {
-    page: usize,
-    images: Vec<Option<std::sync::Arc<gpui::Image>>>,
-}
 pub(super) struct Reader {
-    prefs: Option<reading::Appearance>,
     layout_width: Rc<Cell<f32>>,
     pub(super) reading_slides: bool,
     zoom: f32,
     doc: Document,
-    pictures: std::cell::RefCell<PagePictures>,
+    pictures: Vec<std::sync::Arc<gpui::Image>>,
     live: Option<live::Live>,
     prompt: Option<live::Prompt>,
     note: Option<&'static str>,
@@ -38,7 +32,6 @@ pub(super) struct Reader {
     head: usize,
     tail: usize,
     drag: bool,
-    link_hover: bool,
     scroll: ScrollHandle,
     top: Rc<Cell<usize>>,
     restore: Rc<Cell<Option<usize>>>,
@@ -47,11 +40,27 @@ pub(super) struct Reader {
 impl Reader {
     pub(super) fn new(doc: Document) -> Self {
         Self {
-            prefs: None,
             layout_width: Default::default(),
             reading_slides: false,
             zoom: 1.,
-            pictures: Default::default(),
+            pictures: doc
+                .book()
+                .map(|b| {
+                    b.pictures
+                        .iter()
+                        .map(|v| {
+                            std::sync::Arc::new(gpui::Image::from_bytes(
+                                if v.starts_with(&[0xff, 0xd8]) {
+                                    gpui::ImageFormat::Jpeg
+                                } else {
+                                    gpui::ImageFormat::Png
+                                },
+                                v.clone(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             doc,
             live: None,
             prompt: None,
@@ -61,7 +70,6 @@ impl Reader {
             head: 0,
             tail: 0,
             drag: false,
-            link_hover: false,
             scroll: ScrollHandle::new(),
             top: Default::default(),
             restore: Default::default(),
@@ -227,6 +235,55 @@ impl Reader {
     fn is_source(&self) -> bool {
         self.doc.is_source(self.source)
     }
+    fn selectable(
+        reading: gpui::Stateful<gpui::Div>,
+        index: impl Fn(gpui::Point<gpui::Pixels>) -> usize + Clone + 'static,
+        cx: &mut Context<Preview>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let down = index.clone();
+        reading
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, win, cx| {
+                    if this.live_text() || cfg!(windows) {
+                        win.prevent_default();
+                        this.focus.focus(win);
+                    } else if this.pane.is_some() {
+                        win.prevent_default();
+                        this.return_to_list(win, cx);
+                    }
+                    if let Some(r) = &mut this.reader {
+                        r.clear_selection();
+                        r.head = down(e.position);
+                        r.tail = r.head;
+                        r.drag = true;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, win, cx| {
+                if let Some(r) = &mut this.reader
+                    && r.drag
+                {
+                    r.drag = e.pressed_button == Some(MouseButton::Left);
+                    if r.drag {
+                        r.tail = index(e.position);
+                        if this.pane.is_some() && r.head != r.tail {
+                            this.focus.focus(win);
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if let Some(r) = &mut this.reader {
+                        r.drag = false;
+                    }
+                }),
+            )
+    }
     pub(super) fn view(
         &self,
         p: theme::Palette,
@@ -304,6 +361,11 @@ impl Reader {
         }
         add(last..page.end, Ink::Plain);
         let body: SharedString = text.body[page.clone()].to_owned().into();
+        if markdown::structured(text, &page) {
+            return self
+                .markdown_page(p, numbered, &styles, cx)
+                .into_any_element();
+        }
         let styled = StyledText::new(body.clone()).with_highlights(styles);
         let layout = styled.layout().clone();
         // 两个视口的折行不同. 用首行的字节位置换算新滚动偏移, 不复制原像素值.
@@ -461,7 +523,7 @@ impl Reader {
                         .min(body.len()),
                 )
         };
-        let down = index.clone();
+
         let reading = div()
             .id("preview-reading")
             .size_full()
@@ -480,65 +542,24 @@ impl Reader {
                 } else {
                     "Consolas"
                 })
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, win, cx| {
-                    if this.live_text() || cfg!(windows) {
-                        win.prevent_default();
-                        this.focus.focus(win);
-                    } else if this.pane.is_some() {
-                        win.prevent_default();
-                        this.return_to_list(win, cx);
-                    }
-                    if let Some(r) = &mut this.reader {
-                        r.clear_selection();
-                        r.head = down(e.position);
-                        r.tail = r.head;
-                        r.drag = true;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, win, cx| {
-                if let Some(r) = &mut this.reader
-                    && r.drag
-                {
-                    r.drag = e.pressed_button == Some(MouseButton::Left);
-                    if r.drag {
-                        r.tail = index(e.position);
-                        if this.pane.is_some() && r.head != r.tail {
-                            this.focus.focus(win);
-                        }
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    if let Some(r) = &mut this.reader {
-                        r.drag = false;
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .when_else(
-                        flat,
-                        |d| {
-                            d.min_w_full()
-                                .whitespace_nowrap()
-                                .when_some(self.flat_width.get(), |d, w| d.w(w + width + px(16.)))
-                        },
-                        |d| d.w_full().whitespace_normal(),
-                    )
-                    .when(numbered, |d| d.pl(width + px(12.)))
-                    .child(styled)
-                    .child(anchor)
-                    .children(gutter),
-            );
+            });
+        let reading = Self::selectable(reading, index, cx).child(
+            div()
+                .relative()
+                .when_else(
+                    flat,
+                    |d| {
+                        d.min_w_full()
+                            .whitespace_nowrap()
+                            .when_some(self.flat_width.get(), |d, w| d.w(w + width + px(16.)))
+                    },
+                    |d| d.w_full().whitespace_normal(),
+                )
+                .when(numbered, |d| d.pl(width + px(12.)))
+                .child(styled)
+                .child(anchor)
+                .children(gutter),
+        );
 
         let reading = Preview::content_menu(reading, false, cx);
         div()

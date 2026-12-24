@@ -487,6 +487,8 @@ pub(crate) fn render(
             "dual"
         } else if tab.analysis.is_some() {
             "disk"
+        } else if xfm_core::is_station(tab.path()) {
+            "collection"
         } else if xfm_core::is_dashboard(tab.path()) {
             "dashboard"
         } else if xfm_core::is_network(tab.path()) && !tab.locked {

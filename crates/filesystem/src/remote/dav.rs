@@ -1,16 +1,5 @@
 use super::*;
 
-fn config(login: &Login) -> String {
-    if login.user.is_empty() {
-        return String::new();
-    }
-    let escaped = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(
-        "user = \"{}:{}\"\n",
-        escaped(&login.user),
-        escaped(&login.password)
-    )
-}
 fn request(
     loc: &Location,
     query: bool,
@@ -18,26 +7,7 @@ fn request(
     progress: &Progress,
     out: &mut (impl Write + Send),
 ) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = Command::new("/usr/bin/curl");
-    #[cfg(windows)]
-    let mut cmd = Command::new(system()?.join("curl.exe"));
-    // 禁用用户启动配置,URL 通配和重定向. 凭据只通过匿名 stdin, 绝不出现在进程参数或 URL
-    cmd.args([
-        "-q",
-        "--globoff",
-        "--proto",
-        "=https",
-        "--silent",
-        "--fail",
-        "--connect-timeout",
-        "10",
-        "--no-location",
-        "--config",
-        "-",
-        "--write-out",
-        "%{http_code}",
-    ]);
+    let mut cmd = curl::command("=https")?;
     if query {
         cmd.args([
             "--request",
@@ -51,8 +21,8 @@ fn request(
         ]);
     }
     cmd.arg("--url").arg(loc.url.as_str());
-    progress.run(&mut cmd, Completion::Http, move |mut input, mut output| {
-        input.write_all(config(&loc.auth).as_bytes())?;
+    progress.run(&mut cmd, Completion::Curl, move |mut input, mut output| {
+        input.write_all(curl::config(&loc.auth).as_bytes())?;
         drop(input);
         pump(
             &mut output,
@@ -63,7 +33,6 @@ fn request(
         )
     })
 }
-// 保留最后三字节的响应状态, 不能将错误页面,重定向或局部响应提交为用户文件
 fn pump(
     input: &mut impl Read,
     out: &mut impl Write,
@@ -71,27 +40,7 @@ fn pump(
     max: u64,
     p: &Progress,
 ) -> io::Result<()> {
-    let mut buf = vec![0; BLOCK + 3];
-    let mut carry = 0;
-    let mut total = 0u64;
-    loop {
-        p.check()?;
-        let n = input.read(&mut buf[carry..])?;
-        if n == 0 {
-            break;
-        }
-        let size = n + carry;
-        let take = size.saturating_sub(3);
-        total += take as u64;
-        if total > max {
-            return Err(invalid());
-        }
-        out.write_all(&buf[..take])?;
-        p.advance(total);
-        buf.copy_within(take..size, 0);
-        carry = size - take;
-    }
-    if &buf[..carry] != status {
+    if &curl::stream(input, out, true, max, p)? != status {
         return Err(invalid());
     }
     Ok(())

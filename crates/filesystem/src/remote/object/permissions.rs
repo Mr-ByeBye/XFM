@@ -101,7 +101,11 @@ impl Connection {
         let p = Progress::default();
         let mut remaining_key = None;
         let mut issue = None;
-        let outcome = if let Some(root) = self.files.as_ref().filter(|root| !root.secure_shell()) {
+        let outcome = if let Some(root) = self
+            .files
+            .as_ref()
+            .filter(|root| root.url.scheme() == "https")
+        {
             let _permit = Permit::acquire(p.background)?;
             let mut content = [0u8; 16];
             SystemRandom::new()

@@ -12,6 +12,7 @@ pub struct Preset {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Mode {
+    Numbered,
     Replace,
     Template,
     Text,
@@ -253,6 +254,17 @@ impl Rule {
         let mut pattern = None;
         let mut lines = vec![];
         match self.mode {
+            Mode::Numbered => {
+                if self.prefix.trim().is_empty() {
+                    return Err(crate::tr("名称不能为空").into());
+                }
+                if self.prefix.len() > 4096 {
+                    return Err(crate::tr("名称过长").into());
+                }
+                if self.step == 0 {
+                    return Err(crate::tr("步长不能为 0").into());
+                }
+            }
             Mode::Replace if !self.find.is_empty() => {
                 let expr = if self.regex {
                     self.find.clone()
@@ -324,6 +336,8 @@ impl Generator<'_> {
         let base = if protect { stem } else { source.name };
         let mut name = String::new();
         match r.mode {
+            // 快速编号的输入是文件名, 花括号和美元符号不参与模板或正则展开
+            Mode::Numbered => name = format!("{} ({})", r.prefix, r.number(index)),
             Mode::Replace => {
                 if let Some(re) = &self.pattern {
                     let mut last = 0;
@@ -451,6 +465,22 @@ mod tests {
                 1,
             )
             .unwrap()
+    }
+    #[test]
+    fn numbered_names_are_literal_and_keep_the_real_extension() {
+        let r = Rule {
+            mode: Mode::Numbered,
+            prefix: "{name}$".into(),
+            ..Default::default()
+        };
+        assert_eq!(apply(r.clone(), "test.JPG", false), "{name}$ (2).JPG");
+        assert_eq!(apply(r.clone(), "folder.v1", true), "{name}$ (2)");
+        assert_eq!(apply(r.clone(), ".env", false), "{name}$ (2)");
+        let empty = Rule {
+            prefix: " ".into(),
+            ..r
+        };
+        assert!(empty.compile("", 2, SystemTime::now()).is_err());
     }
     #[test]
     fn width_control_and_template_share_the_same_sequence() {

@@ -17,9 +17,6 @@ pub(crate) struct Bookmark {
     pub(super) zoom: Option<f32>,
     pub(super) offset: Point<Pixels>,
     pub(super) icon: u32,
-    pub(super) book: Option<xfm_preview::reading::Progress>,
-    // 仅在从固定窗格进入全屏的这一次打开请求中携带
-    pub(super) return_book: Option<(WeakEntity<Preview>, u64)>,
     pub(super) text: document::Position,
     pub(super) table: table::Position,
     pub(super) opened: Option<Vec<usize>>,
@@ -41,6 +38,17 @@ impl Workspace {
         };
         let (entry, origin, reading) = (item.entry.clone(), item.origin.clone(), item.bookmark());
         self.preview_entry(entry, origin, Some(reading), win, cx);
+    }
+
+    // 仅主动从窗格弹出时改变默认方式, 临时快捷键和普通关闭不参与
+    pub(super) fn finish_pop_preview(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        let changed = std::mem::take(&mut self.desktop.preview.prefer_pane);
+        if self.toolbar_settings.preview_pane.visible && !self.keep_locked_preview() {
+            self.toggle_preview_pane(win, cx);
+        } else if changed {
+            self.remember(win);
+            cx.notify();
+        }
     }
 }
 
@@ -89,7 +97,6 @@ impl Preview {
         }
         if let Some(r) = &self.reader {
             state.text = r.position();
-            state.book = self.reading.as_ref().map(|s| s.snapshot(r));
         }
         if let Some(a) = &self.archive {
             state.opened = Some(a.opened());
@@ -127,11 +134,7 @@ impl Preview {
         let confirmed = self.dock_confirm;
         let result = self.parent.update(cx, |_, w, cx| {
             owner.update(cx, |this, cx| {
-                let result = this.accept_preview(origin, entry, position, confirmed, w, cx);
-                if matches!(result, DockResult::Done) {
-                    this.preview_handle = None;
-                }
-                result
+                this.accept_preview(origin, entry, Some(position), confirmed, w, cx)
             })
         });
         self.dock_confirm = false;

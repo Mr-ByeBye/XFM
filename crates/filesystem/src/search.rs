@@ -16,7 +16,9 @@ pub enum Source {
     Tree(PathBuf),
     Local,
 }
+pub type Tags = std::collections::BTreeMap<PathBuf, std::sync::Arc<[String]>>;
 pub struct Request {
+    pub tags: Option<Tags>,
     pub source: Source,
     pub text: String,
     pub regex: bool,
@@ -69,6 +71,11 @@ fn scan(
     content: Option<&ReadContent<'_>>,
 ) -> io::Result<Directory> {
     let names = matcher(&q)?;
+    let label = q
+        .text
+        .trim()
+        .strip_prefix("tag:")
+        .map(|text| text.trim().trim_matches('"'));
     let query = q
         .text
         .strip_prefix("content:")
@@ -134,7 +141,17 @@ fn scan(
             {
                 pending.push(entry.path.clone())
             }
-            let matched = if let Some(read) = content {
+            let matched = if let (Some(tags), Some(label)) = (&q.tags, label) {
+                tags.get(&entry.path).is_some_and(|values| {
+                    values.iter().any(|t| {
+                        if q.case_sensitive {
+                            t == label
+                        } else {
+                            t.eq_ignore_ascii_case(label)
+                        }
+                    })
+                })
+            } else if let Some(read) = content {
                 entry.kind == Kind::File
                     && !entry.symlink
                     && platform.search_volume(&entry.path).is_some()

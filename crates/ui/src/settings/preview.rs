@@ -20,9 +20,9 @@ impl Settings {
             keys => xfm_core::i18n::render("默认方式 {} | 另一种方式 {}", &keys.map(display)),
         };
         let wheel_hint = if preview.wheel_zoom {
-            tr("独立窗口中, Ctrl+滚轮切换图片")
+            tr("独立窗口和固定预览中, Ctrl+滚轮切换图片")
         } else {
-            tr("独立窗口中, Ctrl+滚轮缩放图片")
+            tr("独立窗口和固定预览中, Ctrl+滚轮缩放图片")
         };
         div()
             .child(self.section(Group::Images, p, cx, || {

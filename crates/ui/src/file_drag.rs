@@ -25,6 +25,7 @@ mod application;
 mod intent;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+mod tabs;
 
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -121,7 +122,9 @@ impl Workspace {
             self.collection.button.set(None);
         }
         if !available
-            || !(self.collection_in_sidebar() || self.tools.collection() && self.tools.visible)
+            || !(self.station_tab().is_some()
+                || self.collection_in_sidebar()
+                || self.tools.collection() && self.tools.visible)
         {
             self.collection.panel.set(None);
         }
@@ -375,6 +378,7 @@ struct ActiveDrag {
     cursor: Point<Pixels>,
     paths: Arc<Vec<PathBuf>>,
     hover: Option<intent::Hover>,
+    tabs: tabs::DragTabs,
     #[cfg(target_os = "macos")]
     directories: Vec<bool>,
     preview: Vec<Entry>,
@@ -389,6 +393,7 @@ impl ActiveDrag {
                 cursor,
                 paths: Arc::new(vec![file.path.clone()]),
                 hover: None,
+                tabs: Default::default(),
                 #[cfg(target_os = "macos")]
                 directories: vec![matches!(file.kind, Kind::Directory | Kind::Application)],
                 preview: vec![file.clone()],
@@ -431,6 +436,7 @@ impl ActiveDrag {
                 .map(|entry| matches!(entry.kind, Kind::Directory | Kind::Application))
                 .collect(),
             hover: None,
+            tabs: Default::default(),
             paths: Arc::new(
                 selected
                     .into_iter()
@@ -477,6 +483,7 @@ impl FileDrag {
     fn can_drop(&self, source: &Location, target: &Location, directory: &Path) -> bool {
         &self.source == source
             && (&self.target == target
+                || self.active.as_ref().and_then(|a| a.tabs.sibling.as_ref()) == Some(target)
                 || (source.pane != PaneId::Results && source == target))
             // 树形列表可从子目录拖到另一栏的同一根目录,按每个源项目的实际父目录判断.
             && self.active.as_ref().is_some_and(|drag| {
@@ -743,21 +750,7 @@ impl Workspace {
                 d.target = next;
             }
         }
-        let Some(drag) = self.file_drag.as_ref() else {
-            return;
-        };
-        let pane = drag.target.pane;
-        if self.dual
-            && let Some(id) = self.tab_at(pane, cursor)
-            && id != self.pane(pane).tab().id
-            && let Some(index) = self.pane(pane).tabs.iter().position(|tab| tab.id == id)
-        {
-            self.switch_tab(pane, index, window, cx);
-            let target = self.tab_location(pane);
-            if let Some(drag) = &mut self.file_drag {
-                drag.target = target;
-            }
-        }
+        self.track_drag_tab(cursor, window, cx);
         self.probe_drop(cursor, window, cx);
         cx.notify();
     }
@@ -770,20 +763,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let viewport = window.viewport_size();
-        if cursor.x >= px(0.)
-            && cursor.y >= px(0.)
-            && cursor.x < viewport.width
-            && cursor.y < viewport.height
-        {
-            // 批量窗口可覆盖在主窗口客户区上方, 不必先把指针移出主窗口
-            #[cfg(windows)]
-            if !self.over_batch(cx) {
-                return;
-            }
-            #[cfg(not(windows))]
-            return;
-        }
         let Some(drag) = &mut self.file_drag else {
             return;
         };
@@ -794,6 +773,30 @@ impl Workspace {
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             return;
         };
+        let viewport = window.viewport_size();
+        if cursor.x >= px(0.)
+            && cursor.y >= px(0.)
+            && cursor.x < viewport.width
+            && cursor.y < viewport.height
+        {
+            // 批量窗口和第三方 Dock 都可能在主窗口矩形内, 按当前事件的物理坐标命中
+            #[cfg(windows)]
+            {
+                let RawWindowHandle::Win32(source) = handle.as_raw() else {
+                    return;
+                };
+                let physical = |v: Pixels| (f32::from(v) * window.scale_factor()).round() as i32;
+                if !self.browser.platform.drag_over_other_window(
+                    source.hwnd,
+                    physical(cursor.x),
+                    physical(cursor.y),
+                ) {
+                    return;
+                }
+            }
+            #[cfg(not(windows))]
+            return;
+        }
         let Some(drag) = self.file_drag.take().and_then(|drag| drag.active) else {
             return;
         };
@@ -1232,6 +1235,7 @@ impl Workspace {
         if self.tools.maximized || (!cfg!(windows) && !self.operations.can_transfer()) {
             return None;
         }
+        let source = self.live_drag_source(drag)?;
         for id in [drag.source.pane, drag.target.pane] {
             if id != PaneId::Results
                 && (self.dual_visible() || id == self.active)
@@ -1244,11 +1248,7 @@ impl Workspace {
                     .and_then(|c| c.drop_path(cursor))
             {
                 return drag
-                    .can_drop(
-                        &self.drag_location(drag.source.pane)?,
-                        &self.drag_location(id)?,
-                        &target,
-                    )
+                    .can_drop(source, &self.drag_location(id)?, &target)
                     .then_some((id, target));
             }
         }
@@ -1263,18 +1263,17 @@ impl Workspace {
                         b.contains(&cursor) && (!cfg!(windows) || cursor.x < b.right() - px(12.))
                     })
             })?;
-        let source = self.drag_location(drag.source.pane)?;
         let target = self.drag_location(pane)?;
         let path = self.folder_at(pane, cursor)?;
-        if _copy && drag.can_duplicate(&source, &target, &path) {
+        if _copy && drag.can_duplicate(source, &target, &path) {
             return Some((pane, path));
         }
         // 同栏内联搜索可能列出其他目录的文件. 在普通文件或空白处松开不能
         // 将这些文件移到搜索根目录. 展开树仍可从子目录拖回上层.
-        if source == target && path == target.path && !self.pane(pane).tab().tree_active() {
+        if source == &target && path == target.path && !self.pane(pane).tab().tree_active() {
             return None;
         }
-        drag.can_drop(&source, &target, &path)
+        drag.can_drop(source, &target, &path)
             .then_some((pane, path))
     }
 
@@ -1650,6 +1649,29 @@ mod tests {
         assert!(!drag.can_drop(&drag.source, &drag.target, &drag.target.path));
         drag.update_cursor(point(px(15.), px(10.)), &tab);
         assert!(drag.can_drop(&drag.source, &drag.target, &drag.target.path));
+    }
+
+    #[test]
+    fn same_pane_drop_requires_the_exact_tab_reached_by_hover() {
+        let mut drag = pending_drag();
+        drag.update_cursor(point(px(40.), px(40.)), &source_tab());
+        let mut sibling = Location {
+            pane: drag.source.pane,
+            tab: 6,
+            path: "sixth".into(),
+        };
+        let source = drag.source.clone();
+        assert!(!drag.can_drop(&source, &sibling, &sibling.path));
+        drag.active.as_mut().unwrap().tabs.sibling = Some(sibling.clone());
+        assert!(drag.can_drop(&source, &sibling, &sibling.path));
+        assert!(drag.can_drop(&source, &drag.target, &drag.target.path));
+        assert!(!drag.can_drop(&sibling, &sibling, &sibling.path));
+        assert!(!drag.can_drop(&source, &sibling, &source.path));
+        sibling.tab += 1;
+        assert!(!drag.can_drop(&source, &sibling, &sibling.path));
+        sibling.tab -= 1;
+        sibling.path = "different".into();
+        assert!(!drag.can_drop(&source, &sibling, &sibling.path));
     }
 
     #[test]

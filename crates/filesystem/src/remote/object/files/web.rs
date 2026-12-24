@@ -257,7 +257,7 @@ impl Session for Dav<'_> {
         key: &str,
         tag: &str,
         size: u64,
-        out: &mut dyn Write,
+        out: &mut (dyn Write + Send),
         p: &Progress,
     ) -> io::Result<()> {
         let mut n = 0;

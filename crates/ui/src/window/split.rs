@@ -34,22 +34,19 @@ pub(super) fn overlay(
     handle: Stateful<Div>,
     stacked: bool,
     border: gpui::Hsla,
+    interactive: bool,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     let accent = gpui_component::Theme::global(cx).primary;
-    let handle = if stacked {
-        handle.h(theme::DIVIDER).w_full().cursor_row_resize()
-    } else {
-        handle.w(theme::DIVIDER).h_full().cursor_col_resize()
-    };
     handle
-        .occlude()
-        .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+        .when(interactive, |d| {
+            d.occlude().on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+        })
         .child(
             gpui::canvas(
                 |_, _, _| (),
                 move |area, (), window, _| {
-                    let color = if area.contains(&window.mouse_position()) {
+                    let color = if interactive && area.contains(&window.mouse_position()) {
                         accent
                     } else {
                         border

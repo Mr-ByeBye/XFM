@@ -33,6 +33,29 @@ fn picture(
     fit((w * k + pad.0, h * k + pad.1), screen)
 }
 
+fn jpeg_edge(
+    source: (u32, u32),
+    scale: f32,
+    screen: Option<gpui::Size<Pixels>>,
+    edge: u32,
+    zoom: Option<f32>,
+) -> u32 {
+    let physical_scale = if let Some(zoom) = zoom {
+        zoom * scale
+    } else if let Some(screen) = screen {
+        let mut area = picture(source, scale, screen, false);
+        area.height -= px(FOOTER_HEIGHT);
+        photo_info::layout::fit(area, source, scale) * scale
+    } else {
+        return edge;
+    };
+    if physical_scale * source.0.max(source.1) as f32 > edge as f32 * 1.05 {
+        detail_edge(Some(source), physical_scale, zoom.is_some())
+    } else {
+        edge
+    }
+}
+
 fn dimensions(entry: &Entry) -> (f32, f32) {
     if entry.kind == Kind::Directory {
         return (700., 540.);
@@ -190,19 +213,16 @@ impl Preview {
         self.save_bounds(win, cx);
     }
 
-    pub(super) fn fit_first_picture(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.sizing.waiting)
+    fn automatic_screen(&self, win: &Window, cx: &Context<Self>) -> Option<gpui::Size<Pixels>> {
+        if !self.sizing.waiting
             || !self.prefs.auto_size
             || self.pane.is_some()
             || win.is_maximized()
             || win.is_fullscreen()
         {
-            return;
+            return None;
         }
-        let (Some(source), Some(display)) = (self.source, win.display(cx)) else {
-            return;
-        };
-        let screen = display.bounds().size;
+        let screen = win.display(cx)?.bounds().size;
         #[cfg(windows)]
         let screen = {
             let zoom = self
@@ -212,6 +232,28 @@ impl Preview {
                 })
                 .unwrap_or(1.);
             size(screen.width / zoom, screen.height / zoom)
+        };
+        Some(screen)
+    }
+
+    pub(super) fn jpeg_fit(
+        &self,
+        win: &Window,
+        cx: &Context<Self>,
+    ) -> impl Fn((u32, u32)) -> u32 + use<> {
+        // 工作线程只需要创建窗口时的数值快照. 不在后台访问窗口, 也不等待 UI 回调
+        let screen = self.automatic_screen(win, cx);
+        let scale = win.scale_factor();
+        let edge = self.edge;
+        let zoom = self.resume.zoom;
+        move |source| jpeg_edge(source, scale, screen, edge, zoom)
+    }
+
+    pub(super) fn fit_first_picture(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        let screen = self.automatic_screen(win, cx);
+        self.sizing.waiting = false;
+        let (Some(source), Some(screen)) = (self.source, screen) else {
+            return;
         };
         let target = picture(
             source,
@@ -282,6 +324,27 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jpeg_plans_the_same_edge_as_the_resized_window() {
+        let screen = size(px(3840.), px(2160.));
+        let source = (7680, 4320);
+        assert_eq!(jpeg_edge(source, 1., Some(screen), 1024, None), 3328);
+        assert_eq!(jpeg_edge(source, 1., None, 1069, None), 1069);
+        assert_eq!(jpeg_edge(source, 1., Some(screen), 1024, Some(1.)), 4096);
+        assert_eq!(jpeg_edge((420, 240), 1., Some(screen), 1024, None), 1024);
+        for scale in [1., 1.25, 2.] {
+            for source in [(4320, 7680), (7680, 4320), (4096, 4096)] {
+                let mut view = picture(source, scale, screen, false);
+                view.height -= px(FOOTER_HEIGHT);
+                let physical = photo_info::layout::fit(view, source, scale) * scale;
+                assert_eq!(
+                    jpeg_edge(source, scale, Some(screen), 1024, None),
+                    detail_edge(Some(source), physical, false)
+                );
+            }
+        }
+    }
+
     #[test]
     fn folder_restores_on_original_monitor_and_survives_disconnect() {
         let primary = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));

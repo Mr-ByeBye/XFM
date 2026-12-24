@@ -1,27 +1,11 @@
 //! GPUI 的单个 StyledText 只支持一种字号. 混排段落共享测量,绘制和鼠标命中的行数据.
-use gpui::{AnyElement, ObjectFit, Styled, StyledImage, img};
 use gpui::{
     App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, Pixels, Point, ShapedLine, Size, TextLayout, TextRun, Window, point, px,
     size,
 };
-use std::sync::Arc;
 use std::{cell::RefCell, rc::Rc};
-use xfm_preview::{document::FigureSize, table::Align};
-
-pub(super) type Picture = (usize, FigureSize, Arc<gpui::Image>);
-enum Piece {
-    Text(Box<ShapedLine>),
-    Picture { index: usize, size: Size<Pixels> },
-}
-impl Piece {
-    fn width(&self) -> Pixels {
-        match self {
-            Self::Text(g) => g.width,
-            Self::Picture { size, .. } => size.width,
-        }
-    }
-}
+use xfm_preview::table::Align;
 
 #[derive(Default)]
 pub(super) struct Lines {
@@ -38,7 +22,7 @@ struct Row {
     height: Pixels,
     ascent: Pixels,
     descent: Pixels,
-    pieces: Vec<(usize, Piece)>,
+    pieces: Vec<(usize, ShapedLine)>,
 }
 pub(super) enum Hit {
     Plain(TextLayout),
@@ -49,36 +33,6 @@ impl Hit {
         match self {
             Self::Plain(l) => l.bounds(),
             Self::Mixed(l) => l.borrow().bounds,
-        }
-    }
-    pub(super) fn character(&self, at: Point<Pixels>) -> Option<usize> {
-        if !self.bounds().contains(&at) {
-            return None;
-        }
-        match self {
-            Self::Plain(text) => text.index_for_position(at).ok(),
-            Self::Mixed(lines) => {
-                let lines = lines.borrow();
-                let p = at - lines.bounds.origin;
-                let row = lines
-                    .rows
-                    .iter()
-                    .find(|r| p.y >= r.y && p.y < r.y + r.height)?;
-                let mut x = p.x - row.x;
-                if x < px(0.) {
-                    return None;
-                }
-                for (start, piece) in &row.pieces {
-                    if x < piece.width() {
-                        return match piece {
-                            Piece::Text(g) => g.index_for_x(x).map(|i| start + i),
-                            Piece::Picture { .. } => Some(*start),
-                        };
-                    }
-                    x -= piece.width()
-                }
-                None
-            }
         }
     }
     pub(super) fn index(&self, at: Point<Pixels>) -> usize {
@@ -102,23 +56,16 @@ impl Hit {
             if x <= px(0.) {
                 return *i;
             }
-            if x < g.width() {
-                return match g {
-                    Piece::Text(g) => i + g.closest_index_for_x(x),
-                    Piece::Picture { .. } => *i,
-                };
+            if x < g.width {
+                return i + g.closest_index_for_x(x);
             }
-            x -= g.width();
-            end = i + match g {
-                Piece::Text(g) => g.text.len(),
-                Piece::Picture { .. } => '\u{fffc}'.len_utf8(),
-            };
+            x -= g.width;
+            end = i + g.text.len();
         }
         end
     }
 }
 pub(super) struct Paragraph {
-    pub pictures: Vec<Picture>,
     pub text: String,
     pub runs: Vec<(TextRun, f32)>,
     pub align: Align,
@@ -142,26 +89,6 @@ impl Paragraph {
         let mut start = 0;
         for (style, font_size) in &self.runs {
             let end = start + style.len;
-            if let Ok(index) = self.pictures.binary_search_by_key(&start, |p| p.0) {
-                let fig = self.pictures[index].1;
-                let [x, y] = fig.fit(f32::from(width), self.scale);
-                let size = size(px(x), px(y));
-                if !row.pieces.is_empty() && (!fig.inline || row.x + row.width + size.width > width)
-                {
-                    l.rows.push(std::mem::take(&mut row));
-                }
-                if !fig.inline {
-                    row.x = (width - size.width).max(px(0.)) / 2.;
-                }
-                row.pieces.push((start, Piece::Picture { index, size }));
-                row.width += size.width;
-                row.height = row.height.max(size.height);
-                if !fig.inline {
-                    l.rows.push(std::mem::take(&mut row));
-                }
-                start = end;
-                continue;
-            }
             let size = px(*font_size * self.scale);
             while start < end {
                 // 每次只对有限的字符做宽度探测, 避免在窄窗中反复塑形整段剩余正文.
@@ -214,7 +141,7 @@ impl Paragraph {
                         None => size * 1.45,
                     };
                     row.height = row.height.max(line).max(row.ascent + row.descent);
-                    row.pieces.push((start, Piece::Text(Box::new(glyphs))));
+                    row.pieces.push((start, glyphs));
                     start += n;
                 }
                 if n < part.len() {
@@ -250,7 +177,7 @@ impl IntoElement for Paragraph {
 }
 impl Element for Paragraph {
     type RequestLayoutState = Rc<Paragraph>;
-    type PrepaintState = Vec<AnyElement>;
+    type PrepaintState = ();
     fn id(&self) -> Option<ElementId> {
         None
     }
@@ -265,7 +192,6 @@ impl Element for Paragraph {
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let spec = Rc::new(Paragraph {
-            pictures: std::mem::take(&mut self.pictures),
             text: std::mem::take(&mut self.text),
             runs: std::mem::take(&mut self.runs),
             align: self.align,
@@ -291,57 +217,10 @@ impl Element for Paragraph {
         bounds: Bounds<Pixels>,
         spec: &mut Self::RequestLayoutState,
         w: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
+        _: &mut App,
+    ) {
         spec.measure(bounds.size.width.max(px(1.)), w);
         self.layout.borrow_mut().bounds = bounds;
-        let mut images = Vec::new();
-        if spec.pictures.is_empty() {
-            return images;
-        }
-        for row in &self.layout.borrow().rows {
-            let mut x = bounds.left() + row.x;
-            for (_offset, piece) in &row.pieces {
-                if let Piece::Picture { index, size: sz } = piece {
-                    let (_, fig, pic) = &spec.pictures[*index];
-                    let y = bounds.top()
-                        + row.y
-                        + if fig.superscript {
-                            px(0.)
-                        } else {
-                            (row.height - sz.height) / 2.
-                        };
-                    let mut element = img(pic.clone())
-                        .w(sz.width)
-                        .h(sz.height)
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element();
-                    element.layout_as_root(
-                        size(
-                            AvailableSpace::Definite(sz.width),
-                            AvailableSpace::Definite(sz.height),
-                        ),
-                        w,
-                        cx,
-                    );
-                    element.prepaint_at(point(x, y), w, cx);
-                    #[cfg(feature = "perf-probe")]
-                    if std::env::var_os("XFM_BOOK_PROBE").is_some() {
-                        let hit = Hit::Mixed(self.layout.clone())
-                            .index(point(x + sz.width / 2., y + sz.height / 2.));
-                        eprintln!(
-                            "XFM_FIGURE size={sz:?} row={:?} pieces={} hit={}",
-                            row.height,
-                            row.pieces.len(),
-                            hit == *_offset
-                        );
-                    }
-                    images.push(element);
-                }
-                x += piece.width();
-            }
-        }
-        images
     }
     fn paint(
         &mut self,
@@ -349,13 +228,10 @@ impl Element for Paragraph {
         _: Option<&InspectorElementId>,
         b: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        images: &mut Self::PrepaintState,
+        _: &mut (),
         w: &mut Window,
         cx: &mut App,
     ) {
-        for el in images {
-            el.paint(w, cx);
-        }
         let mask = w.content_mask().bounds;
         for row in &self.layout.borrow().rows {
             let y = b.top() + row.y;
@@ -363,11 +239,7 @@ impl Element for Paragraph {
                 continue;
             }
             let mut x = b.left() + row.x;
-            for (_, piece) in &row.pieces {
-                let Piece::Text(g) = piece else {
-                    x += piece.width();
-                    continue;
-                };
+            for (_, g) in &row.pieces {
                 let dy = (row.ascent - row.descent - g.ascent + g.descent) / 2.;
                 let origin = point(x.round(), (y + dy).round());
                 if let Err(err) = g

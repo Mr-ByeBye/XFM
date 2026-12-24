@@ -154,7 +154,14 @@ impl Preview {
         }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        if key == "space" && mods == Default::default() && xfm_preview::is_image(&self.entry) {
+        if mods == Default::default()
+            && matches!(key, "left" | "right" | "up" | "down")
+            && self.can_browse_photo(cx)
+        {
+            let delta = if matches!(key, "left" | "up") { -1 } else { 1 };
+            self.browse(delta, true, win, cx);
+        } else if key == "space" && mods == Default::default() && xfm_preview::is_image(&self.entry)
+        {
             if !event.is_held {
                 self.close_photo_pane(win, cx);
             }
@@ -176,6 +183,8 @@ impl Preview {
     }
 
     pub(crate) fn cancel_pane(&mut self, window: &mut Window) {
+        self.gallery = Default::default();
+        self.wheel = Default::default();
         self.resume = Bookmark::default();
         self.network.manual = false;
         self.icon_size = 0;

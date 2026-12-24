@@ -58,6 +58,7 @@ actions!(
         CreateFolder,
         CreateFile,
         RenameItem,
+        ManageFileTags,
         BatchRename,
         CancelInlineRename,
         CancelFileDrag,
@@ -219,6 +220,7 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
         Key::new(&format!("{command}-shift-n"), CreateFolder, LIST),
         Key::new(&format!("{command}-alt-n"), CreateFile, LIST),
         Key::new("f2", RenameItem, LIST),
+        Key::new(&format!("{command}-shift-g"), ManageFileTags, LIST),
         Key::new(&format!("{command}-shift-r"), BatchRename, LIST),
         Key::new("escape", CancelInlineRename, Some("XfmRename")),
         Key::new(&format!("{command}-z"), UndoFile, LIST),
@@ -344,12 +346,16 @@ pub fn list_actions(root: Stateful<Div>, cx: &mut gpui::Context<Workspace>) -> S
                 this.open_selection(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenDirectorySelection, window, cx| {
-                if !this.photo_horizontal(true, cx) && !this.tree_arrow(true, window, cx) {
+                if !this.step_preview_photo(1, window, cx)
+                    && !this.photo_horizontal(true, cx)
+                    && !this.tree_arrow(true, window, cx)
+                {
                     this.open_selection(true, window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ListLeft, window, cx| {
-                if !this.column_left(window, cx)
+                if !this.step_preview_photo(-1, window, cx)
+                    && !this.column_left(window, cx)
                     && !this.photo_horizontal(false, cx)
                     && !this.tree_arrow(false, window, cx)
                 {
@@ -408,6 +414,12 @@ pub fn list_actions(root: Stateful<Div>, cx: &mut gpui::Context<Workspace>) -> S
     macro_rules! motions {
         ($node:expr; $($action:ty => $motion:ident, $extend:literal);+ $(;)?) => {
             $node$(.on_action(cx.listener(|this, _: &$action, _window, cx| {
+                if !$extend && matches!(RowMotion::$motion, RowMotion::Up | RowMotion::Down) {
+                    let delta = if matches!(RowMotion::$motion, RowMotion::Up) { -1 } else { 1 };
+                    if this.step_preview_photo(delta, _window, cx) {
+                        return;
+                    }
+                }
                 this.move_selection(RowMotion::$motion, $extend, cx);
                 #[cfg(target_os="macos")]
                 if !$extend {this.follow_quick_look(_window,cx);}

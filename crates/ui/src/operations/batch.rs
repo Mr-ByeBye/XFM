@@ -10,19 +10,10 @@ use xfm_filesystem::{BatchPlan, BatchSelection, BatchSnapshot, BatchSort, TaskCo
 use xfm_platform::Platform;
 
 impl Workspace {
-    #[cfg(windows)]
-    pub(crate) fn over_batch(&self, cx: &App) -> bool {
-        self.operations
-            .batch
-            .and_then(|h| h.read(cx).ok())
-            .and_then(|root| root.view().clone().downcast::<Batch>().ok())
-            .and_then(|view| view.read(cx).handle)
-            .is_some_and(|handle| self.browser.platform.cursor_over_window(handle))
-    }
-
     pub(super) fn open_batch(
         &mut self,
         paths: Vec<PathBuf>,
+        numbered: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -118,11 +109,22 @@ impl Workspace {
                                     state
                                 }
                             });
-                            subscriptions.push(cx.subscribe(
+                            subscriptions.push(cx.subscribe_in(
                                 &input,
-                                |this: &mut Batch, _, event, cx| {
+                                window,
+                                move |this: &mut Batch, _, event, w, cx| {
                                     if matches!(event, InputEvent::Change) {
                                         this.schedule(cx)
+                                    } else if field == Field::Base
+                                        && this.rule.mode == Mode::Numbered
+                                    {
+                                        match event {
+                                            InputEvent::PressEnter { secondary: false } => {
+                                                this.confirm_numbered(w, cx)
+                                            }
+                                            InputEvent::Blur => this.confirmation = None,
+                                            _ => {}
+                                        }
                                     }
                                 },
                             ));
@@ -139,8 +141,6 @@ impl Workspace {
                         previous: None,
                         #[cfg(windows)]
                         drop_ready: Default::default(),
-                        #[cfg(windows)]
-                        handle: crate::title_bar::native_handle(window),
                         owner,
                         parent,
                         platform,
@@ -160,6 +160,7 @@ impl Workspace {
                         snapshot: None,
                         plan: None,
                         task: None,
+                        confirmation: None,
                         control: Arc::default(),
                         running: false,
                         message: None,
@@ -174,7 +175,11 @@ impl Workspace {
                 view.update(cx, |this, cx| {
                     #[cfg(windows)]
                     this.receive(window, cx);
-                    this.load(Rule::default(), None, window, cx);
+                    let mut rule = Rule::default();
+                    if numbered {
+                        rule.mode = Mode::Numbered;
+                    }
+                    this.load(rule, None, window, cx);
                     this.capture(cx);
                 });
                 cx.new(|cx| Root::new(view, window, cx))
@@ -201,9 +206,10 @@ enum Field {
     Left,
     Right,
     List,
+    Base,
 }
 impl Field {
-    fn all() -> [(Self, &'static str); 10] {
+    fn all() -> [(Self, &'static str); 11] {
         [
             (Self::Find, xfm_core::tr("要查找的文字")),
             (Self::Replace, xfm_core::tr("留空删除匹配内容")),
@@ -218,6 +224,7 @@ impl Field {
                 Self::List,
                 xfm_core::tr("在这里粘贴新名称, 每行一个, 按勾选顺序对应"),
             ),
+            (Self::Base, xfm_core::tr("输入名称, 按 Enter 执行编号")),
         ]
     }
 }
@@ -240,8 +247,6 @@ struct Batch {
     list_focus: gpui::FocusHandle,
     previous: Option<Arc<BatchSnapshot>>,
     #[cfg(windows)]
-    handle: Option<std::num::NonZeroIsize>,
-    #[cfg(windows)]
     drop_ready: std::rc::Rc<std::cell::Cell<bool>>,
     presets: Vec<Preset>,
     preset_search: Entity<InputState>,
@@ -255,6 +260,7 @@ struct Batch {
     snapshot: Option<Arc<BatchSnapshot>>,
     plan: Option<Arc<BatchPlan>>,
     task: Option<Task<()>>,
+    confirmation: Option<Task<()>>,
     control: Arc<TaskControl>,
     running: bool,
     message: Option<String>,
@@ -289,6 +295,11 @@ impl Batch {
             r.cut_start.to_string(),
             r.cut_end.to_string(),
             String::new(),
+            if r.mode == Mode::Numbered {
+                r.prefix.clone()
+            } else {
+                String::new()
+            },
         ]) {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
@@ -299,6 +310,7 @@ impl Batch {
     }
     fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let f = match self.rule.mode {
+            Mode::Numbered => Field::Base,
             Mode::Replace => Field::Find,
             Mode::Text => Field::Prefix,
             Mode::Template => Field::Template,
@@ -326,6 +338,11 @@ impl Batch {
             rule.all = self.rule.all;
             rule.sensitive = self.rule.sensitive;
         }
+        if rule.mode == Mode::Numbered {
+            rule.prefix = value(Field::Base);
+            rule.start = number(Field::Start)?;
+            rule.step = number(Field::Step)?;
+        }
         if rule.mode == Mode::Template {
             rule.template = value(Field::Template);
             rule.start = number(Field::Start)?;
@@ -343,6 +360,7 @@ impl Batch {
         Ok(rule)
     }
     fn capture(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
         self.control.cancel();
         self.control = Arc::default();
         self.task = None;
@@ -384,6 +402,7 @@ impl Batch {
         }));
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
         if self.running || self.failed.is_some() {
             return;
         }
@@ -404,6 +423,9 @@ impl Batch {
                 return;
             }
         };
+        if r.mode == Mode::Numbered && r.prefix.trim().is_empty() {
+            return;
+        }
         let list = if r.mode == Mode::List {
             self.field(Field::List).read(cx).value().to_string()
         } else {
@@ -434,6 +456,7 @@ impl Batch {
         }));
     }
     fn sort_rows(&mut self, how: BatchSort, cx: &mut Context<Self>) {
+        self.confirmation = None;
         if self.running {
             return;
         }
@@ -474,6 +497,41 @@ impl Batch {
         if self.filter != Filter::All {
             self.picks.restrict(&self.visible);
         }
+    }
+    fn confirm_numbered(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.plan.is_some() {
+            self.execute(w, cx);
+            return;
+        }
+        // 输入后立刻按 Enter 可能早于后台预演. 改动选区, 草稿或焦点时取消本次确认
+        if self.running
+            || self.snapshot.is_none()
+            || self.message.is_some()
+            || self.field(Field::Base).read(cx).value().trim().is_empty()
+        {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        self.confirmation = Some(cx.spawn_in(w, async move |weak, cx| {
+            for _ in 0..40 {
+                executor.timer(Duration::from_millis(25)).await;
+                if !weak
+                    .update_in(cx, |this, w, cx| {
+                        if !w.is_window_active() || this.running || this.message.is_some() {
+                            return false;
+                        }
+                        if this.plan.is_some() {
+                            this.execute(w, cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }));
     }
     fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self

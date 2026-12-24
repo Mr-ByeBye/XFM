@@ -168,6 +168,7 @@ impl Workspace {
         let changed = tab.path() != old;
         let bin = xfm_core::is_bin(tab.path());
         let network = xfm_core::is_network(tab.path());
+        let station = xfm_core::is_station(tab.path());
         #[cfg(windows)]
         let dashboard = xfm_core::is_dashboard(tab.path());
         if changed {
@@ -241,8 +242,14 @@ impl Workspace {
             self.read_bin(id, cx)
         }
         #[cfg(windows)]
-        if !dashboard && !bin && !network {
+        if !dashboard && !bin && !network && !station {
             self.refresh_drives(cx)
+        }
+        if station && !self.desktop.view.hide_collection && self.active == id {
+            self.focus_station(w);
+            if !self.station_pending() {
+                self.check_collection(None, false, w, cx);
+            }
         }
         if changed {
             self.remember(w);

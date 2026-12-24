@@ -91,8 +91,10 @@ impl Collection {
             }),
         });
         self.note = xfm_core::i18n::render("已加入剪贴板{kind}", &[kind.to_string()]);
-        self.scroll
-            .scroll_to_item(self.items.len() - 1, gpui::ScrollStrategy::Bottom);
+        self.scroll.scroll_to_item(
+            (self.items.len() - 1) / self.grid_columns.get().max(1),
+            gpui::ScrollStrategy::Bottom,
+        );
     }
 
     // 片段先落盘, 文件随后异步入队. 部分成功时仅保留未完成的选择供重试
@@ -180,7 +182,8 @@ impl Workspace {
     }
     pub(crate) fn station_focused(&self, w: &Window) -> bool {
         !self.desktop.view.hide_collection
-            && ((self.collection_in_sidebar() && self.desktop.view.station_expanded())
+            && (self.station_tab().is_some()
+                || (self.collection_in_sidebar() && self.desktop.view.station_expanded())
                 || (self.tools.visible && self.tools.collection()))
             && self
                 .collection

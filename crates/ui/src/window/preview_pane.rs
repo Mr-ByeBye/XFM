@@ -374,7 +374,7 @@ impl Workspace {
 
     pub(super) fn wrap_preview(&self, content: Div, frame: Frame, cx: &Context<Self>) -> Div {
         let bottom = frame.side == Bottom;
-        let handle = Self::resize_handle(
+        let handle = self.resize_handle(
             ResizeDrag::Preview {
                 side: frame.side,
                 extent: frame.extent,

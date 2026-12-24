@@ -328,7 +328,11 @@ impl Workspace {
                     })
                     .border_t_1()
                     .border_color(p.border)
-                    .child(div().truncate().child(status)),
+                    .gap(theme::INSET)
+                    .child(div().flex_1().min_w_0().truncate().child(status))
+                    .when_some(mode.zoom_percent(), |d, percent| {
+                        d.child(self.zoom_indicator(percent))
+                    }),
             )
     }
 }

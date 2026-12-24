@@ -142,7 +142,11 @@ fn classify(path: &Path, directory: bool) -> PreviewAccess {
     }
 }
 
-pub(super) fn quick_look(path: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+pub(super) fn quick_look(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    started: &dyn Fn(),
+) -> io::Result<()> {
     if !path.is_absolute()
         || classify(path, xfm_core::has_iwork_extension(path)) != PreviewAccess::Local
     {
@@ -161,6 +165,7 @@ pub(super) fn quick_look(path: &Path, cancelled: &dyn Fn() -> bool) -> io::Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    started();
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -180,6 +185,8 @@ mod tests {
     use super::*;
     #[test]
     fn never_launch_for_relative_path() {
-        assert!(quick_look(Path::new("-p"), &|| false).is_err());
+        let started = std::cell::Cell::new(false);
+        assert!(quick_look(Path::new("-p"), &|| false, &|| started.set(true)).is_err());
+        assert!(!started.get());
     }
 }

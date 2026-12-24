@@ -8,6 +8,7 @@ publish.workspace = true
 perf-probe = ["xfm-filesystem/perf-probe"]
 
 [dependencies]
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 gpui.workspace = true
 gpui-component.workspace = true
 xfm-core.workspace = true

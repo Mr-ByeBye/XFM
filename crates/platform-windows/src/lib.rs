@@ -645,16 +645,14 @@ impl Platform for Windows {
         window::disable_native_file_drop(handle).map_err(io::Error::other)
     }
 
-    fn cursor_over_window(&self, handle: std::num::NonZeroIsize) -> bool {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint},
-        };
-        let mut pos = POINT::default();
-        // 窗口所属 UI 线程只比较命中句柄, 不访问其他窗口数据
-        unsafe {
-            GetCursorPos(&mut pos).is_ok() && WindowFromPoint(pos) == HWND(handle.get() as *mut _)
-        }
+    fn double_click_interval(&self) -> std::time::Duration {
+        // 读取当前系统设置, 无需持有窗口或缓存用户的双击速度
+        std::time::Duration::from_millis(unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime().into()
+        })
+    }
+    fn drag_over_other_window(&self, source: std::num::NonZeroIsize, x: i32, y: i32) -> bool {
+        exchange::drag_over_other_window(HWND(source.get() as *mut _), x, y)
     }
     fn pick_paths(
         &self,

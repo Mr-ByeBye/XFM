@@ -587,7 +587,16 @@ impl Workspace {
             .bg(p.canvas)
             .child(title);
         let results = if collection {
-            results.child(self.collection_view(list_width, cx))
+            if self.station_tab().is_some() {
+                results.child(
+                    Button::new("focus-station-tab")
+                        .small()
+                        .label(xfm_core::tr("在标签页中打开文件驿站"))
+                        .on_click(cx.listener(|this, _, w, cx| this.open_station_tab(w, cx))),
+                )
+            } else {
+                results.child(self.collection_view(list_width, cx))
+            }
         } else if matches!(page, ToolPage::Terminal(_)) {
             results.children(self.console_view(list_width, cx))
         } else {
@@ -683,7 +692,7 @@ impl Workspace {
         if full {
             return wrap.child(results.size_full());
         }
-        let handle = Self::resize_handle(
+        let handle = self.resize_handle(
             ResizeDrag::Tools {
                 side: dock.side,
                 extent: dock.extent,

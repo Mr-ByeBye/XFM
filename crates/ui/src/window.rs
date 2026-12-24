@@ -197,6 +197,7 @@ pub(crate) fn set_application_menus(cx: &App, station: bool) {
                 MenuItem::action(xfm_core::tr("新建空文件"), CreateFile),
                 MenuItem::action(xfm_core::tr("打开"), OpenSelection),
                 MenuItem::action(xfm_core::tr("重命名"), RenameItem),
+                MenuItem::action(xfm_core::tr("管理文件标签"), ManageFileTags),
                 MenuItem::action(xfm_core::tr("剪切"), CutItems),
                 MenuItem::action(xfm_core::tr(operations::COPY_FILES_LABEL), CopyItems),
                 MenuItem::action(xfm_core::tr("粘贴到当前目录"), PasteItems),
@@ -705,6 +706,7 @@ pub struct Workspace {
     stack_bounds: crate::file_drag::ListBounds,
     pub(crate) sidebar_bounds: crate::file_drag::ListBounds,
     drag: Option<(ResizeDrag, Pixels)>,
+    pub(crate) pending_rename: Option<gpui::Task<()>>,
     pub(crate) last_blank: Option<(PaneId, usize, PathBuf)>,
     pub marquee: Option<crate::list_input::Marquee>,
     pub(crate) name_prefix: Option<crate::list_input::NamePrefix>,
@@ -851,13 +853,6 @@ impl Workspace {
             .as_ref()
             .and_then(|store| store.search_index_path());
 
-        cx.set_global(crate::preview::ReadingRoot(
-            session
-                .store
-                .as_ref()
-                .filter(|s| s.writable())
-                .map(|s| s.instance_profile().0.to_owned()),
-        ));
         let thumbnails = xfm_preview::thumbnails::Store::new(
             platform.clone(),
             session
@@ -1020,6 +1015,7 @@ impl Workspace {
             stack_bounds: Default::default(),
             sidebar_bounds: Default::default(),
             drag: None,
+            pending_rename: None,
             last_blank: None,
             marquee: None,
             name_prefix: None,
@@ -1569,6 +1565,7 @@ impl Workspace {
     }
 
     pub fn resize_handle(
+        &self,
         drag: ResizeDrag,
         id: impl Into<ElementId>,
         color: gpui::Hsla,
@@ -1596,29 +1593,49 @@ impl Workspace {
                     ..
                 }
         );
-        div()
+        // 文件拖动经过分隔线时只绘制原来的线, 不创建会拦截鼠标的命中区域
+        let interactive = self.file_drag.is_none() && !cx.has_active_drag();
+        let handle = div()
             .id(id)
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .map(|handle| {
-                if between_panes {
-                    return split::overlay(handle, vertical, color, cx);
-                }
                 if vertical {
                     handle
                         .h(theme::DIVIDER)
                         .w_full()
-                        .cursor_row_resize()
-                        .child(div().h(px(1.)).w_full().bg(color))
+                        .when(interactive, |d| d.cursor_row_resize())
                 } else {
                     handle
                         .w(theme::DIVIDER)
                         .h_full()
-                        .cursor_col_resize()
-                        .child(div().w(px(1.)).h_full().bg(color))
+                        .when(interactive, |d| d.cursor_col_resize())
                 }
+            });
+        let handle = if between_panes {
+            split::overlay(handle, vertical, color, interactive, cx)
+        } else {
+            handle.child(if vertical {
+                div().h(px(1.)).w_full().bg(color)
+            } else {
+                div().w(px(1.)).h_full().bg(color)
+            })
+        };
+        if !interactive {
+            return handle;
+        }
+        let tip = match drag {
+            ResizeDrag::Station => Some(xfm_core::tr("上下拖动调整文件驿站高度, 双击恢复自动高度")),
+            ResizeDrag::Column { .. } if self.header_menu_dismiss.is_none() => {
+                Some(xfm_core::tr("拖动调整列宽, 双击适应可见内容"))
+            }
+            _ => None,
+        };
+        handle
+            .when_some(tip, |d, text| {
+                d.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(text).build(w, cx))
             })
             .when(!between_panes, |handle| {
                 handle.hover(|style| style.bg(color.opacity(1.)))
@@ -1846,7 +1863,7 @@ impl Workspace {
             .h_full()
             .min_h_0()
             .child(tabs);
-        let handle = Self::resize_handle(
+        let handle = self.resize_handle(
             ResizeDrag::Tabs {
                 pane: id,
                 width: extent,
@@ -1899,6 +1916,9 @@ impl Workspace {
             return panel.child(self.usage_view(id, page, width, cx));
         }
         let panel = panel.child(address_bar::render(id, self, width, window, cx));
+        if xfm_core::is_station(tab.path()) {
+            return panel.child(self.station_tab_view(id, width, cx));
+        }
         if xfm_core::is_dashboard(tab.path()) {
             return panel.child(self.dashboard(id, width, cx));
         }
@@ -1956,6 +1976,10 @@ impl Workspace {
                 .text_color(p.muted)
                 .gap(theme::INSET)
                 .child(self.panel_selection(id))
+                .when_some(
+                    tab.display.zoom_percent().filter(|_| !tab.columns_active()),
+                    |d, percent| d.child(self.zoom_indicator(percent)),
+                )
                 .child(match tab.search.error.as_ref() {
                     Some(text) => div()
                         .id(("pane-search-error", id.index()))
@@ -2042,6 +2066,15 @@ impl Workspace {
 }
 
 impl Workspace {
+    fn zoom_indicator(&self, percent: u32) -> Div {
+        div()
+            .flex_none()
+            .font(theme::numeric_font())
+            .text_size(theme::SMALL_TEXT)
+            .text_color(self.palette.accent)
+            .child(format!("{percent}%"))
+    }
+
     fn panel_selection(&self, id: PaneId) -> gpui::Stateful<Div> {
         let tab = self.pane(id).tab();
         if let Some(error) = self.panel_error(id) {
@@ -2259,7 +2292,7 @@ impl Render for Workspace {
                             .flex_shrink(),
                     )
                     .child(
-                        Self::resize_handle(
+                        self.resize_handle(
                             ResizeDrag::Stacked {
                                 split: self.stacked_split,
                             },
@@ -2279,7 +2312,7 @@ impl Render for Workspace {
                 .child(self.panel(PaneId::Left, left, window, cx))
                 .child(self.panel(PaneId::Right, right, window, cx))
                 .child(
-                    Self::resize_handle(
+                    self.resize_handle(
                         ResizeDrag::Panes {
                             width: left,
                             total: room,
@@ -2308,7 +2341,7 @@ impl Render for Workspace {
             } else {
                 xfm_core::ToolPosition::Left
             };
-            let handle = Self::resize_handle(
+            let handle = self.resize_handle(
                 ResizeDrag::Sidebar { width: sidebar },
                 "sidebar-divider",
                 p.border,
@@ -2317,7 +2350,14 @@ impl Render for Workspace {
             main = main.child(split::dock(handle, side, sidebar));
         }
 
-        let root = div();
+        let root = div().when(self.pending_rename.is_some(), |root| {
+            root.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.pending_rename = None;
+            }))
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
+                this.pending_rename = None;
+            }))
+        });
         #[cfg(windows)]
         let root = root
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, w, cx| {
@@ -2626,6 +2666,9 @@ impl Render for Workspace {
                     window,
                     cx,
                 )
+            }))
+            .on_action(cx.listener(|this, _: &ManageFileTags, window, cx| {
+                this.edit_selected_tags(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RenameItem, window, cx| {
                 this.file_command(this.file_target(), FileCommand::Rename, None, window, cx)

@@ -226,12 +226,13 @@ fn full_large_stream_has_bounded_reads_and_no_truncation() {
 fn drop_into_shell_folder(
     dir: &std::path::Path,
     data: impl FnOnce() -> Result<IDataObject>,
+    expected: DROPEFFECT,
 ) -> Result<()> {
     use windows::{
-        Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+        Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
         core::HSTRING,
     };
-    // 测试只向临时目录的原生 Shell 接收器提交复制, COM 接口在本 STA 反初始化前释放.
+    // 测试只向临时目录的原生 Shell 接收器提交复制或创建快捷方式, COM 接口在本 STA 反初始化前释放
     unsafe {
         OleInitialize(None)?;
     }
@@ -240,11 +241,17 @@ fn drop_into_shell_folder(
             SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None::<&IBindCtx>)?;
         let target: IDropTarget = folder.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject)?;
         let data = data()?;
-        let mut effect = DROPEFFECT_COPY;
-        target.DragEnter(&data, MK_LBUTTON, POINTL::default(), &mut effect)?;
-        assert_eq!(effect, DROPEFFECT_COPY);
-        target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut effect)?;
-        assert_eq!(effect, DROPEFFECT_COPY);
+        let (allowed, keys) = if expected == DROPEFFECT_LINK {
+            (DROPEFFECT_COPY | DROPEFFECT_LINK, MK_CONTROL | MK_SHIFT)
+        } else {
+            (DROPEFFECT_COPY, MODIFIERKEYS_FLAGS(0))
+        };
+        let mut effect = allowed;
+        target.DragEnter(&data, MK_LBUTTON | keys, POINTL::default(), &mut effect)?;
+        assert_eq!(effect, expected);
+        effect = allowed;
+        target.Drop(&data, keys, POINTL::default(), &mut effect)?;
+        assert_eq!(effect, expected);
         Ok(())
     })();
     unsafe { OleUninitialize() }
@@ -261,7 +268,7 @@ fn native_shell_folder_copies_paths_and_leaves_sources_intact() -> Result<()> {
     for path in &paths {
         std::fs::write(path, b"drag sample").unwrap();
     }
-    drop_into_shell_folder(destination.path(), || path_data(&paths))?;
+    drop_into_shell_folder(destination.path(), || path_data(&paths), DROPEFFECT_COPY)?;
     for name in names {
         for folder in [source.path(), destination.path()] {
             assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"drag sample");
@@ -293,7 +300,7 @@ fn native_shell_folder_accepts_the_virtual_tree() -> Result<()> {
         }
     }
     let temp = tempfile::tempdir().unwrap();
-    drop_into_shell_folder(temp.path(), || proxy(Arc::new(Selection)))?;
+    drop_into_shell_folder(temp.path(), || proxy(Arc::new(Selection)), DROPEFFECT_COPY)?;
     assert!(temp.path().join("目录/空目录").is_dir());
     assert_eq!(
         std::fs::read(temp.path().join("目录/文件.bin")).unwrap(),
@@ -303,5 +310,31 @@ fn native_shell_folder_accepts_the_virtual_tree() -> Result<()> {
         std::fs::read(temp.path().join("照片.jpg")).unwrap(),
         [37u8; 19]
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Windows desktop Shell target, run manually in an isolated temp directory"]
+fn native_shell_folder_can_link_a_file_and_a_directory() -> Result<()> {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let paths = [
+        source.path().join("sample.txt"),
+        source.path().join("folder"),
+    ];
+    std::fs::write(&paths[0], b"drag sample").unwrap();
+    std::fs::create_dir(&paths[1]).unwrap();
+    drop_into_shell_folder(target.path(), || path_data(&paths), DROPEFFECT_LINK)?;
+    let links = std::fs::read_dir(target.path())
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().all(|p| {
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+    }));
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"drag sample");
+    assert!(paths[1].is_dir());
     Ok(())
 }

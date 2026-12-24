@@ -378,7 +378,7 @@ impl Workspace {
         }
         let width = self.search_width();
         let grip = |cx: &Context<Self>| {
-            Self::resize_handle(
+            self.resize_handle(
                 ResizeDrag::Search { width, left_edge },
                 "search-resize",
                 p.accent,

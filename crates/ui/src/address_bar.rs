@@ -139,6 +139,29 @@ pub fn render(
         .border_b_1()
         .border_color(p.border)
         .min_w_0();
+    if xfm_core::is_station(pane.tab().path()) && !pane.editing_address {
+        return bar
+            .gap_2()
+            .child(icon("collection").size(px(15.)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(workspace.collection_title()),
+            )
+            .child(div().flex_1())
+            .when(width >= 410., |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_color(p.muted)
+                        .child(xfm_core::tr("仅在本窗口保留")),
+                )
+            })
+            .when(workspace.station_tab() == Some(id), |d| {
+                d.child(workspace.station_view_controls(width, cx))
+            });
+    }
     if xfm_core::is_dashboard(pane.tab().path()) && !pane.editing_address {
         return bar
             .gap_2()

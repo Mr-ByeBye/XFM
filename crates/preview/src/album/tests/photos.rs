@@ -106,6 +106,26 @@ fn jpeg(exif: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn window_jpeg_draft_preserves_rotated_dimensions_with_or_without_thumbnail() {
+    for (meta, available) in [
+        (with_thumbnail(160, 80, None), true),
+        (with_thumbnail(160, 120, None), false),
+        (tiff(), false),
+    ] {
+        let bytes = jpeg(meta);
+        let (_, size, rotation) = large::header(&bytes, "jpg").unwrap();
+        let image = jpeg_draft(&bytes, size, rotation, &|| false);
+        assert_eq!(displayed(size, rotation), (240, 480));
+        assert_eq!(
+            image.map(|i| i.dimensions()),
+            available.then_some((80, 160))
+        );
+        assert!(jpeg_draft(&bytes, size, rotation, &|| true).is_none());
+    }
+    assert!(large::header(b"not a JPEG", "jpg").is_err());
+}
+
+#[test]
 fn draft_uses_embedded_pixels_then_reopens_original_when_zooming() {
     for meta in [
         with_thumbnail(160, 80, None),

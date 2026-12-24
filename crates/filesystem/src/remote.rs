@@ -17,7 +17,9 @@ use tempfile::NamedTempFile;
 use url::Url;
 #[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+mod curl;
 mod dav;
+mod ftp;
 
 pub mod object;
 mod sftp;
@@ -79,7 +81,7 @@ pub struct Progress {
     upload: std::sync::OnceLock<Arc<std::sync::Mutex<[u8; 32]>>>,
 }
 enum Completion {
-    Http,
+    Curl,
     SftpClose,
 }
 // 仅在协议处理完整返回后区分 SSH 退出异常. 255 同样可能表示断线, 不能算作成功
@@ -246,6 +248,7 @@ struct Login {
 
 #[derive(Clone)]
 pub struct Location {
+    ftp: Option<xfm_core::FtpOptions>,
     url: Url,
     auth: Arc<Login>,
     depth: usize,
@@ -259,6 +262,22 @@ pub struct Entry {
 }
 impl Location {
     pub fn parse(address: &str, user: &str, password: String) -> io::Result<Self> {
+        Self::parse_service(address, user, password, None)
+    }
+    pub fn ftp(
+        address: &str,
+        user: &str,
+        password: String,
+        options: xfm_core::FtpOptions,
+    ) -> io::Result<Self> {
+        Self::parse_service(address, user, password, Some(options))
+    }
+    fn parse_service(
+        address: &str,
+        user: &str,
+        password: String,
+        ftp: Option<xfm_core::FtpOptions>,
+    ) -> io::Result<Self> {
         if address.len() > 4096
             || user.len() + password.len() > 1024
             || (user.is_empty() && !password.is_empty())
@@ -271,7 +290,23 @@ impl Location {
             return Err(invalid());
         }
         let mut url = Url::parse(address.trim()).map_err(|_| invalid())?;
-        if !matches!(url.scheme(), "https" | "sftp")
+        let scheme_ok = match ftp {
+            Some(options) => {
+                let scheme = if options.security == xfm_core::FtpSecurity::Plain {
+                    "ftp"
+                } else {
+                    "ftps"
+                };
+                url.scheme() == scheme
+                    && url.port() != Some(0)
+                    && address.trim().split_once("://").is_some_and(|(_, tail)| {
+                        let authority = tail.split('/').next().unwrap_or_default();
+                        !authority.is_empty() && !authority.contains('@')
+                    })
+            }
+            None => matches!(url.scheme(), "https" | "sftp"),
+        };
+        if !scheme_ok
             || url
                 .host_str()
                 .is_none_or(|s| s.starts_with('-') || s.contains('%'))
@@ -295,10 +330,16 @@ impl Location {
                 return Err(invalid());
             }
         }
-        if !url.path().ends_with('/') {
+        if ftp.is_some() && url.path().contains("//") {
+            return Err(invalid());
+        }
+        if url.path().is_empty() {
+            url.set_path("/");
+        } else if !url.path().ends_with('/') {
             url.path_segments_mut().map_err(|_| invalid())?.push("");
         }
         Ok(Self {
+            ftp,
             url,
             auth: Arc::new(Login {
                 ssh: None,
@@ -358,7 +399,9 @@ impl Location {
         Ok(next)
     }
     pub fn list(&self, progress: &Progress) -> io::Result<Vec<Entry>> {
-        let mut items = if self.secure_shell() {
+        let mut items = if self.ftp.is_some() {
+            ftp::list(self, progress)?
+        } else if self.secure_shell() {
             sftp::list(self, progress)?
         } else {
             dav::list(self, progress)?
@@ -381,7 +424,16 @@ impl Location {
         }
         let child = self.child(item)?;
         save(&target, item.bytes, progress, |out| {
-            if child.secure_shell() {
+            if child.ftp.is_some() {
+                ftp::fetch(
+                    self,
+                    &item.name,
+                    item.version.as_deref().ok_or_else(invalid)?,
+                    item.bytes.ok_or_else(invalid)?,
+                    out,
+                    progress,
+                )
+            } else if child.secure_shell() {
                 sftp::get(&child, out, item.bytes, progress)
             } else {
                 dav::get(&child, out, item.bytes, progress)

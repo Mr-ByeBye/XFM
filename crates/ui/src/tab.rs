@@ -483,6 +483,9 @@ pub(crate) fn volume_root(path: &Path) -> bool {
 }
 
 pub fn path_title(path: &Path) -> String {
+    if xfm_core::is_station(path) {
+        return xfm_core::tr("文件驿站").into();
+    }
     if xfm_core::is_dashboard(path) {
         return xfm_core::tr("首页").into();
     }

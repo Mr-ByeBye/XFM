@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn station_zoom_preserves_the_top_item_across_column_changes() {
+    let old = pictures::Layout::new(900., false, true, Some(136)).grid;
+    let new = pictures::Layout::new(900., false, true, Some(160)).grid;
+    assert_eq!((old.cols, new.cols), (5, 4));
+    let mut wheel = crate::display::ZoomWheel::default();
+    let y = old.height * 3.5;
+    let zoomed = wheel.reflow(old, new, y, px(400.), 50, None);
+    assert_eq!(zoomed, new.height * 3.5);
+    assert_eq!(wheel.reflow(new, old, zoomed, px(400.), 50, None), y);
+}
+
+#[test]
+fn station_grid_keeps_pasted_text_and_images_distinct() {
+    let mut c = Collection::default();
+    c.add_clip(b"abc".to_vec(), "txt", Some("abc".into()));
+    c.add_clip(vec![1, 2, 3], "png", None);
+    c.add_clip(vec![4, 5, 6], "png", None);
+    let (text, _) = c.items[0].preview().unwrap();
+    assert!(!xfm_preview::is_image(&text));
+    let (file, source) = c.items[1].preview().unwrap();
+    assert!(xfm_preview::is_image(&file));
+    assert!(
+        matches!(source, xfm_preview::StationSource::Clipboard(bytes) if bytes.as_ref() == [1, 2, 3])
+    );
+    c.select_marquee([0, 2], false);
+    c.remove_selected();
+    assert_eq!(c.items.len(), 1);
+    assert_eq!(c.items[0].path, file.path);
+}
+
+#[test]
+fn station_grid_reflows_without_changing_selected_paths_or_shift_anchor() {
+    use pictures::Layout;
+    let paths = ["a", "b", "c", "d", "e", "f"].map(|s| std::env::temp_dir().join(s));
+    let mut c = Collection::default();
+    c.add(paths.to_vec());
+    let grid = Layout::new(500., false, true, Some(136)).grid;
+    assert_eq!(grid.cols, 3);
+    c.select(grid.index(px(185.), px(45.)), false, false);
+    c.select(grid.index(px(185.), grid.height + px(6.)), true, false);
+    assert_eq!(c.selected.len(), 2);
+    assert!(c.selected.contains(&paths[1]) && c.selected.contains(&paths[4]));
+    let details = Layout::new(500., false, true, None).grid;
+    assert_eq!(details.cols, 1);
+    c.select(details.index(px(185.), details.height * 2.5), false, true);
+    assert_eq!(c.selected.len(), 3);
+    assert!(paths[2..=4].iter().all(|p| c.selected.contains(p)));
+    assert_eq!(Layout::new(20., false, true, Some(192)).grid.cols, 1);
+    assert_eq!(Layout::new(500., false, true, Some(192)).grid.cols, 2);
+    assert_eq!(Layout::new(240., true, false, None).grid.height, theme::ROW);
+}
+
+#[test]
 fn station_marquee_clamps_and_combines_ranges_and_clears_on_blank() {
     let paths = ["a", "b", "c", "d"].map(|s| std::env::temp_dir().join(s));
     let mut c = Collection::default();

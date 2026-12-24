@@ -6,10 +6,8 @@ publish.workspace = true
 
 [dependencies]
 xfm-core.workspace = true
-xfmbook = { path = "../../vendor/xfmbook", features = ["package"] }
 xfm-filesystem.workspace = true
 xfm-platform.workspace = true
-percent-encoding = "=2.3.2"
 base64 = "=0.22.1"
 async-channel = "=2.5.0"
 futures-lite = "=2.7.0"

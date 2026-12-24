@@ -6,7 +6,7 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 [Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122315 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122315) - Manage S3, R2, WebDAV and SFTP files, or open a pair of folders from Home
+[**v2026122509 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122509) - Browse FTP and FTPS folders, identify images in the file tray and organize files with tags
 
 ![XFM Home](docs/screenshots/xfm-2315-home.png)
 
@@ -34,6 +34,8 @@ For the full app, choose the Windows x64 ZIP or macOS ARM64 DMG from [Releases](
 When [reporting a problem](https://github.com/Mr-ByeBye/XFM/issues/new), include your XFM version, operating system and the steps to reproduce it. Remove personal paths from screenshots.
 
 ## Building from source
+
+Windows x64 builds use Visual Studio C++ and CMake to build [libjpeg-turbo](vendor/libjpeg-turbo/README.md). For SIMD support, put NASM on PATH or set NASM to its executable path. FTP and FTPS use the system curl.
 
 Use `cargo build -p xfm --release --locked` with the pinned Rust toolchain and native build tools for your platform. This source tree supports folder search. The disk-wide search engine and its index are private and included only in the release binaries
 

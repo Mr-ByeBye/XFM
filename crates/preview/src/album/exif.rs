@@ -212,7 +212,7 @@ impl<'a> Ifd<'a> {
     }
 }
 
-fn displayed((w, h): (u32, u32), orientation: Orientation) -> (u32, u32) {
+pub(crate) fn displayed((w, h): (u32, u32), orientation: Orientation) -> (u32, u32) {
     match orientation {
         Orientation::Rotate90
         | Orientation::Rotate270

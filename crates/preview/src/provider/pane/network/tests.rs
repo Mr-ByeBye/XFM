@@ -29,6 +29,52 @@ fn common() -> NetworkOptions {
 }
 
 #[test]
+fn jpeg_window_plans_one_local_decode_and_preserves_network_policy() {
+    for local in [true, false] {
+        let mut host = Share::new();
+        if local {
+            host.access = PreviewAccess::Local;
+        }
+        DynamicImage::new_rgb8(400, 200)
+            .write_to(&mut File::create(&host.path).unwrap(), ImageFormat::Jpeg)
+            .unwrap();
+        let host = Arc::new(host);
+        let mut file = crate::provider::tests::entry("jpg");
+        file.path = host.path.clone();
+        file.size = Some(fs::metadata(&host.path).unwrap().len());
+        let provider = Provider::start(host.clone(), Arc::new).unwrap();
+        let rx = provider.request_jpeg(file, 100, move |source| {
+            assert!(local);
+            assert_eq!(source, (400, 200));
+            320
+        });
+        let first = rx.recv_blocking().unwrap();
+        if local {
+            assert!(matches!(
+                first,
+                Output::JpegDraft {
+                    image: None,
+                    source: (400, 200),
+                    edge: 320
+                }
+            ));
+        } else {
+            assert!(matches!(first, Output::NetworkSource));
+        }
+        let Output::Frame { image, source, .. } = rx.recv_blocking().unwrap() else {
+            panic!("expected JPEG frame");
+        };
+        assert_eq!(source, (400, 200));
+        assert_eq!(
+            image.dimensions(),
+            if local { (320, 160) } else { (100, 50) }
+        );
+        assert!(rx.recv_blocking().is_err());
+        assert_eq!(host.opened.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn preparing_media_never_opens_a_share_without_a_click() {
     let share = Arc::new(Share::new());
     let provider = Provider::start(share.clone(), Arc::new).unwrap();
@@ -264,6 +310,61 @@ fn check_picture(request: Receiver<Output<Arc<RgbaImage>>>) {
         request.recv_blocking(),
         Ok(Output::Frame { source: (5, 6), .. })
     ));
+}
+
+#[test]
+fn epub_previews_only_the_declared_cover_in_both_views() {
+    for declared in [false, true] {
+        let share = Arc::new(Share::new());
+        let picture = fs::read(&share.path).unwrap();
+        let property = if declared {
+            r#" properties="cover-image""#
+        } else {
+            ""
+        };
+        let opf = format!(
+            r#"<package><manifest><item href="art.png" media-type="image/png"{property}/></manifest></package>"#
+        );
+        let bytes = futures_lite::future::block_on(async {
+            let mut zip = async_zip::base::write::ZipFileWriter::new(Vec::new());
+            for (path, data) in [
+                (
+                    "META-INF/container.xml",
+                    r#"<container><rootfile full-path="book.opf"/></container>"#.as_bytes(),
+                ),
+                ("book.opf", opf.as_bytes()),
+                ("art.png", picture.as_slice()),
+                ("chapter.xhtml", b"<p>chapter</p>".as_slice()),
+            ] {
+                let item =
+                    async_zip::ZipEntryBuilder::new(path.into(), async_zip::Compression::Deflate);
+                zip.write_entry_whole(item, data).await.unwrap();
+            }
+            zip.close().await.unwrap()
+        });
+        fs::write(&share.path, &bytes).unwrap();
+        let mut entry = crate::provider::tests::entry("epub");
+        entry.path = image_item().path.with_extension("epub");
+        entry.size = Some(bytes.len() as u64);
+        let provider = Provider::start(share.clone(), Arc::new).unwrap();
+        for docked in [true, false] {
+            let rx = if docked {
+                provider.request_pane_with(entry.clone(), 1024, pane(common()))
+            } else {
+                provider.request(entry.clone(), 1024, None, false)
+            };
+            if declared {
+                check_picture(rx);
+            } else {
+                assert!(matches!(rx.recv_blocking(), Ok(Output::NetworkSource)));
+                assert!(
+                    matches!(rx.recv_blocking(), Ok(Output::Info(None, msg)) if msg == tr("未找到可用的 EPUB 封面"))
+                );
+                assert!(rx.recv_blocking().is_err());
+            }
+        }
+        assert_eq!(share.opened.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]

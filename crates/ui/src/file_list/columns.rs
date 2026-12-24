@@ -340,29 +340,24 @@ impl Layout {
                     .flex()
                     .child(sort_cell)
                     .child(
-                        Workspace::resize_handle(
-                            ResizeDrag::Column {
-                                pane: id,
-                                key,
-                                width,
-                            },
-                            ("column-divider", key as usize),
-                            if at_edge {
-                                p.border.opacity(0.)
-                            } else {
-                                p.border
-                            },
-                            cx,
-                        )
-                        .absolute()
-                        .top_0()
-                        .right(inset)
-                        .when(show_tips, |d| {
-                            d.tooltip(|w, cx| {
-                                Tooltip::new(xfm_core::tr("拖动调整列宽, 双击适应可见内容"))
-                                    .build(w, cx)
-                            })
-                        }),
+                        workspace
+                            .resize_handle(
+                                ResizeDrag::Column {
+                                    pane: id,
+                                    key,
+                                    width,
+                                },
+                                ("column-divider", key as usize),
+                                if at_edge {
+                                    p.border.opacity(0.)
+                                } else {
+                                    p.border
+                                },
+                                cx,
+                            )
+                            .absolute()
+                            .top_0()
+                            .right(inset),
                     ),
             );
         }

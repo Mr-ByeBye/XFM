@@ -3,7 +3,8 @@ use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
     Dxgi::Common::*,
@@ -21,6 +22,7 @@ struct DirectXAtlasState {
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
+    large_images: bool,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
 }
 
@@ -40,8 +42,19 @@ impl DirectXAtlas {
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
+            large_images: false,
             tiles_by_key: Default::default(),
         }))
+    }
+
+    pub(crate) fn release_large_images(&self) -> bool {
+        let mut state = self.0.lock();
+        if !state.large_images {
+            return false;
+        }
+        state.polychrome_textures = Default::default();
+        state.tiles_by_key.clear();
+        true
     }
 
     pub(crate) fn get_texture_view(
@@ -64,6 +77,7 @@ impl DirectXAtlas {
         lock.monochrome_textures = AtlasTextureList::default();
         lock.polychrome_textures = AtlasTextureList::default();
         lock.tiles_by_key.clear();
+        lock.large_images = false;
     }
 }
 
@@ -85,8 +99,12 @@ impl PlatformAtlas for DirectXAtlas {
             let tile = lock
                 .allocate(size, key.texture_kind())
                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+            let large = matches!(key, AtlasKey::Image(_)) && bytes.len() >= 1024 * 1024;
+            lock.large_images |= large;
             let texture = lock.texture(tile.texture_id);
-            texture.upload(&lock.device_context, tile.bounds, &bytes);
+            if !large || !lock.upload_strips(texture, tile.bounds, &bytes) {
+                texture.upload(&lock.device_context, tile.bounds, &bytes);
+            }
             lock.tiles_by_key.insert(key.clone(), tile.clone());
             Ok(Some(tile))
         }
@@ -121,6 +139,91 @@ impl PlatformAtlas for DirectXAtlas {
 }
 
 impl DirectXAtlasState {
+    // 整帧 UpdateSubresource 可能让驱动在窗口退出后仍保留大块上传内存
+    // 使用同一个不超过 4 MiB 的中转纹理, 保留原始尺寸, 颜色格式和采样路径
+    fn upload_strips(
+        &self,
+        target: &DirectXAtlasTexture,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+    ) -> bool {
+        let width = bounds.size.width.0 as u32;
+        let height = bounds.size.height.0 as u32;
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || bytes.len() != (width * height * 4) as usize
+        {
+            return false;
+        }
+        let stride = width as usize * 4;
+        let rows = (4 * 1024 * 1024 / stride).min(height as usize);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: rows as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        // 渲染线程独占中转纹理. Map 等待上一条复制完成, 按驱动实际行距写入, 每次成功后配对 Unmap
+        unsafe {
+            let mut staging = None;
+            if self
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(staging) = staging else { return false };
+            for (i, strip) in bytes.chunks(stride * rows).enumerate() {
+                let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .device_context
+                    .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut dest))
+                    .is_err()
+                {
+                    return false;
+                }
+                if dest.pData.is_null() || (dest.RowPitch as usize) < stride {
+                    self.device_context.Unmap(&staging, 0);
+                    return false;
+                }
+                for (y, row) in strip.chunks_exact(stride).enumerate() {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        dest.pData.cast::<u8>().add(y * dest.RowPitch as usize),
+                        stride,
+                    );
+                }
+                self.device_context.Unmap(&staging, 0);
+                let source = D3D11_BOX {
+                    right: width,
+                    bottom: (strip.len() / stride) as u32,
+                    back: 1,
+                    ..Default::default()
+                };
+                self.device_context.CopySubresourceRegion(
+                    &target.texture,
+                    0,
+                    bounds.left().0 as u32,
+                    bounds.top().0 as u32 + (i * rows) as u32,
+                    0,
+                    &staging,
+                    0,
+                    Some(&source),
+                );
+            }
+        }
+        true
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,

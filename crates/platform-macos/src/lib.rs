@@ -147,8 +147,13 @@ impl Platform for Mac {
         let parent = unsafe { view.cast::<NSView>().as_ref() };
         preview::embed(parent, path, footer)
     }
-    fn mac_quick_look(&self, path: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
-        preview::quick_look(path, cancelled)
+    fn mac_quick_look(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+        started: &dyn Fn(),
+    ) -> io::Result<()> {
+        preview::quick_look(path, cancelled, started)
     }
 
     fn volume_space(&self, root: &Path) -> Option<xfm_platform::VolumeSpace> {
@@ -394,6 +399,9 @@ impl Platform for Mac {
     }
     fn mac_finder_tags(&self, path: &Path) -> Option<(Vec<String>, Option<u32>)> {
         finder::tags(path)
+    }
+    fn double_click_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval())
     }
     fn mac_drop_modifiers(&self) -> Option<(bool, bool)> {
         use objc2_app_kit::{NSEvent, NSEventModifierFlags as Flags};

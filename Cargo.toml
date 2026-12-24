@@ -3,7 +3,6 @@ members = [
     "crates/app",
     "crates/ui",
     "crates/preview",
-    "vendor/xfmbook",
     "crates/core",
     "crates/copy-engine",
     "crates/filesystem",
@@ -12,12 +11,12 @@ members = [
     "crates/platform-windows",
 ]
 default-members = ["crates/app"]
-exclude = ["vendor/vuio-media-info", "vendor/gpui-component", "vendor/gpui", "vendor/proc-macro-error2"]
+exclude = ["vendor/xfmbook", "vendor/vuio-media-info", "vendor/gpui-component", "vendor/gpui", "vendor/proc-macro-error2"]
 resolver = "3"
 
 [workspace.package]
 # 发布号 vYYYYMMDDNN, Cargo 使用 年.月日.当日序号
-version = "2026.1224.17"
+version = "2026.1225.9"
 edition = "2024"
 publish = false
 
@@ -50,7 +49,4 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package.gpui-component]
-opt-level = "s"
-
-[profile.release.package.xfmbook]
 opt-level = "s"

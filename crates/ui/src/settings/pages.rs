@@ -543,6 +543,10 @@ impl Settings {
                 Switch::new("direct-folder").small().checked(main.desktop.direct_folder)
                 .on_click(cx.listener(|this,v,w,cx| this.apply(Change::DirectFolder(*v), w,cx)))))
             .child(divider(p))
+            .child(setting_row(tr("慢速双击重命名"),tr("单选文件或文件夹后, 稍等再单击名称, 双击仍然打开"),p,
+                Switch::new("click-rename").small().checked(main.desktop.click_rename)
+                .on_click(cx.listener(|this,v,w,cx| this.apply(Change::ClickRename(*v), w,cx)))))
+            .child(divider(p))
             .child(setting_row(
                     xfm_core::tr("重命名时分开编辑扩展名"),
                     xfm_core::tr("关闭后, 按 F2 可直接编辑完整文件名"),

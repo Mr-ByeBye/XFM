@@ -95,10 +95,27 @@ enum Service {
     S3,
     WebDav,
     Sftp,
+    Ftp,
     Share,
 }
 impl Service {
-    const ALL: [Self; 5] = [Self::Local, Self::WebDav, Self::Sftp, Self::Share, Self::S3];
+    const ALL: [Self; 6] = [
+        Self::Local,
+        Self::WebDav,
+        Self::Sftp,
+        Self::Ftp,
+        Self::Share,
+        Self::S3,
+    ];
+    fn files(profile: &BucketProfile) -> Self {
+        if profile.ftp.is_some() {
+            Self::Ftp
+        } else if profile.bucket == "SFTP" {
+            Self::Sftp
+        } else {
+            Self::WebDav
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::Local => tr("关联云盘目录"),
@@ -106,6 +123,7 @@ impl Service {
             Self::S3 => tr("S3 兼容"),
             Self::WebDav => "WebDAV",
             Self::Sftp => "SFTP",
+            Self::Ftp => "FTP / FTPS",
             Self::Share => "SMB / NAS",
         }
     }
@@ -114,7 +132,7 @@ impl Service {
             Self::Local => ("cloud", p.accent),
             Self::R2 => ("cloud", p.archive),
             Self::S3 | Self::Sftp => ("cloud", p.code),
-            Self::WebDav => ("cloud", p.image),
+            Self::WebDav | Self::Ftp => ("cloud", p.image),
             Self::Share => ("disk", p.muted),
         }
     }
@@ -135,6 +153,7 @@ impl Service {
             ),
             Self::WebDav => ws.remote_form(id, "https://", w, cx),
             Self::Sftp => ws.remote_form(id, "sftp://", w, cx),
+            Self::Ftp => ws.remote_form(id, "ftps://", w, cx),
             Self::Local => ws.edit_cloud(None, w, cx),
             Self::Share => ws.share_dialog(id, w, cx),
         }
@@ -318,8 +337,8 @@ impl Workspace {
                 .child(self.storage_layout_menu(id, cx)),
         );
         if !collapsed {
-            let cols = if width >= 780. {
-                5
+            let cols = if width >= 900. {
+                6
             } else if width >= 470. {
                 3
             } else if width >= 290. {
@@ -332,7 +351,7 @@ impl Workspace {
                     div()
                         .flex()
                         .flex_none()
-                        .max_w(px(835.))
+                        .max_w(px(1000.))
                         .gap_2()
                         .mb_1()
                         .children(group.iter().copied().map(|s| {
@@ -466,11 +485,7 @@ impl Workspace {
                     let profile = bucket.connection.login_profile();
                     if bucket.connection.is_files() && !profiles.iter().any(|p| p.id == profile.id)
                     {
-                        let service = if profile.bucket == "SFTP" {
-                            Service::Sftp
-                        } else {
-                            Service::WebDav
-                        };
+                        let service = Service::files(profile);
                         active.push((
                             pane,
                             tab.id,
@@ -542,11 +557,7 @@ impl Workspace {
             }
             for (i, profile) in profiles.iter().take(32).enumerate() {
                 let service = if profile.file_service {
-                    if profile.bucket == "SFTP" {
-                        Service::Sftp
-                    } else {
-                        Service::WebDav
-                    }
+                    Service::files(profile)
                 } else if profile.r2 {
                     Service::R2
                 } else {
@@ -559,7 +570,7 @@ impl Workspace {
                 let context = owner.clone();
                 let right = item.clone();
                 let caption = if profile.file_service {
-                    service.label().to_string()
+                    profile.bucket.clone()
                 } else if item.bucket.is_empty() {
                     format!("{}   /   {}", service.label(), item.endpoint)
                 } else {
@@ -688,6 +699,7 @@ fn remote_services_use_cloud_and_mounted_shares_keep_disk() {
         Service::S3,
         Service::WebDav,
         Service::Sftp,
+        Service::Ftp,
     ] {
         assert_eq!(service.symbol(p).0, "cloud");
     }

@@ -6,6 +6,7 @@ use xfm_preview::{MacRenderer, mac_renderer};
 struct Request {
     path: PathBuf,
     result: async_channel::Sender<io::Result<bool>>,
+    started: Option<async_channel::Sender<()>>,
 }
 
 // 每个工作区最多一个系统预览线程和一个待处理请求.取消时关闭接收端,
@@ -55,14 +56,23 @@ impl QuickLook {
         std::thread::Builder::new()
             .name("xfm-quick-look".into())
             .spawn(move || {
-                while let Ok(Request { path, result }) = requests.recv_blocking() {
+                while let Ok(Request {
+                    path,
+                    result,
+                    started,
+                }) = requests.recv_blocking()
+                {
                     if result.is_closed() {
                         continue;
                     }
                     let outcome = if platform.preview_summary_access(&path) == PreviewAccess::Local
                     {
                         platform
-                            .mac_quick_look(&path, &|| result.is_closed())
+                            .mac_quick_look(&path, &|| result.is_closed(), &|| {
+                                if let Some(started) = &started {
+                                    let _ = started.try_send(());
+                                }
+                            })
                             .map(|_| true)
                     } else {
                         Ok(false)
@@ -133,9 +143,12 @@ impl Workspace {
             return false;
         }
         let (result, rx) = async_channel::bounded(1);
+        // 系统预览结束时才返回结果, 从窗格弹出时需要单独确认进程已启动
+        let (started, opening) = pop.map(|_| async_channel::bounded(1)).unzip();
         let job = Request {
             path: file.path.clone(),
             result,
+            started,
         };
         if let Err(error) = self.quick_look.enqueue(self.browser.platform.clone(), job) {
             eprintln!("Quick Look queue: {:?}", error.kind());
@@ -145,6 +158,23 @@ impl Workspace {
         let from = origin.clone();
         let position = pop.cloned();
         let task = cx.spawn(async move |weak, cx| {
+            let mut popping = position.is_some();
+            if let Some(opening) = opening
+                && opening.recv().await.is_ok()
+            {
+                popping = false;
+                let _ = parent.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if !this.privacy.active()
+                            && this.pane_preview_item(cx).is_some_and(|item| {
+                                same_file(&item.entry, &entry) && item.origin.same_source(&from)
+                            })
+                        {
+                            this.finish_pop_preview(window, cx);
+                        }
+                    });
+                });
+            }
             let result = rx.recv().await;
             let _ = parent.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -189,7 +219,7 @@ impl Workspace {
                     if !pane.list_focus.is_focused(window) {
                         return;
                     }
-                    this.open_xfm_preview(entry, from, position, window, cx);
+                    this.open_xfm_preview(entry, from, position, popping, window, cx);
                 });
             });
         });

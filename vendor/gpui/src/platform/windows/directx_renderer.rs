@@ -173,6 +173,20 @@ impl DirectXRenderer {
         })
     }
 
+    pub(crate) fn release_large_images(&self) -> Option<IDXGIDevice3> {
+        if !self.atlas.release_large_images() {
+            return None;
+        }
+        // 销毁窗口时在渲染线程解除两处纹理绑定, 不重置其他窗口共享的设备状态
+        unsafe {
+            let context = &self.devices.device_context;
+            context.VSSetShaderResources(0, Some(&[None]));
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.Flush();
+        }
+        self.devices.device.cast().ok()
+    }
+
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
     }

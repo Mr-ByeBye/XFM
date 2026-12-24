@@ -537,7 +537,7 @@ impl Workspace {
         for (index, size) in widths.into_iter().enumerate() {
             edge += px(size);
             handles = handles.child(
-                Self::resize_handle(
+                self.resize_handle(
                     ResizeDrag::BrowserColumn {
                         pane: id,
                         index,

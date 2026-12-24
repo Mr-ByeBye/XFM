@@ -10,6 +10,10 @@ pub fn is_bin(path: &Path) -> bool {
     path.as_os_str() == RECYCLE_BIN
 }
 pub const DASHBOARD: &str = "<首页>";
+pub const STATION: &str = "<文件驿站>";
+pub fn is_station(path: &Path) -> bool {
+    path.as_os_str() == STATION
+}
 pub fn is_dashboard(path: &Path) -> bool {
     path.as_os_str() == DASHBOARD
 }
@@ -19,7 +23,13 @@ pub fn is_network(path: &Path) -> bool {
 }
 
 pub fn is_virtual_location(path: &Path) -> bool {
-    is_computer(path) || is_bin(path) || is_network(path) || is_dashboard(path)
+    is_computer(path) || is_bin(path) || is_network(path) || is_dashboard(path) || is_station(path)
+}
+
+#[test]
+fn station_is_a_virtual_location_not_a_child_path() {
+    assert!(is_virtual_location(Path::new(STATION)));
+    assert!(!is_virtual_location(&Path::new("files").join(STATION)));
 }
 
 pub fn is_computer(path: &Path) -> bool {

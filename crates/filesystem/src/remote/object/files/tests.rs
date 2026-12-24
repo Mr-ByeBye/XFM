@@ -1,4 +1,49 @@
 use super::*;
+
+#[test]
+fn ftp_saved_profiles_bind_tls_and_data_mode_without_persisting_login() {
+    use xfm_core::{FtpOptions, FtpSecurity};
+    let location = Location::ftp(
+        "ftps://localhost",
+        "test-user",
+        "test-secret".into(),
+        FtpOptions::default(),
+    )
+    .unwrap();
+    let connection = Connection::named_files(location, "test", true).unwrap();
+    let profile = connection.profile();
+    assert_eq!(profile.endpoint, "ftps://localhost/");
+    let json = serde_json::to_string(profile).unwrap();
+    assert!(!json.contains("test-user") && !json.contains("test-secret"));
+    let restored = Connection::restore_files(
+        serde_json::from_str(&json).unwrap(),
+        "test-user",
+        "test-secret".into(),
+    )
+    .unwrap();
+    assert_eq!(restored.profile(), profile);
+    for option in [
+        FtpOptions {
+            security: FtpSecurity::Plain,
+            active: false,
+        },
+        FtpOptions {
+            security: FtpSecurity::ImplicitTls,
+            active: false,
+        },
+        FtpOptions {
+            active: true,
+            ..Default::default()
+        },
+    ] {
+        let mut changed = profile.clone();
+        changed.ftp = Some(option);
+        assert_ne!(target(profile), target(&changed));
+    }
+    let mut unsafe_profile = profile.clone();
+    unsafe_profile.read_only = false;
+    assert!(Connection::restore_files(unsafe_profile, "test-user", "test-secret".into()).is_err());
+}
 use batch::{Meter, Plan};
 use std::{
     io::{BufRead, BufReader, Read},

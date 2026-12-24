@@ -92,7 +92,7 @@ impl<W: Write, R: Read> Session for Ssh<'_, W, R> {
         key: &str,
         tag: &str,
         size: u64,
-        mut out: &mut dyn Write,
+        mut out: &mut (dyn Write + Send),
         p: &Progress,
     ) -> io::Result<()> {
         let path = self.verify(key, tag, p)?;

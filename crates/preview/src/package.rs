@@ -141,7 +141,7 @@ fn target(base: &str, path: &str) -> Option<String> {
     }
     internal(base, path)
 }
-pub(crate) fn internal(base: &str, path: &str) -> Option<String> {
+fn internal(base: &str, path: &str) -> Option<String> {
     if path.len() > 1024 || path.contains(['\\', ':', '#', '?', '%']) {
         return None;
     }
@@ -435,9 +435,9 @@ pub fn parse(ext: &str, bytes: Vec<u8>, cancel: impl Fn() -> bool) -> Option<Doc
 mod office_tests;
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    pub(crate) fn make(entries: &[(&str, &str)]) -> Vec<u8> {
+    pub(super) fn make(entries: &[(&str, &str)]) -> Vec<u8> {
         block_on(async {
             let mut zip = async_zip::base::write::ZipFileWriter::new(Vec::new());
             for &(name, data) in entries {

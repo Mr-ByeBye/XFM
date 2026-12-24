@@ -461,6 +461,7 @@ fn older_sessions_get_default_preferences_and_new_choices_round_trip() {
     });
     session.panes[0].collapsed_groups.insert("开发".into());
     session.file_marks.push(xfm_core::FileMark {
+        tags: vec!["work".into(), "review".into()],
         path: root.path().join("项目"),
         pinned: true,
         color: xfm_core::TabColor::Red,

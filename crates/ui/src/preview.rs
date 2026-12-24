@@ -8,8 +8,6 @@ mod copy_menu;
 #[cfg(windows)]
 mod device;
 mod document;
-pub(crate) struct ReadingRoot(pub Option<std::path::PathBuf>);
-impl gpui::Global for ReadingRoot {}
 mod gallery;
 mod loading;
 mod media;
@@ -75,6 +73,30 @@ pub(crate) fn same_file(a: &Entry, b: &Entry) -> bool {
 
 fn picture_edge(area: gpui::Size<Pixels>, scale: f32) -> u32 {
     ((f32::from(area.width.max(area.height)) * scale) as u32).clamp(1024, 2048)
+}
+
+fn detail_edge(source: Option<(u32, u32)>, physical_scale: f32, zoomed: bool) -> u32 {
+    // 适应窗口只需覆盖实际显示的物理像素. 分档避免每次拖动窗口都重新解码
+    // 主动放大时仍一次取得原有的最高精度, 避免每个滚轮刻度都触发解码
+    match source {
+        Some((w, h)) if !zoomed && physical_scale.is_finite() && physical_scale > 0. => {
+            let edge = (w.max(h) as f32 * physical_scale)
+                .ceil()
+                .clamp(1024., 4096.) as u32;
+            edge.next_multiple_of(256)
+        }
+        _ => 4096,
+    }
+}
+
+#[test]
+fn fit_decode_covers_pixels_and_manual_zoom_keeps_full_detail() {
+    let src = Some((6000, 4000));
+    assert_eq!(detail_edge(src, 2674. / 6000., false), 2816);
+    assert_eq!(detail_edge(Some((4000, 6000)), 0.5, false), 3072);
+    assert_eq!(detail_edge(src, 0.3, true), 4096);
+    assert_eq!(detail_edge(src, 1., false), 4096);
+    assert_eq!(detail_edge(None, 0., false), 4096);
 }
 
 #[derive(Clone)]
@@ -301,7 +323,7 @@ impl Workspace {
                 if !pane_mode {
                     self.preview_entry(entry, origin, None, window, cx);
                 } else if !matches!(
-                    self.accept_preview(origin, entry, Bookmark::default(), false, window, cx),
+                    self.accept_preview(origin, entry, None, false, window, cx),
                     DockResult::Done
                 ) {
                     self.shell_menu_feedback(xfm_core::tr("无法停靠此项目"), cx);
@@ -419,16 +441,11 @@ impl Workspace {
                 window.window_handle(),
                 cx,
             ) {
-                if pop.is_some()
-                    && self.toolbar_settings.preview_pane.visible
-                    && !self.keep_locked_preview()
-                {
-                    self.toggle_preview_pane(window, cx);
-                }
                 return;
             }
         }
-        self.open_xfm_preview(entry, origin, pop, window, cx);
+        let popping = pop.is_some();
+        self.open_xfm_preview(entry, origin, pop, popping, window, cx);
     }
 
     fn zip_conflicts(&self, entry: &Entry, cx: &mut Context<Self>) -> bool {
@@ -461,7 +478,7 @@ impl Workspace {
                 return;
             }
             self.close_preview(cx);
-            self.open_xfm_preview(entry, origin, None, w, cx);
+            self.open_xfm_preview(entry, origin, None, false, w, cx);
         } else {
             self.shell_menu_feedback(xfm_core::tr("请选择一个 ZIP 文件"), cx)
         }
@@ -470,15 +487,14 @@ impl Workspace {
         &mut self,
         entry: Entry,
         origin: Origin,
-        pop: Option<Bookmark>,
+        position: Option<Bookmark>,
+        popping: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let parent = window.window_handle();
         let owner = cx.weak_entity();
-        let fullscreen = pop.as_ref().is_some_and(|p| p.return_book.is_some());
-        let popping = pop.is_some() && !fullscreen;
-        let resume = pop
+        let resume = position
             .or_else(|| {
                 self.pane_preview_item(cx)
                     .filter(|view| {
@@ -532,17 +548,12 @@ impl Workspace {
             if main.read(cx).privacy.active() {
                 return;
             }
-            let bounds = initial.unwrap_or_else(|| bounds(layout, saved, cx));
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some(preview_title(&entry).into()),
                     ..Default::default()
                 }),
-                window_bounds: Some(if fullscreen {
-                    WindowBounds::Fullscreen(bounds.get_bounds())
-                } else {
-                    bounds
-                }),
+                window_bounds: Some(initial.unwrap_or_else(|| bounds(layout, saved, cx))),
                 window_min_size: Some(size(px(400.), px(136.))),
                 ..Default::default()
             };
@@ -599,23 +610,6 @@ impl Workspace {
                         preview.device.source = resume.device.clone();
                     }
                     preview.resume = resume;
-                    if let Some((pane, serial)) = preview.resume.return_book.take() {
-                        preview.fullscreen_book = true;
-                        cx.on_release(move |v, cx| {
-                            let (Some(s), Some(r)) = (&v.reading, &v.reader) else {
-                                return;
-                            };
-                            let progress = s.snapshot(r);
-                            cx.defer(move |cx| {
-                                let _ = pane.update(cx, |p, cx| {
-                                    if p.serial == serial && p.pane.is_some() {
-                                        p.resume_reading(progress, cx);
-                                    }
-                                });
-                            });
-                        })
-                        .detach();
-                    }
                     preview._window_observers = Some((settings, resize));
                     preview
                 });
@@ -636,12 +630,7 @@ impl Workspace {
             });
             if child.is_ok() && popping {
                 let _ = parent.update(cx, |_, win, cx| {
-                    main.update(cx, |this, cx| {
-                        if this.toolbar_settings.preview_pane.visible && !this.keep_locked_preview()
-                        {
-                            this.toggle_preview_pane(win, cx);
-                        }
-                    });
+                    main.update(cx, |this, cx| this.finish_pop_preview(win, cx));
                 });
             }
             main.update(cx, |this, cx| match child {
@@ -686,8 +675,6 @@ pub(crate) struct Preview {
     #[cfg(windows)]
     zip_drop: Option<std::rc::Rc<std::cell::Cell<Option<u64>>>>,
     archive: Option<xfm_preview::archive::Archive>,
-    fullscreen_book: bool,
-    reading: Option<document::reading::State>,
     reader: Option<document::Reader>,
     table: Option<table::Table>,
     #[cfg(target_os = "macos")]
@@ -697,6 +684,8 @@ pub(crate) struct Preview {
     provider: Option<Provider<Arc<RenderImage>>>,
     task: Option<Task<()>>,
     image: Option<Arc<RenderImage>>,
+    // 内嵌缩略图仅供显示, 不能参与复制, 交接或替代高清帧
+    draft: Option<Arc<RenderImage>>,
     source: Option<(u32, u32)>,
     reason: &'static str,
     zoom: Option<f32>,
@@ -776,8 +765,6 @@ impl Preview {
             #[cfg(windows)]
             zip_drop: None,
             archive: None,
-            fullscreen_book: false,
-            reading: None,
             reader: None,
             table: None,
             #[cfg(target_os = "macos")]
@@ -786,11 +773,10 @@ impl Preview {
             native_failed: false,
             #[cfg(windows)]
             device: device::State::new(platform.clone()),
-            provider: Provider::start(platform, render).ok().map(|p| {
-                p.with_reading_root(cx.try_global::<ReadingRoot>().and_then(|r| r.0.clone()))
-            }),
+            provider: Provider::start(platform, render).ok(),
             task: None,
             image: None,
+            draft: None,
             source: None,
             reason: xfm_core::tr("正在加载"),
             zoom: None,
@@ -827,7 +813,7 @@ impl Preview {
     }
 
     fn save_bounds(&self, window: &Window, cx: &mut Context<Self>) {
-        if self.fullscreen_book || window.is_fullscreen() {
+        if window.is_fullscreen() {
             return;
         }
         let b = window.window_bounds().get_bounds();
@@ -866,7 +852,7 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.fullscreen_book || self.guard_zip(window, cx) {
+        if self.guard_zip(window, cx) {
             return;
         }
         self.clear_wall(window);
@@ -926,6 +912,9 @@ impl Preview {
         }
     }
     fn clear(&mut self, window: &mut Window) {
+        if let Some(draft) = self.draft.take() {
+            let _ = window.drop_image(draft);
+        }
         if let Some(doc) = self.pdf.take() {
             doc.release(window);
         }
@@ -1007,7 +996,6 @@ impl Preview {
         self.notice = None;
         self.clear(window);
         self.source = None;
-        self.reading = None;
         self.reader = None;
         self.table = None;
         self.zip_editor = None;
@@ -1058,7 +1046,11 @@ impl Preview {
         };
         let area = self.stage_bounds(window).size;
         self.edge = if high {
-            4096
+            detail_edge(
+                self.source,
+                self.scale(window) * window.scale_factor(),
+                self.zoom.is_some(),
+            )
         } else {
             picture_edge(area, window.scale_factor())
         };
@@ -1165,6 +1157,21 @@ impl Preview {
             } else {
                 provider.request_icon(self.entry.clone(), self.edge, false, self.icon_size)
             }
+        } else if cfg!(windows)
+            && !high
+            && station.is_none()
+            && self
+                .entry
+                .extension
+                .as_deref()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    ["jpg", "jpeg", "jpe"]
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                })
+        {
+            provider.request_jpeg(self.entry.clone(), self.edge, self.jpeg_fit(window, cx))
         } else {
             provider.request(self.entry.clone(), self.edge, station, show_hidden)
         };
@@ -1177,6 +1184,24 @@ impl Preview {
                         return None;
                     }
                     let delay = match output {
+                        Output::JpegDraft {
+                            image,
+                            source,
+                            edge,
+                        } => {
+                            this.edge = edge;
+                            if let Some(image) = image {
+                                this.clear(win);
+                                this.forget_picture(win);
+                                this.source = Some(source);
+                                this.draft = Some(image);
+                                this.restore_picture();
+                                this.fit_first_picture(win, cx);
+                                cx.notify();
+                            }
+                            // 没有终帧仍须响应超时, 取消和文件变更
+                            return Some(std::time::Duration::ZERO);
+                        }
                         Output::Album(album, tree) => {
                             this.summary = tree.map(|value| this.folders.reset(value, show_hidden));
                             this.network.remote = album.remote;
@@ -1332,11 +1357,6 @@ impl Preview {
                             }
                             std::time::Duration::ZERO
                         }
-                        Output::Reading(opened) => {
-                            this.start_reading(*opened, cx);
-                            this.reason = "";
-                            std::time::Duration::ZERO
-                        }
                         Output::Document(doc) => {
                             let mut reader = document::Reader::new(doc);
                             reader.restore(this.resume.text);
@@ -1386,7 +1406,7 @@ impl Preview {
                             source,
                             delay,
                         } => {
-                            let first = this.source.is_none();
+                            let first = this.source.is_none() || this.draft.is_some();
                             this.clear(win);
                             this.source = Some(source);
                             this.image = Some(image);
@@ -1467,16 +1487,6 @@ impl Preview {
         }
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fullscreen_book
-            && matches!(event.keystroke.key.as_str(), "escape" | "f11")
-            && event.keystroke.modifiers == Default::default()
-        {
-            if !event.is_held {
-                window.remove_window()
-            }
-            cx.stop_propagation();
-            return;
-        }
         if self.zip_key(event, window, cx) {
             return;
         }
@@ -1744,13 +1754,6 @@ impl Render for Preview {
                     stage = stage.child(table.view(p, h, cx));
                 }
             }
-        } else if let (Some(reading), Some(reader)) = (&self.reading, &self.reader) {
-            info = format!(
-                "{}  {}",
-                reading.book_title(),
-                self.entry.size.map(format_size).unwrap_or_default()
-            );
-            stage = stage.child(reading.view(reader, p, self.stage_bounds(window).size.width, cx));
         } else if let Some(r) = &self.reader {
             if self.table.is_some() {
                 labels.push("表格");
@@ -2068,11 +2071,7 @@ impl Render for Preview {
             .when(self.icon_sizes.len() > 1, |d| {
                 d.child(self.icon_strip(p, cx))
             })
-            .when(
-                !self.fullscreen_book
-                    && (self.reading.is_none() || !window.is_fullscreen() || embedded),
-                |d| d.child(bar),
-            )
+            .child(bar)
             .when(self.dock_confirm, |d| d.child(self.dock_message(p, cx)))
             .children(self.zip_prompt(p, cx))
             .into_any_element()

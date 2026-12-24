@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 use xfm_core::{FileMark, TabColor};
+mod tags;
 
 pub(crate) const COLORS: [(TabColor, &str); 7] = [
     (TabColor::Blue, "蓝色"),
@@ -20,8 +21,9 @@ pub(crate) const COLORS: [(TabColor, &str); 7] = [
     (TabColor::Pink, "粉色"),
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Mark {
+    pub tags: Arc<[String]>,
     pub pinned: bool,
     pub color: TabColor,
 }
@@ -93,6 +95,7 @@ impl Marks {
                 Mark {
                     pinned: entry.pinned,
                     color: entry.color,
+                    tags: entry.tags.into(),
                 },
             );
         }
@@ -105,11 +108,12 @@ impl Marks {
                 path: path.clone(),
                 pinned: m.pinned,
                 color: m.color,
+                tags: m.tags.to_vec(),
             })
             .collect()
     }
     pub fn get(&self, path: &Path) -> Mark {
-        self.items.get(path).copied().unwrap_or_default()
+        self.items.get(path).cloned().unwrap_or_default()
     }
     pub fn all_pinned(&self, paths: &[PathBuf]) -> bool {
         !paths.is_empty() && paths.iter().all(|path| self.pins.manual.contains(path))
@@ -161,7 +165,7 @@ impl Marks {
         let updates: Vec<_> = self
             .items
             .iter()
-            .filter_map(|(path, &mark)| {
+            .filter_map(|(path, mark)| {
                 let (prefix, target) = path
                     .ancestors()
                     .find_map(|p| changes.get(p).map(|target| (p, target)))?;
@@ -173,7 +177,7 @@ impl Marks {
                         to.join(suffix)
                     }
                 });
-                Some((path.clone(), next, mark))
+                Some((path.clone(), next, mark.clone()))
             })
             .collect();
         for (old, _, _) in &updates {
@@ -247,8 +251,13 @@ impl Workspace {
     pub(crate) fn toggle_pin(&mut self, paths: &[PathBuf], w: &Window, cx: &mut Context<Self>) {
         let pinned = !self.marks.all_pinned(paths);
         for path in paths {
-            let color = self.marks.get(path).color;
-            self.marks.set(path.clone(), Mark { pinned, color });
+            self.marks.set(
+                path.clone(),
+                Mark {
+                    pinned,
+                    ..self.marks.get(path)
+                },
+            );
         }
         self.reorder_marks(cx);
         self.remember(w);
@@ -360,12 +369,11 @@ impl Workspace {
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 for path in targets.iter() {
-                                    let pinned = this.marks.get(path).pinned;
                                     this.marks.set(
                                         path.clone(),
                                         Mark {
-                                            pinned,
                                             color: value,
+                                            ..this.marks.get(path)
                                         },
                                     );
                                 }
@@ -376,9 +384,20 @@ impl Workspace {
                         }),
                 );
             }
-            drag.place(d, w, header, px(408.), px(196.))
+            let weak = owner.clone();
+            let targets = paths.clone();
+            drag.place(d, w, header, px(408.), px(234.))
                 .child(div().truncate().text_color(p.muted).child(title.clone()))
                 .child(choices)
+                .child(
+                    gpui_component::button::Button::new("edit-tags")
+                        .label(xfm_core::tr("管理文件标签"))
+                        .on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let _ =
+                                weak.update(cx, |this, cx| this.edit_tags(targets.clone(), w, cx));
+                        }),
+                )
         });
     }
 }
@@ -557,6 +576,7 @@ mod tests {
             Mark {
                 pinned: true,
                 color: TabColor::Blue,
+                tags: vec!["test".into()].into(),
             },
         );
         marks.set(
@@ -564,6 +584,7 @@ mod tests {
             Mark {
                 pinned: false,
                 color: TabColor::Green,
+                ..Default::default()
             },
         );
         marks.set(
@@ -571,6 +592,7 @@ mod tests {
             Mark {
                 pinned: true,
                 color: TabColor::Default,
+                ..Default::default()
             },
         );
         marks.apply(&BTreeMap::from([
@@ -580,6 +602,13 @@ mod tests {
         ]));
         assert_eq!(marks.get(Path::new("a/file")).color, TabColor::Green);
         assert_eq!(marks.get(Path::new("b/file")).color, TabColor::Blue);
+        assert_eq!(
+            Marks::from_saved(marks.saved())
+                .get(Path::new("b/file"))
+                .tags
+                .as_ref(),
+            ["test"]
+        );
         assert!(marks.all_pinned(&["b/file".into()]));
         assert_eq!(marks.pins.manual.len(), 1);
         assert_eq!(marks.saved().len(), 2);

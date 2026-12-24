@@ -6,7 +6,7 @@
 
 [官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122315 - 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122315) - 管理 S3, R2, WebDAV 和 SFTP 文件, 在自定义首页一键打开双栏目录组合
+[**v2026122509 - 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122509) - 浏览 FTP 和 FTPS 目录, 在文件驿站查看缩略图, 用标签整理文件
 
 ![XFM Home](docs/screenshots/xfm-2315-home.png)
 
@@ -32,6 +32,8 @@ Windows 版解压到可写目录后运行 `XFM.exe`. Mac 版打开 DMG, 将 XFM 
 [反馈问题](https://github.com/Mr-ByeBye/XFM/issues/new)时请注明 XFM 版本, 操作系统和复现步骤. 截图前请遮挡个人路径.
 
 ## 从源码构建
+
+Windows x64 使用 Visual Studio C++ 和 CMake 构建 [libjpeg-turbo](vendor/libjpeg-turbo/README.md). 将 NASM 加入 PATH 或将 NASM 环境变量指向可执行文件可启用 SIMD. FTP 和 FTPS 使用系统 curl
 
 使用项目指定的 Rust 工具链和对应平台的原生构建工具, 运行 `cargo build -p xfm --release --locked`. 公开源码支持目录搜索. 全盘搜索引擎和索引实现保留在私有仓库, 发布的程序包含完整搜索功能
 

@@ -277,7 +277,6 @@ mod tests {
         workers.warm_bytes("png", &data, 1024, |_| panic!("duplicate"), || false);
         let (out, rx) = async_channel::bounded(1);
         let req = Request {
-            reading_root: None,
             file: entry("png"),
             edge: 1024,
             icon_size: 0,

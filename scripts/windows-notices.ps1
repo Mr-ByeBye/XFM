@@ -44,6 +44,11 @@ try {
         $index.Add("$id | $($pkg.license)$credit")
         foreach ($file in ($files | Sort-Object FullName -Unique)) { Add-NoticeText "$id / $($file.Name)" $file.FullName }
     }
+    $index.Add('libjpeg-turbo-3.2.2 | IJG and BSD-3-Clause')
+    $index.Add('This software is based in part on the work of the Independent JPEG Group.')
+    foreach ($name in 'LICENSE.md','README.ijg') {
+        Add-NoticeText "libjpeg-turbo-3.2.2 / $name" (Get-Item -LiteralPath "vendor/libjpeg-turbo/$name").FullName
+    }
     $index.Sort([StringComparer]::Ordinal)
     $sections = foreach ($pair in $texts.GetEnumerator()) {
         $pair.Value.Sort([StringComparer]::Ordinal)
@@ -51,7 +56,7 @@ try {
     }
     [Array]::Sort($sections,[StringComparer]::Ordinal)
     $text = "XFM - Windows x64 third-party licenses and acknowledgments`n`n" + ($index -join "`n") + "`n`n" + ($sections -join "`n`n") + "`n"
-    foreach ($required in 'xfmbook-0.0.2 / NOTICE','xfmbook-0.0.2 / LICENSE-PSF.txt','xfmbook-0.0.2 / LICENSE-quick-xml.md','gpui-0.2.2 / LICENSE-APACHE','vuio-media-info-0.1.8 / LICENSE-MIT','vuio-media-info-0.1.8 / NOTICE','pinyin-0.11.0 / LICENSE') {
+    foreach ($required in 'gpui-0.2.2 / LICENSE-APACHE','vuio-media-info-0.1.8 / LICENSE-MIT','vuio-media-info-0.1.8 / NOTICE','pinyin-0.11.0 / LICENSE') {
         if (!$text.Contains($required)) { throw "Missing $required" }
     }
     [IO.File]::WriteAllText($OutputFile, $text)

@@ -56,6 +56,7 @@ fn folder_build_matches_unicode_wildcards_in_each_supported_scope() {
         let hits = run(
             &Windows,
             Request {
+                tags: None,
                 source,
                 text: "合?.MP4".into(),
                 hidden: true,
@@ -81,6 +82,7 @@ fn folder_build_limits_scope_and_obeys_cancellation() {
         run(
             &Windows,
             Request {
+                tags: None,
                 source,
                 text: r"^report\.txt$".into(),
                 hidden: false,
@@ -153,4 +155,36 @@ fn undo_rename_redo_refuses_conflict_and_changed_copy() {
     fs::write(&copy, b"changed").unwrap();
     assert!(Undo::replay(ops, &history, &control).is_err());
     assert_eq!(fs::read(copy).unwrap(), b"changed");
+}
+#[test]
+fn folder_tags_only_match_entries_in_the_selected_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let selected = root.path().join("selected");
+    fs::create_dir(&selected).unwrap();
+    let wanted = selected.join("inside.txt");
+    let other = root.path().join("outside.txt");
+    for path in [&wanted, &other, &selected.join("untagged.txt")] {
+        fs::write(path, b"").unwrap();
+    }
+    let tags = [wanted.clone(), other]
+        .into_iter()
+        .map(|path| (path, vec!["Read later".to_owned()].into()))
+        .collect();
+    let results = run(
+        &Windows,
+        Request {
+            source: Source::Folder(selected),
+            tags: Some(tags),
+            text: "tag:\"read later\"".into(),
+            hidden: true,
+            regex: false,
+            exact: false,
+            case_sensitive: false,
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(results.entries.len(), 1);
+    assert_eq!(results.entries[0].path, wanted);
 }

@@ -3,7 +3,6 @@ use super::{
 };
 use image::{ImageDecoder, ImageFormat, codecs::png::PngDecoder, metadata::Orientation};
 use std::{
-    fs::File,
     io::{Cursor, Read, Seek},
     path::Path,
 };
@@ -46,14 +45,18 @@ pub(crate) fn header(
     Ok((kind, (width, height), orientation))
 }
 
-fn read_header(
-    file: &mut File,
-    ext: &str,
-) -> Result<(LargeImageFormat, (u32, u32), Orientation), &'static str> {
-    let mut data = vec![0; HEADER_LIMIT];
-    file.read_exact(&mut data).map_err(|_| READ_ERROR)?;
-    file.rewind().map_err(|_| READ_ERROR)?;
-    header(&data, ext)
+pub(super) fn jpeg_header(data: &[u8]) -> Option<((u32, u32), Orientation)> {
+    let short = data.len().min(64 * 1024);
+    let (_, size, orientation) = header(&data[..short], "jpg")
+        .or_else(|err| {
+            if short < data.len() {
+                header(&data[..data.len().min(HEADER_LIMIT)], "jpg")
+            } else {
+                Err(err)
+            }
+        })
+        .ok()?;
+    Some((size, orientation))
 }
 
 pub(super) fn decode(
@@ -61,11 +64,36 @@ pub(super) fn decode(
     path: &Path,
     expected: Option<FileId>,
     ext: &str,
-    edge: u32,
+    choose_edge: impl FnOnce(&[u8], (u32, u32), Orientation) -> Option<u32>,
     cancel: impl Fn() -> bool,
 ) -> Result<Bitmap, &'static str> {
     xfm_filesystem::preview::large_image_checked(platform, path, expected, &cancel, |file| {
-        let (kind, dimensions, orientation) = read_header(file, ext)?;
+        let mut prefix = Vec::new();
+        let (kind, dimensions, orientation) = if matches!(ext, "jpg" | "jpeg" | "jpe") {
+            // 走此路径的文件至少 1 MiB. 常见 JPEG 只需读取前 64 KiB
+            crate::album::header(file, &mut prefix, HEADER_LIMIT, ext, &cancel)
+                .ok_or(READ_ERROR)??
+        } else {
+            prefix.resize(HEADER_LIMIT, 0);
+            file.read_exact(&mut prefix).map_err(|_| READ_ERROR)?;
+            header(&prefix, ext)?
+        };
+        file.rewind().map_err(|_| READ_ERROR)?;
+        if cancel() {
+            return Err(READ_ERROR);
+        }
+        let edge = choose_edge(&prefix, dimensions, orientation).ok_or(DECODE_ERROR)?;
+        drop(prefix);
+        // Windows 未缩放的普通 JPEG 仍走原像素解码器, 只为本来就要交给 WIC 缩放的照片省掉整文件副本
+        if cfg!(windows)
+            && matches!(kind, LargeImageFormat::Jpeg)
+            && dimensions.0.max(dimensions.1) <= edge
+            && file
+                .metadata()
+                .is_ok_and(|meta| meta.len() <= 32 * 1024 * 1024)
+        {
+            return Err(DECODE_ERROR);
+        }
         if cancel() {
             return Err(READ_ERROR);
         }

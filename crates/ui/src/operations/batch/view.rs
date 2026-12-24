@@ -71,6 +71,7 @@ impl Batch {
             )
             .child(div().w(px(1.)).h(px(16.)).bg(p.border));
         for (m, label) in [
+            (Mode::Numbered, xfm_core::tr("快速编号")),
             (Mode::Replace, xfm_core::tr("查找替换")),
             (Mode::Template, xfm_core::tr("命名模板")),
             (Mode::Text, xfm_core::tr("修改文本")),
@@ -122,6 +123,12 @@ impl Batch {
                 .child(div().w(px(66.)).child(Input::new(self.field(f)).small()))
         };
         match self.rule.mode {
+            Mode::Numbered => {
+                form = form.child(pair(xfm_core::tr("名称"), Field::Base));
+                opts = opts
+                    .child(number(xfm_core::tr("起始"), Field::Start))
+                    .child(number(xfm_core::tr("步长"), Field::Step));
+            }
             Mode::Replace => {
                 form = form
                     .child(pair(xfm_core::tr("查找"), Field::Find))
@@ -675,6 +682,10 @@ impl Render for Batch {
                 xfm_core::tr("添加文件或文件夹, 也可以直接拖入").into()
             } else if self.snapshot.is_none() {
                 xfm_core::tr("正在读取原项目").into()
+            } else if self.rule.mode == Mode::Numbered
+                && self.field(Field::Base).read(cx).value().trim().is_empty()
+            {
+                xfm_core::tr("输入名称, 按 Enter 执行编号").into()
             } else if self.plan.is_none() {
                 xfm_core::tr("正在检查新名称").into()
             } else {

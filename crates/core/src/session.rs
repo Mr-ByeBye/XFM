@@ -311,10 +311,26 @@ pub struct SshOptions {
     pub host_key: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum FtpSecurity {
+    #[default]
+    ExplicitTls,
+    ImplicitTls,
+    Plain,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct FtpOptions {
+    pub security: FtpSecurity,
+    pub active: bool,
+}
+
 /// 仅保存非敏感定位信息, 登录凭据不写入便携配置
 #[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct BucketProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ftp: Option<FtpOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshOptions>,
     pub file_service: bool,
@@ -403,6 +419,7 @@ pub struct DesktopPreferences {
     pub hidden_clouds: Vec<String>,
     pub separate_extension: bool,
     pub direct_folder: bool,
+    pub click_rename: bool,
     pub language: String,
     pub batch_folders: bool,
     pub batch_files: bool,
@@ -939,6 +956,8 @@ pub struct ViewOptions {
     pub capacity_total: Option<bool>,
     pub collection_in_tools: bool,
     pub compact_station: bool,
+    pub station_thumbnails: bool,
+    pub station_thumb_size: u16,
     /// 仅用于侧边栏展开状态, None 表示跟随导航分组自动分配
     pub station_height: Option<u16>,
     pub hide_collection: bool,
@@ -1006,6 +1025,8 @@ impl Default for ViewOptions {
             capacity_total: None,
             collection_in_tools: false,
             compact_station: false,
+            station_thumbnails: false,
+            station_thumb_size: Self::DEFAULT_STATION_THUMB_SIZE,
             station_height: None,
             hide_collection: false,
             ask_collection_format: false,
@@ -1214,6 +1235,7 @@ fn typed_address_only_opens_changed_paths_in_a_new_tab_when_enabled() {
 }
 
 impl ViewOptions {
+    pub const DEFAULT_STATION_THUMB_SIZE: u16 = 136;
     pub const SCALES: [u16; 7] = [80, 90, 100, 110, 120, 135, 150];
 
     pub fn zoom_percent(&self) -> u16 {
@@ -1348,6 +1370,7 @@ impl Default for DesktopPreferences {
             hidden_clouds: Vec::new(),
             separate_extension: true,
             direct_folder: false,
+            click_rename: false,
             language: String::new(),
             batch_folders: false,
             batch_files: false,
@@ -1783,6 +1806,8 @@ pub struct FileMark {
     pub pinned: bool,
     #[serde(default)]
     pub color: TabColor,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1983,6 +2008,19 @@ fn legacy_layout_and_update_defaults() {
     assert_eq!(
         serde_json::from_slice::<ViewOptions>(&serde_json::to_vec(&custom).unwrap()).unwrap(),
         custom
+    );
+}
+
+#[test]
+fn click_rename_defaults_off_and_survives_restart() {
+    let mut prefs: DesktopPreferences = serde_json::from_str("{}").unwrap();
+    assert!(!prefs.click_rename);
+    prefs.click_rename = true;
+    let json = serde_json::to_string(&prefs).unwrap();
+    assert!(
+        serde_json::from_str::<DesktopPreferences>(&json)
+            .unwrap()
+            .click_rename
     );
 }
 

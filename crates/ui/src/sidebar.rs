@@ -917,13 +917,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 .children(groups),
         )
         .when(station, |d| {
-            d.child(
-                Workspace::resize_handle(ResizeDrag::Station, "station-divider", p.border, cx)
-                    .tooltip(|w, cx| {
-                        Tooltip::new(xfm_core::tr("上下拖动调整文件驿站高度, 双击恢复自动高度"))
-                            .build(w, cx)
-                    }),
-            )
+            d.child(workspace.resize_handle(ResizeDrag::Station, "station-divider", p.border, cx))
         })
         .when(station, |d| d.child(workspace.station_sidebar(width, cx)))
 }

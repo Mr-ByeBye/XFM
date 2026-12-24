@@ -6,7 +6,7 @@ mod swipe;
 #[cfg(target_os = "macos")]
 pub(crate) use swipe::HistorySwipe;
 mod zoom;
-pub(crate) use zoom::ZoomWheel;
+pub(crate) use zoom::{ZoomWheel, zoom_percent};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Display {
@@ -110,7 +110,7 @@ impl Display {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Grid {
     pub cols: usize,
     pub height: Pixels,

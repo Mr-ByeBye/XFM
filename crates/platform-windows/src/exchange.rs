@@ -13,6 +13,7 @@ use windows::{
 };
 use xfm_platform::{ExportFiles, ExportItem};
 mod drag;
+pub(super) use drag::drag_over_other_window;
 mod leases;
 mod reader;
 pub(crate) use leases::cleanup;
@@ -93,7 +94,7 @@ fn descriptors(items: &[ExportItem]) -> Result<STGMEDIUM> {
     global(&bytes)
 }
 enum Source {
-    Paths(Vec<u8>),
+    Paths(Vec<u8>, Vec<std::path::PathBuf>),
     Virtual(Arc<dyn ExportFiles>),
 }
 
@@ -102,12 +103,14 @@ enum Kind {
     Descriptors,
     Stream,
     Effect,
+    ShellIds,
     Paths,
 }
 
 #[implement(IDataObject)]
 struct Data {
     source: Source,
+    shell_ids: OnceLock<Option<Vec<u8>>>,
     staged: OnceLock<std::result::Result<leases::Lease, HRESULT>>,
     list: OnceLock<std::result::Result<Vec<ExportItem>, HRESULT>>,
 }
@@ -115,11 +118,12 @@ impl Data {
     fn new(source: Source) -> Self {
         Self {
             source,
+            shell_ids: OnceLock::new(),
             staged: OnceLock::new(),
             list: OnceLock::new(),
         }
     }
-    fn offered(&self) -> Vec<(Kind, FORMATETC)> {
+    fn offered(&self, requested: Option<u16>) -> Vec<(Kind, FORMATETC)> {
         let [descriptors, stream, effect] = formats();
         let paths = (
             Kind::Paths,
@@ -128,8 +132,21 @@ impl Data {
                 ..descriptors
             },
         );
-        let Source::Virtual(source) = &self.source else {
-            return vec![paths, (Kind::Effect, effect)];
+        let source = match &self.source {
+            Source::Virtual(source) => source,
+            Source::Paths(_, items) => {
+                let mut all = vec![paths, (Kind::Effect, effect)];
+                let shell = format(CFSTR_SHELLIDLIST, TYMED_HGLOBAL, -1);
+                if requested.is_none_or(|id| id == shell.cfFormat)
+                    && self
+                        .shell_ids
+                        .get_or_init(|| drag::shell_ids(items))
+                        .is_some()
+                {
+                    all.push((Kind::ShellIds, shell));
+                }
+                return all;
+            }
         };
         let mut all = vec![
             (Kind::Descriptors, descriptors),
@@ -144,7 +161,7 @@ impl Data {
     fn provider(&self) -> Result<&Arc<dyn ExportFiles>> {
         match &self.source {
             Source::Virtual(v) => Ok(v),
-            Source::Paths(_) => Err(DV_E_FORMATETC.into()),
+            Source::Paths(..) => Err(DV_E_FORMATETC.into()),
         }
     }
     fn entries(&self) -> Result<&[ExportItem]> {
@@ -168,7 +185,7 @@ impl Data {
     fn kind(&self, p: *const FORMATETC) -> Result<Kind> {
         // OLE 在本次调用期间持有 FORMATETC.
         let f = unsafe { p.as_ref() }.ok_or(E_POINTER)?;
-        let all = self.offered();
+        let all = self.offered(Some(f.cfFormat));
         let (kind, offered) = all
             .into_iter()
             .find(|(_, v)| v.cfFormat != 0 && v.cfFormat == f.cfFormat)
@@ -211,7 +228,7 @@ impl IDataObject_Impl for Data_Impl {
                 })
             }
             Kind::Paths => {
-                if let Source::Paths(bytes) = &self.source {
+                if let Source::Paths(bytes, _) = &self.source {
                     return global(bytes);
                 }
                 let provider = self.provider()?;
@@ -228,6 +245,12 @@ impl IDataObject_Impl for Data_Impl {
                     .map_err(|e| *e)?;
                 global(&crate::clipboard::encode(&files.paths).map_err(|_| E_FAIL)?)
             }
+            Kind::ShellIds => global(
+                self.shell_ids
+                    .get()
+                    .and_then(|ids| ids.as_deref())
+                    .ok_or(DV_E_FORMATETC)?,
+            ),
             Kind::Effect => global(&DROPEFFECT_COPY.0.to_le_bytes()),
         }
     }
@@ -240,7 +263,7 @@ impl IDataObject_Impl for Data_Impl {
         }
         // Shell 枚举器复制格式数组, 所有 ptd 均为空.
         let formats: Vec<_> = self
-            .offered()
+            .offered(None)
             .into_iter()
             .map(|(_, format)| format)
             .collect();
@@ -318,13 +341,18 @@ pub(super) fn clipboard() -> Option<Files> {
     })
 }
 pub(super) fn path_data(paths: &[std::path::PathBuf]) -> Result<IDataObject> {
-    // 已有路径直接编码为 CF_HDROP, 不调用 Shell 解析路径或加载图标扩展.
+    // 路径数据直接编码为 CF_HDROP, 仅小选区按需提供可创建快捷方式的 Shell ID 列表
     let bytes = crate::clipboard::encode(paths).map_err(|_| E_INVALIDARG)?;
-    Ok(Data::new(Source::Paths(bytes)).into())
+    let items = if paths.len() <= 64 {
+        paths.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(Data::new(Source::Paths(bytes, items)).into())
 }
 
 pub(super) fn drag_files(hwnd: std::num::NonZeroIsize, paths: &[std::path::PathBuf]) -> Result<()> {
-    drag::run(hwnd, || path_data(paths))
+    drag::run(hwnd, DROPEFFECT_COPY | DROPEFFECT_LINK, || path_data(paths))
 }
 
 pub(super) fn publish(
@@ -333,7 +361,7 @@ pub(super) fn publish(
 ) -> Result<u32> {
     if let Some(hwnd) = drag {
         let prev = DRAG.replace(Some(source.clone()));
-        let result = drag::run(hwnd, || proxy(source));
+        let result = drag::run(hwnd, DROPEFFECT_COPY, || proxy(source));
         DRAG.replace(prev);
         result?;
         return Ok(0);

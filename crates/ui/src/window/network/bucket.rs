@@ -110,6 +110,20 @@ pub(super) struct Profiles(pub(super) Vec<BucketProfile>);
 impl gpui::Global for Profiles {}
 
 fn listing_failure(c: &Connection, error: &io::Error) -> &'static str {
+    if let Some(ftp) = c.profile().ftp
+        && matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::TimedOut
+        )
+    {
+        return if ftp.active {
+            tr("FTP 连接失败, 请检查加密方式, 证书和防火墙, 或改用被动模式")
+        } else {
+            tr("FTP 连接失败, 请检查地址, 加密方式, 证书和被动端口")
+        };
+    }
     if c.is_bucket_list() && error.kind() == io::ErrorKind::PermissionDenied {
         return tr("无法列出存储桶, 请检查密钥或填写桶名直接连接");
     }
@@ -428,7 +442,11 @@ impl Workspace {
     ) {
         let page = &mut self.panes[id.index()].tab_mut().network;
         page.restore = None;
-        if !profile.remembered && !(profile.file_service && profile.anonymous) {
+        if profile
+            .ftp
+            .is_some_and(|o| o.security == xfm_core::FtpSecurity::Plain)
+            || !profile.remembered && !(profile.file_service && profile.anonymous)
+        {
             self.bucket_dialog(id, profile, w, cx);
             return;
         }

@@ -1,4 +1,5 @@
 use super::clipboard::DragLabel;
+use super::pictures::{Layout, Picture};
 use super::*;
 use crate::list_input::{Marquee, MarqueeArea};
 use gpui::{canvas, uniform_list};
@@ -29,7 +30,7 @@ fn track(target: Target) -> impl IntoElement {
 }
 
 impl Workspace {
-    pub(in crate::window) fn collection_title(&self) -> String {
+    pub(crate) fn collection_title(&self) -> String {
         xfm_core::i18n::render("文件驿站 {}", &[format!("{}", self.collection.items.len())])
     }
 
@@ -83,11 +84,14 @@ impl Workspace {
         &self,
         idx: usize,
         width: f32,
-        height: gpui::Pixels,
-        dense: bool,
+        layout: Layout,
         area: Option<&MarqueeArea>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        let dense = layout.dense;
+        let height = layout.grid.height;
+        let tile = layout.edge.is_some();
         let item = self.collection.items.get(idx)?;
         let path = item.path.clone();
         let p = self.palette;
@@ -115,8 +119,8 @@ impl Workspace {
             State::Ready | State::Pending => p.muted,
             _ => p.error,
         };
-        let stacked = width < 510. && !dense;
-        let narrow = width < 300. || dense;
+        let stacked = (width < 510. || tile) && !dense;
+        let narrow = width < 300. || dense || tile;
         let selected = self.collection.selected.contains(&path);
         let selected = area.map_or(selected, |a| a.selected(idx, selected));
         let title = if selected && self.collection.selected.len() > 1 {
@@ -166,6 +170,27 @@ impl Workspace {
                 dir
             }
         };
+        let visual = if let Some(edge) = layout.edge {
+            let image = div()
+                .w_full()
+                .h(height - px(58.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center();
+            if !self.privacy.active()
+                && let Some(pic) = Picture::new(item, &self.thumbnails)
+            {
+                image.child(pic.cell(idx, item.stamp, edge, window, cx))
+            } else {
+                image.child(glyph.size(px(36.)))
+            }
+            .into_any_element()
+        } else {
+            glyph.size(px(16.)).into_any_element()
+        };
+        let hover_owner = cx.weak_entity();
+        let hover_path = path.clone();
         let source = div()
             .id(("source", idx))
             .flex()
@@ -174,7 +199,40 @@ impl Workspace {
             .items_center()
             .gap(theme::GAP)
             .cursor_pointer()
-            .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+            .when(tile, |d| d.flex_col().w_full().gap(px(2.)))
+            .tooltip(move |w, cx| {
+                if layout.tab {
+                    // 等待悬停期间可能已滚动, 切换视图或移除文件, 重新核对鼠标下的项目
+                    let picture = hover_owner.read_with(cx, |ws, cx| {
+                        let current = ws.station_layout(width);
+                        let scroll = ws.collection.scroll_handle();
+                        let pos = w.mouse_position();
+                        let bounds = scroll.bounds();
+                        let item = ws.collection.items.get(idx)?;
+                        if !current.tab
+                            || ws.privacy.active()
+                            || cx.has_active_drag()
+                            || ws.marquee.is_some()
+                            || item.path != hover_path
+                            || current.grid != layout.grid
+                            || !bounds.contains(&pos)
+                            || layout.grid.index(
+                                pos.x - bounds.left(),
+                                pos.y - bounds.top() - scroll.offset().y,
+                            ) != idx
+                        {
+                            return None;
+                        }
+                        Some(Picture::new(item, &ws.thumbnails))
+                    });
+                    match picture {
+                        Ok(Some(Some(pic))) => return pic.tooltip(&tooltip, w, cx),
+                        Ok(Some(None)) => {}
+                        _ => return cx.new(|_| gpui::Empty).into(),
+                    }
+                }
+                Tooltip::new(tooltip.clone()).build(w, cx)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -190,7 +248,13 @@ impl Workspace {
                 move |_, _, _, cx| cx.new(|_| DragLabel(title.clone(), p)),
             )
             .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                if this.collection_busy() {
+                if this.collection_busy()
+                    || this
+                        .collection
+                        .items
+                        .get(idx)
+                        .is_none_or(|i| i.path != path)
+                {
                     return;
                 }
                 let mods = e.modifiers();
@@ -208,30 +272,52 @@ impl Workspace {
                     this.pane(id).list_focus.focus(w);
                 }
             }))
-            .child(glyph.size(px(16.)))
-            .child(div().truncate().child(name));
+            .child(visual)
+            .child(
+                div()
+                    .when(tile, |d| d.w_full().text_center())
+                    .truncate()
+                    .child(name),
+            );
         // 只从图标或名称拖出文件, 长名称也要留出框选起点
         let source = div()
             .flex()
             .flex_col()
             .items_start()
             .min_w_0()
-            .when(stacked || dense, |d| d.flex_1().pr(px(16.)))
+            .when(stacked || dense, |d| {
+                d.flex_1().when(!tile, |d| d.pr(px(16.)))
+            })
             .when(!stacked && !dense, |d| d.w(px((width * 0.28).min(350.))))
             .child(source)
             .when(stacked, |d| {
                 d.child(
                     div()
                         .w_full()
-                        .pl(px(16.) + theme::GAP)
+                        .when(!tile, |d| d.pl(px(16.) + theme::GAP))
+                        .when(tile, |d| d.text_center())
                         .truncate()
                         .text_color(if warning { color } else { p.muted })
-                        .child(source_label()),
+                        .child(if tile && !warning {
+                            if item.from_clipboard {
+                                xfm_core::tr("剪贴板").to_owned()
+                            } else {
+                                parent
+                                    .file_name()
+                                    .unwrap_or(parent.as_os_str())
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }
+                        } else {
+                            source_label()
+                        }),
                 )
             });
         let remove = item.path.clone();
         let row = div()
+            .group("station-cell")
             .flex()
+            .relative()
             .items_center()
             .w_full()
             .h(height)
@@ -239,7 +325,7 @@ impl Workspace {
             .gap(theme::GAP)
             .bg(if selected {
                 p.selected
-            } else if idx.is_multiple_of(2) {
+            } else if tile || idx.is_multiple_of(2) {
                 p.canvas
             } else {
                 p.alternate
@@ -259,7 +345,7 @@ impl Workspace {
             .when(dense && warning, |d| {
                 d.child(div().flex_none().text_color(color).child(item.status()))
             })
-            .when(width >= 410. && !dense, |d| {
+            .when(width >= 410. && !dense && !tile, |d| {
                 d.child(
                     div()
                         .w(px(82.))
@@ -278,22 +364,34 @@ impl Workspace {
                 )
             })
             .child(
-                tool(
-                    ("remove-collection", idx),
-                    "close",
-                    Some(xfm_core::tr("从文件驿站移除, 保留原文件")),
-                )
-                .xsmall()
-                .disabled(self.collection_busy() || self.collection.checking)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.collection_busy() && !this.collection.checking {
-                        this.collection.items.retain(|i| i.path != remove);
-                        this.collection.reset_selection();
-                        this.collection.summarize(!cfg!(windows));
-                        this.collection.note.clear();
-                        cx.notify();
-                    }
-                })),
+                div()
+                    .flex_none()
+                    .when(tile, |d| {
+                        d.absolute()
+                            .opacity(0.)
+                            .group_hover("station-cell", |d| d.opacity(1.))
+                            .top(px(1.))
+                            .right(px(1.))
+                            .bg(p.canvas.opacity(0.85))
+                    })
+                    .child(
+                        tool(
+                            ("remove-collection", idx),
+                            "close",
+                            Some(xfm_core::tr("从文件驿站移除, 保留原文件")),
+                        )
+                        .xsmall()
+                        .disabled(self.collection_busy() || self.collection.checking)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.collection_busy() && !this.collection.checking {
+                                this.collection.items.retain(|i| i.path != remove);
+                                this.collection.reset_selection();
+                                this.collection.summarize(!cfg!(windows));
+                                this.collection.note.clear();
+                                cx.notify();
+                            }
+                        })),
+                    ),
             );
         let owner = cx.weak_entity();
         let target = item.path.clone();
@@ -370,7 +468,13 @@ impl Workspace {
                         }),
                 )
         });
-        Some(div().id(("station-item", idx)).child(menu))
+        Some(
+            div()
+                .id(("station-item", idx))
+                .when(tile, |d| d.w(layout.grid.cell).flex_none().px(px(3.)))
+                .when(!tile, |d| d.flex_1().min_w_0())
+                .child(menu),
+        )
     }
 
     pub(crate) fn station_sidebar(
@@ -418,6 +522,7 @@ impl Workspace {
                     })
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_station_fold(w, cx))),
             )
+            .child(self.station_tab_button(cx))
             .child(self.tool_position_menu(tools::ToolPage::Collection, true, "stacked", cx));
         let station = div()
             .id("sidebar-station")
@@ -442,6 +547,90 @@ impl Workspace {
         station
     }
 
+    fn station_tab_button(&self, cx: &Context<Self>) -> Button {
+        tool(
+            "station-tab",
+            "tab-list",
+            Some(xfm_core::tr("在标签页中打开文件驿站")),
+        )
+        .xsmall()
+        .on_click(cx.listener(|this, _, w, cx| this.open_station_tab(w, cx)))
+    }
+
+    pub(in crate::window) fn station_tab_view(
+        &self,
+        id: PaneId,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        let body = div().flex().flex_col().flex_1().min_h_0().w_full();
+        if self.desktop.view.hide_collection {
+            return body.p_2().child(xfm_core::tr("文件驿站未启用"));
+        }
+        if self.station_tab() != Some(id) {
+            return body
+                .items_center()
+                .justify_center()
+                .child(self.station_tab_button(cx));
+        }
+        let p = self.palette;
+        body.when(
+            !self.desktop.view.station_thumbnails && width >= 640.,
+            |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::GAP)
+                        .px(theme::GAP)
+                        .h(theme::ROW)
+                        .flex_none()
+                        .bg(p.header)
+                        .text_color(p.muted)
+                        .child(
+                            div()
+                                .w(px((width * 0.28).min(350.)))
+                                .child(xfm_core::tr("名称")),
+                        )
+                        .child(div().flex_1().child(xfm_core::tr("所在文件夹")))
+                        .child(div().w(px(82.)).text_right().child(xfm_core::tr("大小")))
+                        .child(div().w(px(70.)).text_right().child(xfm_core::tr("状态")))
+                        .child(div().w(px(26.))),
+                )
+            },
+        )
+        .child(self.collection_view(width, cx))
+    }
+
+    pub(crate) fn station_view_controls(&self, width: f32, cx: &Context<Self>) -> Div {
+        let tiles = self.desktop.view.station_thumbnails;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::GAP)
+            .child(
+                tool(
+                    "station-details",
+                    "view-details",
+                    Some(xfm_core::tr("详情")),
+                )
+                .xsmall()
+                .selected(!tiles)
+                .on_click(
+                    cx.listener(move |ws, _, w, cx| ws.set_station_view(width, false, None, w, cx)),
+                ),
+            )
+            .child(
+                tool("station-tiles", "view-large", Some(xfm_core::tr("缩略图")))
+                    .xsmall()
+                    .selected(tiles)
+                    .on_click(cx.listener(move |ws, _, w, cx| {
+                        ws.set_station_view(width, true, None, w, cx)
+                    })),
+            )
+    }
+
     pub(in crate::window) fn collection_view(
         &self,
         width: f32,
@@ -452,10 +641,26 @@ impl Workspace {
         let locked = self.collection_busy() || c.checking;
         let p = self.palette;
         let slim = width < 320.;
+        let sidebar = self.collection_in_sidebar();
+        let layout = self.station_layout(width);
+        let dense = layout.dense;
+        let grid = layout.grid;
+        c.grid_columns.set(grid.cols);
+        let height = grid.height;
+        let zoom = layout.edge.and_then(|edge| {
+            crate::display::zoom_percent(edge, xfm_core::ViewOptions::DEFAULT_STATION_THUMB_SIZE)
+        });
         let manage = div()
             .flex()
             .items_center()
             .flex_shrink_0()
+            .when_some(zoom, |row, percent| {
+                row.when(slim, |d| d.child(div().flex_1()))
+                    .child(self.zoom_indicator(percent).mr(theme::INSET))
+            })
+            .when(self.station_tab().is_none() && !sidebar, |d| {
+                d.child(self.station_tab_button(cx))
+            })
             .child(
                 tool(
                     "station-paste",
@@ -476,6 +681,30 @@ impl Workspace {
                 .disabled(locked || n == 0)
                 .on_click(cx.listener(|this, _, w, cx| this.check_collection(None, false, w, cx))),
             )
+            .when(sidebar, |row| {
+                row.child(
+                    tool(
+                        "collection-compact",
+                        "view-list",
+                        Some(xfm_core::tr("紧凑显示文件驿站")),
+                    )
+                    .xsmall()
+                    .selected(dense)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        // 行高变化时尽量保留首个可见条目, 避免在长列表中跳到别处
+                        let c = &this.collection;
+                        let first = (-c.scroll_handle().offset().y / height) as usize;
+                        if first < c.items.len() {
+                            c.scroll
+                                .scroll_to_item_strict(first, gpui::ScrollStrategy::Top);
+                        }
+                        let view = &mut this.desktop.view;
+                        view.compact_station = !view.compact_station;
+                        this.remember(w);
+                        cx.notify();
+                    })),
+                )
+            })
             .when(c.done > 0, |row| {
                 row.child(
                     tool("collection-completed", "check", None)
@@ -496,7 +725,9 @@ impl Workspace {
                         })),
                 )
             })
-            .when(slim, |row| row.child(div().flex_1().min_w_0()))
+            .when(slim && zoom.is_none(), |row| {
+                row.child(div().flex_1().min_w_0())
+            })
             .child(
                 tool(
                     "collection-clear",
@@ -515,14 +746,6 @@ impl Workspace {
                 })),
             );
         let owner = cx.weak_entity();
-        let dense = self.collection_in_sidebar() && self.desktop.view.compact_station;
-        let height = if dense {
-            theme::ROW
-        } else if width < 510. {
-            px(44.)
-        } else {
-            px(27.)
-        };
         let scroll = c.scroll_handle();
         let bounds = scroll.bounds();
         let area = self
@@ -530,17 +753,34 @@ impl Workspace {
             .as_ref()
             .and_then(|drag| drag.station_area(&scroll));
         let rectangle = area.as_ref().map(|a| a.rectangle);
-        let list = uniform_list("collection-list", n, move |range, _, cx| {
-            owner
-                .update(cx, |this, cx| {
-                    range
-                        .filter_map(|i| {
-                            this.collection_row(i, width, height, dense, area.as_ref(), cx)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
+        let list = uniform_list(
+            "collection-list",
+            n.div_ceil(grid.cols),
+            move |range, w, cx| {
+                owner
+                    .update(cx, |this, cx| {
+                        range
+                            .map(|line| {
+                                let start = line * grid.cols;
+                                div().flex().w_full().h(height).children(
+                                    (start..(start + grid.cols).min(this.collection.items.len()))
+                                        .filter_map(|i| {
+                                            this.collection_row(
+                                                i,
+                                                width,
+                                                layout,
+                                                area.as_ref(),
+                                                w,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+        )
         .track_scroll(c.scroll.clone())
         .size_full();
         let list = list.on_drag_move(cx.listener(Self::external_station));
@@ -577,6 +817,9 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .when(layout.edge.is_some(), |d| {
+                        d.child(Self::station_zoom(width, cx))
+                    })
                     .when(n > 0, |d| d.child(list))
                     .when(n > 0, |d| {
                         d.on_mouse_down(
@@ -589,7 +832,7 @@ impl Workspace {
                                     && e.position.x < bounds.right() - px(30.)
                                 {
                                     this.focus_station(w);
-                                    this.marquee = Some(Marquee::station(e, &scroll, height));
+                                    this.marquee = Some(Marquee::station(e, &scroll, grid));
                                     cx.notify();
                                 }
                             }),
@@ -655,9 +898,7 @@ impl Workspace {
                     })
                     .child(manage.when(slim, |d| d.w_full())),
             )
-            .when(!self.collection_in_sidebar(), |d| {
-                d.child(track(c.panel.clone()))
-            });
+            .when(!sidebar, |d| d.child(track(c.panel.clone())));
         #[cfg(target_os = "macos")]
         let body = body.on_drop(cx.listener(Self::station_drop));
         body

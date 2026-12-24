@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod columns;
+mod empty_search;
 pub(crate) use columns::label as column_label;
 pub(crate) mod metadata;
 fn group_title(group: xfm_core::GroupBucket) -> String {
@@ -250,6 +251,12 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                     ),
                                 };
                                 let dropping = drop_target.as_ref() == Some(&file.path);
+                                let label_hit = (workspace.desktop.click_rename
+                                    && selected
+                                    && edit.is_none()
+                                    && !tab.columns_active()
+                                    && tab.selection.single_path() == Some(&file.path))
+                                .then(RenameLabel::default);
                                 row(
                                     (
                                         index,
@@ -271,7 +278,7 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                     selected || dropping,
                                     workspace,
                                     id,
-                                    edit,
+                                    (edit, label_hit.clone()),
                                     native,
                                 )
                                 .when(dropping, |row| {
@@ -286,6 +293,12 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                                 || !this.item_hit(id, mouse.up.position))
                                         {
                                             return;
+                                        }
+                                        if let Some(area) =
+                                            label_hit.as_ref().and_then(|cell| cell.get())
+                                            && rename_click_hit(event, area)
+                                        {
+                                            this.queue_click_rename(id, &clicked_path, window, cx);
                                         }
                                         this.select_row(id, &clicked_path, event, window, cx)
                                     }))
@@ -520,6 +533,14 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                         xfm_core::tr("搜索已暂停")
                     } else if tab.search.active() && tab.search.empty_volumes {
                         xfm_core::tr("本地索引为空, 请在设置 > 搜索中查看各磁盘状态")
+                    } else if tab.search.active()
+                        && tab.navigation.pending().is_none()
+                        && tab.preview.is_none()
+                        && tab.visible().is_some_and(|v| {
+                            v.directory.entries.is_empty() || tab.photos.wall.is_none()
+                        })
+                    {
+                        return body.child(empty_search::view(workspace, id, cx));
                     } else if tab.photos.wall.is_some() {
                         xfm_core::tr("没有照片")
                     } else if tab.search.active() {
@@ -882,7 +903,83 @@ pub(crate) fn rename_editor(workspace: &Workspace, edit: &InlineRename) -> impl 
         })
 }
 
-#[cfg(target_os = "macos")]
+type RenameLabel = Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>;
+
+fn rename_click_hit(event: &gpui::ClickEvent, area: gpui::Bounds<gpui::Pixels>) -> bool {
+    let gpui::ClickEvent::Mouse(mouse) = event else {
+        return false;
+    };
+    let (down, up) = (&mouse.down, &mouse.up);
+    down.button == MouseButton::Left
+        && up.button == MouseButton::Left
+        && down.click_count == 1
+        && up.click_count == 1
+        && down.modifiers == Default::default()
+        && up.modifiers == Default::default()
+        && (down.position.x - up.position.x).abs() < px(5.)
+        && (down.position.y - up.position.y).abs() < px(5.)
+        && area.contains(&down.position)
+        && area.contains(&up.position)
+}
+
+impl Workspace {
+    fn queue_click_rename(
+        &mut self,
+        id: PaneId,
+        path: &std::path::Path,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.pane(id).tab();
+        if !self.desktop.click_rename
+            || tab.selection.single_path() != Some(path)
+            || self.file_drag.as_ref().is_some_and(|d| d.blocks_preview())
+            || self.marquee.as_ref().is_some_and(|m| m.moved)
+        {
+            return;
+        }
+        let Some(entry) = tab
+            .listing
+            .as_ref()
+            .and_then(|list| list.entry(list.row_for(path)?))
+            .cloned()
+        else {
+            return;
+        };
+        let serial = tab.id;
+        // 等待系统双击间隔. 后续按键或按下鼠标会取消任务, 刷新和排序后重新核对目标
+        let wait = cx
+            .background_executor()
+            .timer(self.browser.platform.double_click_interval());
+        self.pending_rename = Some(cx.spawn_in(window, async move |weak, cx| {
+            wait.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                use crate::operations::FileCommand;
+                use gpui_component::WindowExt;
+                this.pending_rename = None;
+                let tab = this.pane(id).tab();
+                if this.desktop.click_rename
+                    && this.file_target() == id
+                    && w.is_window_active()
+                    && !w.has_active_dialog(cx)
+                    && this.pane(id).list_focus.is_focused(w)
+                    && tab.id == serial
+                    && tab.navigation.pending().is_none()
+                    && tab.selection.single_path() == Some(&entry.path)
+                    && tab
+                        .listing
+                        .as_ref()
+                        .and_then(|list| list.entry(list.row_for(&entry.path)?))
+                        .is_some_and(|now| crate::preview::same_file(now, &entry))
+                    && this.can_file_command(id, FileCommand::Rename, None)
+                {
+                    this.file_command(id, FileCommand::Rename, None, w, cx);
+                }
+            });
+        }));
+    }
+}
+
 pub(crate) fn fitting_label(
     window: &gpui::Window,
     label: &str,
@@ -908,7 +1005,7 @@ fn row(
     selected: bool,
     workspace: &Workspace,
     id: PaneId,
-    edit: Option<&InlineRename>,
+    (edit, label_hit): (Option<&InlineRename>, Option<RenameLabel>),
     native: Option<std::sync::Arc<gpui::RenderImage>>,
 ) -> gpui::Stateful<Div> {
     let tab = workspace.pane(id).tab();
@@ -1051,6 +1148,30 @@ fn row(
             cell.child(icon("pushpin").size(px(13.)).text_color(p.accent))
         })
         .child(entry_icon(file, p, native, mode.icon_size()))
+        .when(
+            !mark.tags.is_empty() && !mode.stacked() && edit.is_none(),
+            |name| {
+                use gpui_component::tooltip::Tooltip;
+                let tags = mark.tags.clone();
+                name.child(
+                    div()
+                        .id("file-tags")
+                        .max_w(px(76.))
+                        .truncate()
+                        .px_1()
+                        .rounded(theme::RADIUS)
+                        .bg(p.accent.opacity(0.13))
+                        .text_color(p.accent)
+                        .text_size(px(11.))
+                        .child(if tags.len() == 1 {
+                            tags[0].clone()
+                        } else {
+                            format!("{} +{}", tags[0], tags.len() - 1)
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(tags.join(", ")).build(w, cx)),
+                )
+            },
+        )
         .child(if let Some(edit) = edit {
             rename_editor(workspace, edit).into_any_element()
         } else {
@@ -1064,7 +1185,22 @@ fn row(
                 })
                 .when(!mode.stacked() && !compact && !spaced, |name| name.flex_1())
                 .child(
-                    text.when(mark.color != xfm_core::TabColor::Default, |d| {
+                    text.when_some(label_hit, |text, area| {
+                        let name = display_name(file, &workspace.desktop.view);
+                        text.on_children_prepainted(move |bounds, win, _| {
+                            let Some(mut b) = bounds.first().copied() else {
+                                return;
+                            };
+                            if let Some(width) = fitting_label(win, &name, b.size.width) {
+                                if mode.stacked() {
+                                    b.origin.x += (b.size.width - width) / 2.;
+                                }
+                                b.size.width = width;
+                            }
+                            area.set(Some(b));
+                        })
+                    })
+                    .when(mark.color != xfm_core::TabColor::Default, |d| {
                         d.text_color(p.tab_color(mark.color))
                     })
                     .when(diff.is_some(), |d| d.text_color(p.accent))
@@ -1405,6 +1541,36 @@ pub(crate) use xfm_core::format_size;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_requires_a_plain_single_click_within_the_name() {
+        use gpui::{Bounds, ClickEvent, MouseClickEvent, point, size};
+        let area = Bounds::new(point(px(40.), px(10.)), size(px(60.), px(20.)));
+        let mut click = MouseClickEvent::default();
+        click.down.click_count = 1;
+        click.up.click_count = 1;
+        click.down.button = MouseButton::Left;
+        click.up.button = MouseButton::Left;
+        click.down.position = point(px(50.), px(15.));
+        click.up.position = click.down.position;
+        let hit = |m: &MouseClickEvent| rename_click_hit(&ClickEvent::Mouse(m.clone()), area);
+        assert!(hit(&click));
+        let mut double = click.clone();
+        double.down.click_count = 2;
+        double.up.click_count = 2;
+        assert!(!hit(&double));
+        let mut modified = click.clone();
+        modified.down.modifiers.control = true;
+        assert!(!hit(&modified));
+        let mut drag = click.clone();
+        drag.up.position.x += px(5.);
+        assert!(!hit(&drag));
+        for x in [23., 110.] {
+            click.down.position.x = px(x);
+            click.up.position.x = px(x);
+            assert!(!hit(&click));
+        }
+    }
 
     #[test]
     fn context_hit_uses_painted_rows_even_when_scroll_has_advanced() {

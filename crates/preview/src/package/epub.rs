@@ -1,7 +1,7 @@
 use super::*;
 
 // EPUB 2 的 meta 指向清单 ID, EPUB 3 使用 cover-image. 只解析包内资源,
-// 没有封面时保留 ZIP 目录浏览, 不随意拿正文第一幅插图代替.
+// 只返回明确指定的封面, 不用正文插图替代
 fn link(base: &str, href: &str) -> Option<String> {
     let path = href.split('#').next()?;
     if path.len() > 3072 || path.starts_with("//") {

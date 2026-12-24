@@ -12,6 +12,7 @@ use xfm_platform::{FileId, Platform};
 
 pub mod actions;
 mod exif;
+pub(crate) use exif::displayed;
 mod photo;
 pub use photo::{PhotoInfo, read_photo_info};
 
@@ -180,8 +181,18 @@ pub fn draft(file: &mut File, edge: u32, cancel: impl Fn() -> bool) -> Option<Bi
 
 type Header = (xfm_platform::LargeImageFormat, (u32, u32), Orientation);
 
+/// 草图只供首帧过渡. 即使 EXIF 无缩略图, 也要用旋转后的原图尺寸规划高清解码
+pub(crate) fn jpeg_draft(
+    prefix: &[u8],
+    source: (u32, u32),
+    orientation: Orientation,
+    cancel: &impl Fn() -> bool,
+) -> Option<RgbaImage> {
+    exif::thumbnail(prefix, source, orientation, 384, true, cancel).map(|(image, _)| image)
+}
+
 // 读取中断时立即失败. 只有完整读取前缀但解析不成功时才允许使用通用解码回退.
-fn header(
+pub(crate) fn header(
     file: &mut File,
     data: &mut Vec<u8>,
     len: usize,
@@ -252,7 +263,7 @@ pub fn decode(
     decode_bytes(platform, &data, ext, edge, cancel)
 }
 
-fn decode_bytes(
+pub(crate) fn decode_bytes(
     platform: &dyn Platform,
     data: &[u8],
     ext: &str,

@@ -9,9 +9,54 @@ use gpui_component::{
 struct Choice {
     title: &'static str,
     keys: String,
-    text: String,
+    search: CommandSearch,
     enabled: bool,
     action: Box<dyn Action>,
+}
+struct CommandSearch {
+    name: String,
+    key: String,
+    terms: String,
+}
+
+impl CommandSearch {
+    fn new(title: &str, id: &str, key: &str) -> Self {
+        let name = title.to_lowercase();
+        use pinyin::ToPinyin;
+        let mut full = String::new();
+        let mut short = String::new();
+        for (i, ch) in name.char_indices() {
+            if name[i..].starts_with("重命名") || name[i..].starts_with("重新") {
+                full.push_str("chong");
+                short.push('c');
+            } else if let Some(syllable) = ch.to_pinyin() {
+                full.push_str(syllable.plain());
+                short.push_str(syllable.first_letter());
+            } else {
+                full.push(ch);
+                short.push(ch);
+            }
+        }
+        let key = key.to_lowercase().replace('-', "+");
+        let terms = format!("{name} {} {key} {full} {short}", id.to_lowercase());
+        Self { name, key, terms }
+    }
+    fn score(&self, query: &str) -> Option<u8> {
+        if query.is_empty() || self.name == query || self.key == query {
+            Some(0)
+        } else if self.name.starts_with(query) {
+            Some(1)
+        } else if self.name.contains(query) {
+            Some(2)
+        } else if query
+            .split_whitespace()
+            .all(|term| self.terms.contains(term))
+        {
+            Some(3)
+        } else {
+            None
+        }
+    }
 }
 struct Panel {
     field: Entity<InputState>,
@@ -48,7 +93,7 @@ impl Workspace {
                 Choice {
                     enabled: self.menu_state(s.binding.action()).0,
                     title: s.title,
-                    text: format!("{} {} {}", s.title, s.id, keys).to_lowercase(),
+                    search: CommandSearch::new(s.title, &s.id, &keys),
                     keys,
                     action: s.binding.action().boxed_clone(),
                 }
@@ -97,14 +142,21 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
-        let q = self.field.read(cx).value().to_lowercase();
-        let ids: Vec<_> = self
+        let q = self
+            .field
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase()
+            .replace('-', "+");
+        let mut ids: Vec<_> = self
             .choices
             .iter()
             .enumerate()
-            .filter(|(_, c)| q.split_whitespace().all(|t| c.text.contains(t)))
-            .map(|(i, _)| i)
+            .filter_map(|(i, c)| Some((!c.enabled, c.search.score(&q)?, i)))
             .collect();
+        ids.sort_unstable();
+        let ids: Vec<_> = ids.into_iter().map(|(_, _, i)| i).collect();
         let n = ids.len();
         self.cursor = self.cursor.min(n.saturating_sub(1));
         let start = self.cursor / 9 * 9;
@@ -114,6 +166,15 @@ impl Render for Panel {
             .flex_col()
             .gap_1()
             .child(Input::new(&self.field))
+            .when(n == 0, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_color(p.muted)
+                        .child(xfm_core::tr("没有匹配项")),
+                )
+            })
             .capture_action(
                 cx.listener(move |this, _: &gpui_component::input::MoveUp, _, cx| {
                     cx.stop_propagation();
@@ -188,5 +249,20 @@ impl Render for Panel {
                         n
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandSearch;
+    #[test]
+    fn command_lookup_handles_chinese_initials_and_full_key_names() {
+        let s = CommandSearch::new("批量重命名", "BatchRename", "Ctrl-Shift-R");
+        assert_eq!(s.score("plcmm"), Some(3));
+        assert_eq!(s.score("chongmingming"), Some(3));
+        assert_eq!(s.score("ctrl+shift+r"), Some(0));
+        assert_eq!(s.score("批量"), Some(1));
+        assert_eq!(s.score("batch 命名"), Some(3));
+        assert_eq!(s.score("unknown"), None);
     }
 }

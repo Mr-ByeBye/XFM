@@ -1001,7 +1001,12 @@ pub trait Platform: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
     #[cfg(target_os = "macos")]
-    fn mac_quick_look(&self, _path: &Path, _cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+    fn mac_quick_look(
+        &self,
+        _path: &Path,
+        _cancelled: &dyn Fn() -> bool,
+        _started: &dyn Fn(),
+    ) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
     #[cfg(target_os = "macos")]
@@ -1148,8 +1153,12 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
+    fn double_click_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(500)
+    }
+
     #[cfg(windows)]
-    fn cursor_over_window(&self, _handle: std::num::NonZeroIsize) -> bool {
+    fn drag_over_other_window(&self, _source: std::num::NonZeroIsize, _x: i32, _y: i32) -> bool {
         false
     }
 

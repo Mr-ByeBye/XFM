@@ -42,8 +42,8 @@ impl Reader {
                 .flex_col()
                 .when_some(item.background, |d, color| d.bg(gpui::rgb(color)))
                 .when(item.middle, |d| d.justify_center());
-            if let Some(pic) = item.picture.and_then(|idx| self.picture(book, idx)) {
-                node = node.child(img(pic).size_full().object_fit(ObjectFit::Contain));
+            if let Some(pic) = item.picture.and_then(|idx| self.pictures.get(idx)) {
+                node = node.child(img(pic.clone()).size_full().object_fit(ObjectFit::Contain));
             }
             if !item.text.is_empty() {
                 node = node.child(

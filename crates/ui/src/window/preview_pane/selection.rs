@@ -252,11 +252,36 @@ impl Workspace {
         self.preview_pane.locked
     }
 
+    pub(crate) fn step_preview_photo(
+        &self,
+        delta: isize,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.toolbar_settings.preview_pane.visible
+            || !self.pane(self.file_target()).list_focus.is_focused(win)
+            || !self
+                .pane_preview_item(cx)
+                .is_some_and(|v| v.follows_photo(self))
+        {
+            return false;
+        }
+        let Some(viewer) = self.preview_pane.viewer.as_ref() else {
+            return false;
+        };
+        // 翻图会回写列表选择, 等当前 Workspace 借用结束再执行
+        let viewer = viewer.downgrade();
+        win.defer(cx, move |win, cx| {
+            let _ = viewer.update(cx, |v, cx| v.browse(delta, true, win, cx));
+        });
+        true
+    }
+
     pub(crate) fn accept_preview(
         &mut self,
         from: Origin,
         entry: Entry,
-        position: crate::preview::Bookmark,
+        from_window: Option<crate::preview::Bookmark>,
         confirmed: bool,
         win: &mut Window,
         cx: &mut Context<Self>,
@@ -292,6 +317,8 @@ impl Workspace {
         if locked && !same && !confirmed {
             return DockResult::Confirm;
         }
+        let docking = from_window.is_some();
+        let position = from_window.unwrap_or_default();
         let tab = self.pane(origin.0).tab();
         let live =
             tab.id == origin.1 && tab.navigation.pending().is_none() && tab.preview.is_none();
@@ -334,6 +361,11 @@ impl Workspace {
         self.preview_pane.locked = locked || !current;
         self.preview_pane.source = Some(source);
         self.toolbar_settings.preview_pane.visible = true;
+        // 驿站快捷键也会打开窗格, 只有独立窗口成功停靠才更新默认方式
+        if docking {
+            self.preview_handle = None;
+            self.desktop.preview.prefer_pane = true;
+        }
         if self.preview_pane.viewer.is_none() {
             self.preview_pane.viewer = Some(self.new_pane_viewer(entry.clone(), win, cx));
         }

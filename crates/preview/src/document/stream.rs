@@ -394,6 +394,7 @@ impl<R: Read + Seek> Scan<'_, R> {
                 first_line,
             }],
             runs: Vec::new(),
+            rows: Vec::new(),
         };
         if code {
             original.highlight(ext);

@@ -552,6 +552,14 @@ impl Drop for WindowsWindow {
                     RevokeDragDrop(handle).log_err();
                     DestroyWindow(handle).log_err();
                 }
+                let trim = this.state.borrow().renderer.release_large_images();
+                drop(this);
+                if let Some(device) = trim {
+                    // Flush 只提交命令. 等待 GPU 归还上一帧后再请求释放空闲缓冲, 期间只持有设备引用
+                    smol::Timer::after(Duration::from_millis(150)).await;
+                    // 仍在渲染线程, 设备由当前任务持有, 不回收其他窗口在用的资源
+                    unsafe { device.Trim() };
+                }
             })
             .detach();
     }

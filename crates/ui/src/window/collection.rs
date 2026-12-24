@@ -13,6 +13,7 @@ use std::{
     rc::Rc,
 };
 use xfm_platform::{FileId, FileStamp, ObjectKind};
+mod pictures;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -29,6 +30,8 @@ pub(crate) struct Collection {
     anchor: Option<usize>,
     serial: u64,
     scroll: gpui::UniformListScrollHandle,
+    grid_columns: Cell<usize>,
+    zoom: crate::display::ZoomWheel,
     checking: bool,
     copying: bool,
     done: usize,
@@ -194,15 +197,22 @@ impl Collection {
         self.scroll.0.borrow().base_handle.clone()
     }
 
-    pub(crate) fn select_marquee(&mut self, range: std::ops::Range<usize>, additive: bool) {
+    pub(crate) fn select_marquee(
+        &mut self,
+        range: impl IntoIterator<Item = usize>,
+        additive: bool,
+    ) {
         if !additive {
             self.reset_selection();
         }
-        let end = range.end.min(self.items.len());
-        if range.start < end {
-            self.anchor = Some(range.start);
+        let mut indices = range
+            .into_iter()
+            .take_while(|&i| i < self.items.len())
+            .peekable();
+        if let Some(&first) = indices.peek() {
+            self.anchor = Some(first);
             self.selected
-                .extend(self.items[range.start..end].iter().map(|i| i.path.clone()));
+                .extend(indices.map(|i| self.items[i].path.clone()));
         }
         self.note.clear();
         self.update_summary();
@@ -302,8 +312,10 @@ impl Collection {
                 && (!images || xfm_preview::is_image(&preview.0))
             {
                 self.select(idx, false, false);
-                self.scroll
-                    .scroll_to_item(idx, gpui::ScrollStrategy::Center);
+                self.scroll.scroll_to_item(
+                    idx / self.grid_columns.get().max(1),
+                    gpui::ScrollStrategy::Center,
+                );
                 return Some(preview);
             }
         }
@@ -420,6 +432,37 @@ impl Collection {
 }
 
 impl Workspace {
+    pub(crate) fn station_tab(&self) -> Option<PaneId> {
+        if self.desktop.view.hide_collection || self.tools.maximized {
+            return None;
+        }
+        [self.active, self.active.other()].into_iter().find(|&id| {
+            (id == self.active || self.dual_visible())
+                && xfm_core::is_station(self.pane(id).tab().path())
+        })
+    }
+    pub(crate) fn open_station_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.view.hide_collection || self.privacy.active() {
+            return;
+        }
+        for id in [self.active, self.active.other()] {
+            if id != self.active && !self.dual_visible() {
+                continue;
+            }
+            if let Some(index) = self
+                .pane(id)
+                .tabs
+                .iter()
+                .position(|t| xfm_core::is_station(t.path()))
+            {
+                self.switch_tab(id, index, w, cx);
+                self.focus_station(w);
+                return;
+            }
+        }
+        self.new_tab_at(self.active, xfm_core::STATION.into(), w, cx);
+    }
+
     pub(crate) fn over_collection(&self, point: Point<Pixels>) -> bool {
         if self.desktop.view.hide_collection {
             return false;
@@ -428,7 +471,9 @@ impl Workspace {
             .button
             .get()
             .is_some_and(|b| b.contains(&point))
-            || ((self.collection_in_sidebar() || (self.tools.collection() && self.tools.visible))
+            || ((self.station_tab().is_some()
+                || self.collection_in_sidebar()
+                || (self.tools.collection() && self.tools.visible))
                 && self
                     .collection
                     .panel
@@ -588,7 +633,9 @@ impl Workspace {
     }
 
     pub(crate) fn collection_in_sidebar(&self) -> bool {
-        self.station_docked_in_sidebar() && self.desktop.view.station_visible()
+        self.station_tab().is_none()
+            && self.station_docked_in_sidebar()
+            && self.desktop.view.station_visible()
     }
 
     // 重新显示侧边栏后收起临时工具面板, 不影响搜索结果或终端

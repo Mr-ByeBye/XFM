@@ -213,32 +213,13 @@ impl Store {
         {
             return None;
         }
-        let p = self.platform.as_ref();
-        let (mut file, stamp) = xfm_filesystem::preview::local_text(p, path).ok()?;
-        if *modified != stamp.modified
-            || *bytes != Some(stamp.bytes)
-            || stamp.bytes > album::limit(&ext, false, 0)
-        {
-            return None;
-        }
-        let tile = self.resolve(
-            &mut file,
-            Input {
-                path,
-                ext: &ext,
-                stamp,
-                remote: false,
-                edge: *pixels,
-                quality: Quality::Final,
-            },
+        let tile = self.local_tile(
+            path,
+            &ext,
+            *pixels,
+            |stamp| *modified == stamp.modified && *bytes == Some(stamp.bytes),
             || false,
         )?;
-        let ops = p.file_ops()?;
-        if ops.inspect_open_file(&file).ok()?.stamp != stamp
-            || ops.inspect(path).ok()?.stamp.id != stamp.id
-        {
-            return None;
-        }
         let mut square = RgbaImage::new(*pixels, *pixels);
         let w = tile.pixels.width().min(*pixels);
         let h = tile.pixels.height().min(*pixels);
@@ -249,6 +230,92 @@ impl Store {
             ((*pixels - h) / 2).into(),
         );
         Some(square)
+    }
+
+    fn local_tile(
+        &self,
+        path: &Path,
+        ext: &str,
+        edge: u32,
+        accepts: impl FnOnce(FileStamp) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Option<Tile> {
+        let p = self.platform.as_ref();
+        let (mut file, stamp) = xfm_filesystem::preview::local_text(p, path).ok()?;
+        if !accepts(stamp) || stamp.bytes > album::limit(ext, false, 0) || cancel() {
+            return None;
+        }
+        let tile = self.resolve(
+            &mut file,
+            Input {
+                path,
+                ext,
+                stamp,
+                remote: false,
+                edge,
+                quality: Quality::Final,
+            },
+            &cancel,
+        )?;
+        let ops = p.file_ops()?;
+        if cancel()
+            || ops.inspect_open_file(&file).ok()?.stamp != stamp
+            || ops.inspect(path).ok()?.stamp.id != stamp.id
+        {
+            return None;
+        }
+        Some(tile)
+    }
+
+    // 路径引用在命中缓存前仍核对原文件, 剪贴板只从内存解码, 不查文件或写磁盘缓存
+    pub async fn station_image(
+        self: &Arc<Self>,
+        entry: xfm_core::Entry,
+        source: crate::StationSource,
+        edge: u32,
+    ) -> Option<RgbaImage> {
+        if !crate::is_image(&entry) || !(1..=512).contains(&edge) {
+            return None;
+        }
+        let ext = entry.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+        let queue = self.queues.fast.get_or_init(|| workers(3)).as_ref()?;
+        let (tx, rx) = async_channel::bounded(1);
+        let generation = self.generation();
+        let store = Arc::downgrade(self);
+        let job = Box::new(move || {
+            let Some(store) = store.upgrade() else { return };
+            let cancelled = || tx.is_closed() || store.generation() != generation;
+            if cancelled() {
+                return;
+            }
+            let pixels = match source {
+                crate::StationSource::Path(id) => store
+                    .local_tile(
+                        &entry.path,
+                        &ext,
+                        edge,
+                        |stamp| {
+                            stamp.id == id
+                                && Some(stamp.bytes) == entry.size
+                                && stamp.modified == entry.modified
+                        },
+                        cancelled,
+                    )
+                    .map(|tile| tile.pixels),
+                crate::StationSource::Clipboard(bytes) => {
+                    if bytes.len() as u64 > album::limit(&ext, false, 0) {
+                        return;
+                    }
+                    album::decode_bytes(store.platform.as_ref(), &bytes, &ext, edge, &cancelled)
+                        .map(|v| v.0)
+                }
+            };
+            if !cancelled() {
+                let _ = tx.try_send(pixels);
+            }
+        });
+        queue.send(job).await.ok()?;
+        rx.recv().await.ok()?
     }
 }
 
@@ -270,6 +337,37 @@ mod tests {
         fn preview_summary_access(&self, _: &Path) -> PreviewAccess {
             PreviewAccess::Local
         }
+    }
+    #[test]
+    fn station_clipboard_uses_memory_only_and_limits_bad_requests() {
+        use crate::StationSource;
+        let store = Store::new(Arc::new(Local), None, ThumbnailSettings::default());
+        let image = RgbaImage::from_pixel(48, 24, image::Rgba([255, 0, 0, 255]));
+        let mut data = io::Cursor::new(Vec::new());
+        image.write_to(&mut data, image::ImageFormat::Png).unwrap();
+        let bytes: Arc<[u8]> = data.into_inner().into();
+        let entry = xfm_core::Entry {
+            path: "virtual/clipboard.png".into(),
+            name: "clipboard.png".into(),
+            extension: Some("png".into()),
+            kind: xfm_core::Kind::File,
+            symlink: false,
+            hidden: false,
+            size: Some(bytes.len() as u64),
+            modified: None,
+            details: Default::default(),
+        };
+        let load = |source, edge| {
+            futures_lite::future::block_on(store.station_image(entry.clone(), source, edge))
+        };
+        let pixels = load(StationSource::Clipboard(bytes.clone()), 24).unwrap();
+        assert_eq!(pixels.dimensions(), (24, 12));
+        assert_eq!(pixels.get_pixel(5, 5).0, [0, 0, 255, 255]);
+        assert!(load(StationSource::Clipboard(bytes), 513).is_none());
+        assert!(load(StationSource::Clipboard(Arc::from(&b"invalid"[..])), 24).is_none());
+        assert!(load(StationSource::Path(xfm_platform::FileId(1, 2)), 24).is_none());
+        assert_eq!(store.ram.lock().unwrap().bytes, 0);
+        assert!(store.writer.get().is_none());
     }
     #[test]
     fn disk_hit_respects_network_setting_and_clear_across_restarts() {

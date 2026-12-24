@@ -18,6 +18,7 @@ pub(super) fn new_default(id: &str) -> bool {
             | "PasteMoveItems"
             | "ManageWorkspaces"
             | "CommandPalette"
+            | "ManageFileTags"
             | "LinkBrowse"
             | "ToggleCompare"
             | "CompareDeep"
@@ -121,6 +122,7 @@ fn title(action: &str, key: &str) -> &'static str {
         "FastDelete" => xfm_core::tr("快速删除(永久)"),
         "RecycleSelected" => xfm_core::DeleteMode::Recycle.label(),
         "RenameItem" => xfm_core::tr("重命名"),
+        "ManageFileTags" => xfm_core::tr("管理文件标签"),
         "BatchRename" => xfm_core::tr("批量重命名"),
         "CancelInlineRename" => xfm_core::tr("取消重命名"),
         "CancelFileDrag" => xfm_core::tr("取消文件拖动"),

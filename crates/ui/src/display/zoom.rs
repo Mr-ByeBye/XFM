@@ -24,7 +24,18 @@ pub(crate) struct Scale {
     pub(super) size: u16,
 }
 
+// 缩放相对当前视图的默认尺寸计算, 与界面缩放及显示器 DPI 无关
+pub(crate) fn zoom_percent(size: u16, base: u16) -> Option<u32> {
+    let base = u32::from(base);
+    let percent = (u32::from(size) * 100 + base / 2).checked_div(base)?;
+    (percent != 100).then_some(percent)
+}
+
 impl Display {
+    pub(crate) fn zoom_percent(self) -> Option<u32> {
+        zoom_percent(self.icon_size() as u16, self.preset().icon_size() as u16)
+    }
+
     // 旧会话已用 0..=6 表示七个视图. 菜单在中间插入新项不能改变这些编号.
     const STORED: [Self; 9] = [
         Self::Details,
@@ -87,7 +98,7 @@ impl Display {
         })
     }
 
-    fn step(self, up: bool) -> Self {
+    pub(crate) fn step(self, up: bool) -> Self {
         let size = self.icon_size() as u16;
         let sizes = if self.preset() == Self::Photos {
             PHOTO_SIZES
@@ -134,6 +145,24 @@ pub(crate) struct ZoomWheel {
 }
 
 impl ZoomWheel {
+    pub(crate) fn reflow(
+        &mut self,
+        old: Grid,
+        new: Grid,
+        top: Pixels,
+        height: Pixels,
+        count: usize,
+        focus: Option<usize>,
+    ) -> Pixels {
+        let at = if let Some(index) = focus {
+            self.top_item = None;
+            anchor_offset(old, new, top, height, index)
+        } else {
+            self.top_offset(old, new, top)
+        };
+        let max = (new.height * count.div_ceil(new.cols) - height).max(px(0.));
+        at.clamp(px(0.), max)
+    }
     // 目标可能落在新首行的中间. 继续缩放时保留这一项, 避免每次都取第一列而向前漂移.
     fn top_offset(&mut self, old: Grid, new: Grid, top: Pixels) -> Pixels {
         let row = old.row(top);
@@ -148,7 +177,7 @@ impl ZoomWheel {
     }
 
     // Windows 的系统滚动行数由用户决定. 常规整刻度只进一档, 触控板小位移合并.
-    fn turn(&mut self, delta: ScrollDelta, now: Instant) -> Option<bool> {
+    pub(crate) fn turn(&mut self, delta: ScrollDelta, now: Instant) -> Option<bool> {
         let dy = f32::from(delta.pixel_delta(theme::ROW).y);
         if !dy.is_finite() || dy == 0. {
             return None;
@@ -248,15 +277,11 @@ pub(super) fn restore_anchor(tab: &mut DirectoryTab, scroll: &ScrollHandle, next
         });
     let header = |mode: Display| if mode.details() { theme::ROW } else { px(0.) };
     let height = (size.height + header(tab.display) - header(next)).max(px(1.));
-    let at = if let Some(index) = focus {
-        tab.zoom_wheel.top_item = None;
-        anchor_offset(old, new, top, height, index)
-    } else {
-        tab.zoom_wheel.top_offset(old, new, top)
-    };
-    let max = (new.height * list.order.len().div_ceil(new.cols) - height).max(px(0.));
+    let at = tab
+        .zoom_wheel
+        .reflow(old, new, top, height, list.order.len(), focus);
     tab.scroll.0.borrow_mut().deferred_scroll_to_item = None;
-    scroll.set_offset(point(px(0.), -at.clamp(px(0.), max)));
+    scroll.set_offset(point(px(0.), -at));
 }
 
 fn anchor_offset(old: Grid, new: Grid, top: Pixels, height: Pixels, index: usize) -> Pixels {
@@ -269,6 +294,39 @@ fn anchor_offset(old: Grid, new: Grid, top: Pixels, height: Pixels, index: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_zoom_is_relative_to_the_view_and_survives_restore() {
+        for mode in Display::MODES {
+            assert_eq!(mode.zoom_percent(), None);
+        }
+        for (mode, size, expected) in [
+            (Display::Thumbnails, 116, 116),
+            (Display::Thumbnails, 88, 88),
+            (Display::Details, 20, 133),
+            (Display::Large, 100, 192),
+            (Display::Photos, 120, 75),
+        ] {
+            let zoomed = mode.at_size(size);
+            let (index, saved_size) = zoomed.saved().unwrap();
+            let restored = Display::restored(&saved(index, saved_size));
+            assert_eq!(restored.zoom_percent(), Some(expected));
+            assert_eq!(
+                restored.at_size(mode.icon_size() as u16).zoom_percent(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn station_footer_hides_the_default_and_rounds_each_size() {
+        let base = xfm_core::ViewOptions::default().station_thumb_size;
+        assert_eq!(zoom_percent(base, base), None);
+        assert_eq!(zoom_percent(68, base), Some(50));
+        assert_eq!(zoom_percent(116, base), Some(85));
+        assert_eq!(zoom_percent(160, base), Some(118));
+        assert_eq!(zoom_percent(192, base), Some(141));
+    }
 
     fn saved(mode: u8, icon_size: u16) -> DirectoryView {
         DirectoryView {

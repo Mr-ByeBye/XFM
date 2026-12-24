@@ -46,7 +46,7 @@ fn begin_box_selection(blank: bool, dragging_item: bool) -> bool {
 enum Target {
     Files(PaneId, usize),
     Bucket(PaneId, usize),
-    Station { height: Pixels, extend: bool },
+    Station { grid: Grid, extend: bool },
 }
 
 pub struct Marquee {
@@ -119,9 +119,7 @@ impl Marquee {
         event: &MouseDownEvent,
         scroll: &gpui::ScrollHandle,
     ) -> Self {
-        let mut marker = Self::station(event, scroll, px(1.));
-        marker.target = Target::Bucket(pane, serial);
-        marker
+        Self::new(event, scroll, Target::Bucket(pane, serial))
     }
     pub(crate) fn bucket_area(
         &self,
@@ -135,16 +133,19 @@ impl Marquee {
         }
         self.region(grid, scroll.bounds(), scroll.offset().y)
     }
-    pub(crate) fn station(
-        event: &MouseDownEvent,
-        scroll: &gpui::ScrollHandle,
-        height: Pixels,
-    ) -> Self {
-        Self {
-            target: Target::Station {
-                height,
+    pub(crate) fn station(event: &MouseDownEvent, scroll: &gpui::ScrollHandle, grid: Grid) -> Self {
+        Self::new(
+            event,
+            scroll,
+            Target::Station {
+                grid,
                 extend: event.modifiers.shift,
             },
+        )
+    }
+    fn new(event: &MouseDownEvent, scroll: &gpui::ScrollHandle, target: Target) -> Self {
+        Self {
+            target,
             origin: event.position,
             content_y: event.position.y - scroll.bounds().top() - scroll.offset().y,
             end: event.position,
@@ -157,19 +158,11 @@ impl Marquee {
     }
 
     pub(crate) fn station_area(&self, scroll: &gpui::ScrollHandle) -> Option<MarqueeArea> {
-        let Target::Station { height, .. } = self.target else {
+        let Target::Station { grid, .. } = self.target else {
             return None;
         };
         let bounds = scroll.bounds();
-        self.region(
-            Grid {
-                cols: 1,
-                height,
-                cell: bounds.size.width.max(px(1.)),
-            },
-            bounds,
-            scroll.offset().y,
-        )
+        self.region(grid, bounds, scroll.offset().y)
     }
 
     pub(crate) fn file_area(
@@ -460,12 +453,16 @@ impl Workspace {
                 self.finish_bucket_marquee(pane, id, &drag, cx);
                 return;
             }
-            Target::Station { height, extend } => {
+            Target::Station { grid, extend } => {
                 if !self.collection_busy() && !self.privacy.active() {
                     if let Some(area) = drag.station_area(&self.collection.scroll_handle()) {
-                        self.collection.select_marquee(area.indices, drag.additive);
+                        self.collection.select_marquee(
+                            area.indices.clone().filter(|&i| area.contains(i)),
+                            drag.additive,
+                        );
                     } else {
-                        let idx = (f32::from(drag.content_y) / f32::from(height)).floor() as usize;
+                        let x = drag.origin.x - self.collection.scroll_handle().bounds().left();
+                        let idx = grid.index(x, drag.content_y);
                         self.collection.select(idx, drag.additive, extend);
                     }
                 }

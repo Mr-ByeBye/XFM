@@ -116,7 +116,12 @@ impl Workspace {
             return self.sftp_form(id, Some(profile), editing, w, cx);
         }
         if profile.file_service {
-            return self.remote_profile_form(id, "https://", Some(profile), w, cx);
+            let scheme = if profile.ftp.is_some() {
+                "ftps://"
+            } else {
+                "https://"
+            };
+            return self.remote_profile_form(id, scheme, Some(profile), w, cx);
         }
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;

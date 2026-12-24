@@ -1,6 +1,6 @@
 //! 文件协议共享目录模型及任务清单, 不经过对象签名和分片接口
 use super::*;
-use crate::remote::{Entry, Location, sftp};
+use crate::remote::{Entry, Location, ftp, sftp};
 
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,7 @@ pub(in crate::remote) trait Session {
         key: &str,
         version: &str,
         size: u64,
-        out: &mut dyn Write,
+        out: &mut (dyn Write + Send),
         p: &Progress,
     ) -> io::Result<()>;
     fn put(&mut self, key: &str, file: File, size: u64, p: &Progress) -> io::Result<()>;
@@ -58,13 +58,21 @@ impl Connection {
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| io::ErrorKind::Other)?;
-        let protocol = if root.secure_shell() {
+        let protocol = if let Some(opts) = root.ftp {
+            if opts.security == xfm_core::FtpSecurity::Plain {
+                "FTP"
+            } else {
+                "FTPS"
+            }
+        } else if root.secure_shell() {
             "SFTP"
         } else {
             "WebDAV"
         };
         let profile = BucketProfile {
             file_service: true,
+            ftp: root.ftp,
+            read_only: root.ftp.is_some(),
             ssh: root.auth.ssh.clone(),
             anonymous: root.auth.user.is_empty(),
             id: hex(&nonce),
@@ -102,6 +110,12 @@ impl Connection {
         let p = Arc::make_mut(&mut c.profile);
         p.label = if label.is_empty() { host } else { label.into() };
         p.remembered = remember && !p.anonymous;
+        if p.remembered
+            && p.ftp
+                .is_some_and(|o| o.security == xfm_core::FtpSecurity::Plain)
+        {
+            return Err(input());
+        }
         Ok(c)
     }
     // 仅重新输入登录信息时复用已保存的标识, 不替换连接或撤销其他标签.
@@ -123,7 +137,9 @@ impl Connection {
         if !account(&p.id) || p.anonymous != user.is_empty() {
             return Err(input());
         }
-        let loc = if let Some(ssh) = p.ssh.clone() {
+        let loc = if let Some(options) = p.ftp {
+            Location::ftp(&p.endpoint, user, password, options)?
+        } else if let Some(ssh) = p.ssh.clone() {
             Location::parse(&p.endpoint, user, String::new())?.with_ssh(ssh, password)?
         } else {
             Location::parse(&p.endpoint, user, password)?
@@ -152,7 +168,10 @@ impl Connection {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let root = self.files.as_ref().ok_or_else(input)?;
-        if root.secure_shell() {
+        if root.ftp.is_some() {
+            // 每条 curl 请求已在 Progress::run 中取得并发许可
+            f(&mut ftp::Reader(root))
+        } else if root.secure_shell() {
             sftp::session(root, p, f)
         } else {
             let _permit = Permit::acquire(p.background)?;
@@ -195,7 +214,12 @@ pub(super) fn list(
         }
         let key = format!("{prefix}{}{}", e.name, if e.folder { "/" } else { "" });
         let tag = e.version.as_deref().and_then(version);
-        let modified = if c.files.as_ref().is_some_and(Location::secure_shell) {
+        let modified = if c.profile.ftp.is_some() {
+            tag.as_ref()
+                .and_then(|v| v.trim_matches('"').split('-').next()?.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .and_then(|n| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(n)))
+        } else if c.files.as_ref().is_some_and(Location::secure_shell) {
             tag.as_ref()
                 .and_then(|v| v.trim_matches('"').split('-').next()?.parse::<u32>().ok())
                 .map(|n| std::time::UNIX_EPOCH + Duration::from_secs(n.into()))

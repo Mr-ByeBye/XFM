@@ -199,6 +199,7 @@ impl DirectoryTab {
             && !self.search.exact
             && !self.search.regex
             && !self.search.query.is_empty()
+            && !self.search.query.trim().starts_with("tag:")
             && !xfm_filesystem::search::special(&self.search.query)
             && !self.search.query.contains(['*', '?'])
     }
@@ -224,6 +225,7 @@ impl DirectoryTab {
 
     fn search_request(&self, detached: bool, mode: SearchRun) -> Request {
         Request {
+            tags: None,
             case_sensitive: self.search.case_sensitive,
             exact: self.search.exact,
             source: match self.search.scope {
@@ -652,7 +654,10 @@ impl Workspace {
         }
         let key = tab.id;
         let sort = tab.sort;
-        let request = tab.search_request(id == PaneId::Results, mode);
+        let mut request = tab.search_request(id == PaneId::Results, mode);
+        if !request.exact && !request.regex && request.text.trim().starts_with("tag:") {
+            request.tags = Some(self.marks.tags());
+        }
         let mut base = tab.take_base(&request);
         let refining = base.is_some();
         tab.search.error = None;
@@ -727,6 +732,7 @@ impl Workspace {
                         .with_hits(hits.into_inner())
                 })
             } else if !advanced
+                && request.tags.is_none()
                 && !refining
                 && let Source::List(dir) = &request.source
                 && !request.case_sensitive

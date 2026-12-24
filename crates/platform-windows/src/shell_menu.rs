@@ -85,6 +85,36 @@ impl Pidl {
     }
 }
 
+// CIDA 使用桌面作为公共父目录, 后面都是完整 PIDL. 不把跨目录同名项拼接到第一个父目录下
+pub(super) fn drag_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    use windows::Win32::UI::Shell::ILGetSize;
+    let header = (paths.len() + 2) * size_of::<u32>();
+    let mut bytes = vec![0; header + 2];
+    bytes[..4].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(header as u32).to_le_bytes());
+    for (i, path) in paths.iter().enumerate() {
+        if crate::preview::summary_access(path) != xfm_platform::PreviewAccess::Local {
+            return None;
+        }
+        let id = Pidl::parse(path).ok()?;
+        if id.0.is_null() {
+            return None;
+        }
+        // 仅在 PIDL 所属的后台 STA 读取 Shell 给出的长度, 在释放前复制到独立数据块
+        unsafe {
+            let len = ILGetSize(Some(id.0)) as usize;
+            if len < 2 || bytes.len().checked_add(len)? > 1024 * 1024 {
+                return None;
+            }
+            let offset = bytes.len() as u32;
+            let start = (i + 2) * 4;
+            bytes[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+            bytes.extend_from_slice(std::slice::from_raw_parts(id.0.cast::<u8>(), len));
+        }
+    }
+    Some(bytes)
+}
+
 impl Drop for Pidl {
     fn drop(&mut self) {
         unsafe {

@@ -151,6 +151,7 @@ enum Change {
     #[cfg(windows)]
     ConfirmExternalSameVolume(bool),
     DirectFolder(bool),
+    ClickRename(bool),
     CapacityTotal(Option<bool>),
     SeparateExtension(bool),
     Language(String),
@@ -718,6 +719,7 @@ impl Settings {
                         workspace.desktop.confirm_external_same_volume = value
                     }
                     Change::Language(code) => workspace.desktop.language = code,
+                    Change::ClickRename(value) => workspace.desktop.click_rename = value,
                     Change::DirectFolder(value) => workspace.desktop.direct_folder = value,
                     Change::CapacityTotal(value) => workspace.desktop.view.capacity_total = value,
                     Change::SeparateExtension(value) => {

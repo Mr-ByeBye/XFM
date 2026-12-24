@@ -234,7 +234,7 @@ impl Plan {
             && connection
                 .files
                 .as_ref()
-                .is_some_and(|loc| !loc.secure_shell());
+                .is_some_and(|loc| loc.url.scheme() == "https");
         std::thread::scope(|scope| -> io::Result<()> {
             // 只再借一个后台名额, 其余连接仍能浏览. 无空闲名额时按原顺序执行
             let (tx, rx) = std::sync::mpsc::sync_channel::<(Step, Option<Created>)>(1);

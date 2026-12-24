@@ -116,9 +116,16 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
+#[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+mod turbo;
+
 pub(super) fn decode(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
     if data.is_empty() || data.len() > 32 * 1024 * 1024 || !(1..=4096).contains(&edge) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    if let Some(image) = turbo::decode(data, edge) {
+        return Some(image);
     }
     render(edge, |factory| {
         // 输入复制到内存流, 由 WIC 解码器持有该流
@@ -138,8 +145,20 @@ pub(super) fn decode_large(
 ) -> Option<PreviewBitmap> {
     use std::os::windows::io::AsRawHandle;
     use xfm_platform::LargeImageFormat;
-    if file.metadata().ok()?.len() > xfm_platform::LARGE_IMAGE_BYTES as u64 {
+    let len = file.metadata().ok()?.len();
+    if len > xfm_platform::LARGE_IMAGE_BYTES as u64 || !(1..=4096).contains(&edge) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    if matches!(format, LargeImageFormat::Jpeg) {
+        use std::io::Seek;
+        // 使用通过身份校验的同一文件句柄, 回退时从头交给 WIC
+        let mut reader = file;
+        reader.rewind().ok()?;
+        if let Some(image) = turbo::file(file, len, edge) {
+            return Some(image);
+        }
+        reader.rewind().ok()?;
     }
     let expected = match format {
         LargeImageFormat::Jpeg => GUID_ContainerFormatJpeg,
@@ -267,6 +286,58 @@ mod tests {
         .unwrap();
         out.into_inner()
     }
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    fn scaled_jpeg_uses_turbo_for_both_orientations_and_odd_dimensions() {
+        use std::io::Write;
+        for (w, h) in [(801, 401), (401, 801), (511, 383), (17, 9)] {
+            let bytes = sample(w, h, ImageFormat::Jpeg);
+            for edge in [1, 64, 128, 200, 400, 512] {
+                if edge >= w.max(h) {
+                    continue;
+                }
+                let img = turbo::decode(&bytes, edge).expect("direct TurboJPEG path");
+                let scale = |d: u32| (d * edge / w.max(h)).max(1);
+                assert_eq!(img.source, (w, h));
+                assert_eq!((img.width, img.height), (scale(w), scale(h)));
+                assert_eq!(img.bgra.len(), (img.width * img.height * 4) as usize);
+                assert!(img.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(&bytes).unwrap();
+                let disk = decode_large(&file, xfm_platform::LargeImageFormat::Jpeg, edge).unwrap();
+                assert_eq!(img.bgra, disk.bgra);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    fn jpeg_rejects_incomplete_or_unscaled_fast_path_and_keeps_wic_fallback() {
+        use std::io::Write;
+        let bytes = sample(87, 43, ImageFormat::Jpeg);
+        for input in [
+            &bytes[..3],
+            &bytes[..bytes.len() / 2],
+            &[][..],
+            &sample(40, 20, ImageFormat::Png),
+        ] {
+            assert!(turbo::decode(input, 32).is_none());
+        }
+        for edge in [0, 87, 128, 4097] {
+            assert!(turbo::decode(&bytes, edge).is_none());
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let plain = decode(&bytes, 128).unwrap();
+        assert_eq!(plain.source, (87, 43));
+        assert_eq!(
+            plain.bgra,
+            decode_large(&file, xfm_platform::LargeImageFormat::Jpeg, 128)
+                .unwrap()
+                .bgra
+        );
+    }
+
     #[test]
     fn large_preview_scales_from_the_open_handle_without_taking_ownership() {
         use std::io::{Seek, Write};

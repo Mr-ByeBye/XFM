@@ -118,7 +118,7 @@ fn r2_host(host: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write;
@@ -141,7 +141,7 @@ pub fn profile(mut p: BucketProfile) -> io::Result<BucketProfile> {
             .map_err(|_| io::ErrorKind::Other)?;
         p.id = hex(&bytes);
     }
-    if p.ssh.is_some() || p.file_service || p.anonymous || !account(&p.id) {
+    if p.ssh.is_some() || p.ftp.is_some() || p.file_service || p.anonymous || !account(&p.id) {
         return Err(input());
     }
     let raw = p.endpoint.trim().trim_end_matches('/');
@@ -228,6 +228,18 @@ fn target(p: &BucketProfile) -> String {
     let mut h = Sha256::new();
     if p.file_service {
         h.update(b"xfm-file-login-v1\0");
+        if let Some(ftp) = p.ftp {
+            // 凭据限定到原来的 TLS 类型和数据连接方式, 不能通过编辑配置降级为明文
+            h.update(b"ftp-v1\0");
+            h.update([
+                match ftp.security {
+                    xfm_core::FtpSecurity::ExplicitTls => 1,
+                    xfm_core::FtpSecurity::ImplicitTls => 2,
+                    xfm_core::FtpSecurity::Plain => 3,
+                },
+                u8::from(ftp.active),
+            ]);
+        }
         if let Some(ssh) = &p.ssh {
             h.update(b"ssh-v2\0");
             h.update(ssh.host_key.as_bytes());

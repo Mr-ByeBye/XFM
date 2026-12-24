@@ -126,9 +126,7 @@ impl Preview {
         if dy == 0. || self.dock_confirm {
             return;
         }
-        if (self.pane.is_none() || self.album_single())
-            && e.modifiers.control == self.prefs.wheel_zoom
-        {
+        if e.modifiers.control == self.prefs.wheel_zoom && self.can_browse_photo(cx) {
             let delta = self.wheel.turns(e.delta);
             if delta != 0 {
                 self.browse(delta, true, win, cx);
@@ -153,7 +151,9 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         stage = stage.on_scroll_wheel(cx.listener(Self::picture_wheel));
-        let (Some(image), Some((w, h))) = (&self.image, self.source) else {
+        let (Some(image), Some((w, h))) =
+            (self.image.as_ref().or(self.draft.as_ref()), self.source)
+        else {
             if let Some(old) = &self.leaving {
                 let b = old.area;
                 stage = stage.child(
