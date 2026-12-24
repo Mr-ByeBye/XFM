@@ -38,7 +38,10 @@ const FALLBACK_PIXELS: &str = "缩略图生成失败, 原图超过完整解码�
 const FALLBACK_MEMORY: &str = "缩略图生成失败, 完整解码需要的像素内存超过 64 MiB";
 
 // 普通预览,缩放回退和大图头部检查共用格式分派与解码预算
-fn still_decoder(data: &[u8], format: ImageFormat) -> Result<impl ImageDecoder + '_, &'static str> {
+pub(crate) fn still_decoder(
+    data: &[u8],
+    format: ImageFormat,
+) -> Result<impl ImageDecoder + '_, &'static str> {
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
     reader.limits(limits());
     reader.into_decoder().map_err(decode_error)
@@ -96,6 +99,7 @@ pub enum Output<I> {
     Archive(Box<super::archive::Archive>),
     Workbook(Arc<crate::table::Xlsx>),
     Delimited(Document, Arc<crate::table::Sheet>),
+    Reading(Box<crate::reading::Opened>),
     Document(Document),
     Text(document::stream::Slice, document::stream::Port),
     TextUpdate(u64, document::stream::Update),
@@ -144,6 +148,7 @@ impl Target {
     }
 }
 struct Request<I> {
+    reading_root: Option<std::path::PathBuf>,
     render: fn(RgbaImage) -> I,
     file: Entry,
     target: Target,
@@ -193,6 +198,7 @@ impl<I: Clone + Send + 'static> Workers<I> {
 /// 每个窗口独占一个 Provider. render 只在后台封装 BGRA 帧, 不操作窗口.
 /// I 应为可共享的轻量句柄
 pub struct Provider<I> {
+    reading_root: Option<std::path::PathBuf>,
     tx: Sender<Request<I>>,
     render: fn(RgbaImage) -> I,
     workers: Arc<Workers<I>>,
@@ -222,6 +228,7 @@ impl<I: Clone + Send + 'static> Provider<I> {
         let weak = rx.downgrade();
         workers.start(rx, true)?;
         Ok(Self {
+            reading_root: None,
             tx,
             render,
             workers,
@@ -229,6 +236,10 @@ impl<I: Clone + Send + 'static> Provider<I> {
             extra: AtomicBool::new(false),
             ahead: prefetch::Queue::default(),
         })
+    }
+    pub fn with_reading_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.reading_root = root;
+        self
     }
     pub fn request(
         &self,
@@ -338,6 +349,7 @@ impl<I: Clone + Send + 'static> Provider<I> {
             eprintln!("无法启动备用预览线程: {e}");
         }
         let _ = self.tx.force_send(Request {
+            reading_root: self.reading_root.clone(),
             render: self.render,
             file,
             edge,
@@ -360,7 +372,7 @@ fn bgra(mut pixels: RgbaImage) -> RgbaImage {
     }
     pixels
 }
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
@@ -377,7 +389,7 @@ fn is_split_archive(path: &std::path::Path, ext: &str) -> bool {
                 .is_some_and(|v| v.eq_ignore_ascii_case(std::ffi::OsStr::new("7z"))))
 }
 fn supported(ext: &str) -> bool {
-    crate::embedded::supports(ext)
+    (!ext.eq_ignore_ascii_case("epub") && crate::embedded::supports(ext))
         || [
             "png", "bmp", "gif", "webp", "ico", "jpg", "jpeg", "jpe", "tif", "tiff", "svg", "avif",
         ]
@@ -698,6 +710,32 @@ impl<I: Clone + Send + 'static> Request<I> {
                             && super::media::playback_mime(&ext).is_some()))))
         {
             let _ = self.out.send_blocking(Output::NativePreview);
+            return;
+        }
+        if access.readable() && entry.kind == Kind::File && ext == "epub" && child_id.is_none() {
+            let result = xfm_filesystem::preview::with_checked_file(
+                platform,
+                &entry.path,
+                expected,
+                read_limit,
+                &|| self.out.is_closed(),
+                |file, _| {
+                    crate::epub::open(
+                        file.try_clone()?,
+                        &entry.path,
+                        self.reading_root.as_deref(),
+                        &|| self.out.is_closed(),
+                    )
+                },
+            );
+            let output = match result {
+                Ok(book) => Output::Reading(Box::new(book)),
+                Err(_) => Output::Info(
+                    None,
+                    xfm_core::tr("EPUB 无法打开, 文件损坏, 受保护或超出限制"),
+                ),
+            };
+            let _ = self.out.send_blocking(output);
             return;
         }
         if access.readable() && entry.kind == Kind::File && crate::embedded::supports(&ext) {
@@ -1446,6 +1484,7 @@ mod tests {
         assert!(docked.recv_blocking().is_err(), "docked animation played");
         let (out, rx) = async_channel::bounded(1);
         let mut request = Request {
+            reading_root: None,
             render: Arc::new,
             target: Target::Pane(PaneOptions::default()),
             icon_size: 0,

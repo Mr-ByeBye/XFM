@@ -297,11 +297,26 @@ fn header_menu_keeps_existing_defaults_and_explicit_hidden_choices() {
     assert_eq!(menu.shown(), &[Size]);
 }
 
-/// 仅保存非敏感定位信息. 登录信息不能随便携配置, 备份或布局复制.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum SshIdentity {
+    #[default]
+    System,
+    Password,
+    PrivateKey(String),
+}
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SshOptions {
+    pub identity: SshIdentity,
+    pub host_key: String,
+}
+
+/// 仅保存非敏感定位信息, 登录凭据不写入便携配置
 #[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct BucketProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshOptions>,
     pub file_service: bool,
     pub anonymous: bool,
     pub id: String,

@@ -13,6 +13,7 @@ mod entries;
 
 mod path_bar;
 mod remote;
+mod sftp;
 use entries::DirectoryGrid;
 
 pub(super) fn server(text: &str) -> Option<String> {

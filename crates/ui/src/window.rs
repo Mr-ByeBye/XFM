@@ -851,6 +851,13 @@ impl Workspace {
             .as_ref()
             .and_then(|store| store.search_index_path());
 
+        cx.set_global(crate::preview::ReadingRoot(
+            session
+                .store
+                .as_ref()
+                .filter(|s| s.writable())
+                .map(|s| s.instance_profile().0.to_owned()),
+        ));
         let thumbnails = xfm_preview::thumbnails::Store::new(
             platform.clone(),
             session

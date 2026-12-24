@@ -15,6 +15,8 @@ fn format_limit(ext: &str) -> (usize, &'static str) {
         (2 * MIB, tr("无法读取或文本超过 2 MiB"))
     } else if ext == "svg" {
         (2 * MIB, tr("SVG 预览上限为 2 MiB"))
+    } else if ext == "epub" {
+        (32 * MIB, tr("网络 EPUB 预览上限为 32 MiB"))
     } else if supported(ext) {
         (32 * MIB, tr("网络图片预览上限为 32 MiB"))
     } else if ext == "pdf" {
@@ -45,7 +47,7 @@ fn permitted_size(bytes: u64, ext: &str, limit: usize) -> Result<(), Hold> {
 }
 
 fn policy(entry: &Entry, ext: &str, options: NetworkOptions, manual: bool) -> Result<usize, Hold> {
-    let common = supported(ext) || document::supports(ext) || ext == "pdf";
+    let common = ext == "epub" || supported(ext) || document::supports(ext) || ext == "pdf";
     let other = crate::package::supports(ext) || matches!(ext, "7z" | "rar");
     if entry.kind != Kind::File || !(common || other) {
         // 网络目录,可执行文件,音视频和未支持的格式一律不主动探测.

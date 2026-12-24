@@ -1,0 +1,488 @@
+// XFMBook, modified from rbook 0.7.13 by Devin Sterling (Apache-2.0).
+//! UTF-8 XML parsing
+
+use crate::ebook::element::{Attribute, AttributesData};
+use crate::ebook::errors::FormatError;
+use crate::util::str::StringExt;
+use quick_xml::Error as QError;
+use quick_xml::encoding::EncodingError;
+use quick_xml::escape;
+use quick_xml::events::attributes::{Attribute as QAttribute, Attributes as QAttributes};
+use quick_xml::events::{BytesCData, BytesEnd, BytesRef, BytesStart, BytesText, Event as QEvent};
+use std::borrow::Cow;
+use std::str::{self, Utf8Error};
+
+pub(crate) type XmlResult<T> = Result<T, XmlError>;
+
+#[derive(thiserror::Error, Debug)]
+pub(crate) enum XmlError {
+    #[error("XML structure limit exceeded")]
+    Limit,
+    /// An error propagated from [`quick_xml`].
+    #[error(transparent)]
+    QError(#[from] QError),
+    #[error(transparent)]
+    InvalidUtf8(#[from] Utf8Error),
+}
+
+impl From<EncodingError> for XmlError {
+    fn from(error: EncodingError) -> Self {
+        Self::QError(QError::Encoding(error))
+    }
+}
+
+impl From<XmlError> for FormatError {
+    fn from(error: XmlError) -> Self {
+        // Erase `XmlError` when converting it into `Unparsable`
+        Self::Unparsable(match error {
+            XmlError::QError(error) => Box::new(error),
+            XmlError::Limit => Box::new(XmlError::Limit),
+            XmlError::InvalidUtf8(error) => Box::new(error),
+        })
+    }
+}
+
+pub(crate) enum XmlEvent<'a> {
+    /// Represent a start element:
+    /// - `<start x="y"></start>`
+    /// - `<start x="y"/>`
+    Start(XmlStartElement<'a>),
+    End(BytesEnd<'a>),
+    Text(BytesText<'a>),
+    CData(BytesCData<'a>),
+    CharRef(XmlCharRef<'a>),
+    Eof,
+    /// Skipped events:
+    /// - [`QEvent::Comment`]
+    /// - [`QEvent::Decl`]
+    /// - [`QEvent::PI`]
+    /// - [`QEvent::DocType`]
+    Skipped,
+}
+
+impl<'a> XmlEvent<'a> {
+    fn new(ctx: XmlContext, event: QEvent<'a>) -> Self {
+        match event {
+            // `Start` and `Empty` are merged for convenience.
+            // - `XmlStartElement::is_self_closing` indicates if the element is empty.
+            QEvent::Start(el) => XmlEvent::Start(XmlStartElement::new(ctx, el, false)),
+            QEvent::Empty(el) => XmlEvent::Start(XmlStartElement::new(ctx, el, true)),
+            QEvent::End(el) => XmlEvent::End(el),
+            QEvent::Text(text) => XmlEvent::Text(text),
+            QEvent::CData(text) => XmlEvent::CData(text),
+            QEvent::GeneralRef(char_ref) => XmlEvent::CharRef(XmlCharRef::new(ctx, char_ref)),
+            QEvent::Eof => XmlEvent::Eof,
+            _ => XmlEvent::Skipped,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct XmlContext {
+    config: XmlConfig,
+}
+
+impl XmlContext {
+    fn unescape_value(&self, text: Cow<'_, str>) -> XmlResult<String> {
+        match escape::unescape_with(&text, crate::entities::resolve) {
+            Ok(unescaped) => match unescaped {
+                Cow::Owned(unescaped) => Ok(unescaped),
+                Cow::Borrowed(text) => Ok(text.to_owned()),
+            },
+            Err(error) if self.config.strict => Err(XmlError::QError(error.into())),
+            Err(_) => Ok(text.into_owned()),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct XmlConfig {
+    pub(crate) strict: bool,
+}
+
+pub(crate) struct XmlReader<'a> {
+    reader: quick_xml::Reader<&'a [u8]>,
+    depth: usize,
+    remaining: usize,
+    config: XmlConfig,
+}
+
+impl<'a> XmlReader<'a> {
+    pub(crate) fn from_bytes(config: XmlConfig, reader: &'a [u8]) -> Self {
+        Self {
+            reader: quick_xml::Reader::from_reader(reader),
+            depth: 0,
+            remaining: 240_000,
+            config,
+        }
+    }
+
+    fn ctx(&self) -> XmlContext {
+        XmlContext {
+            config: self.config,
+        }
+    }
+
+    /// If `event` is [`Some`], takes the [`Event`] and returns it,
+    /// otherwise invokes [`Self::next`].
+    pub(crate) fn take_or_next(
+        &mut self,
+        event: &mut Option<XmlEvent<'a>>,
+    ) -> Option<XmlResult<XmlEvent<'a>>> {
+        event.take().map(Ok).or_else(|| self.next())
+    }
+
+    /// Retrieve all text until a designated stopping point.
+    /// During the process, when the stopping point is reached,
+    /// the event that caused the stop is consumed from the reader,
+    /// which may need to also be read by the caller.
+    fn get_text(
+        &mut self,
+        mut is_stop: impl FnMut(&XmlEvent) -> bool,
+    ) -> XmlResult<(Option<XmlEvent<'a>>, String)> {
+        let mut value = String::new();
+        let mut consumed_event = None;
+
+        for result in self {
+            let event = result?;
+
+            if is_stop(&event) {
+                value.trim_in_place();
+                consumed_event.replace(event);
+                break;
+            }
+            match event {
+                XmlEvent::Text(mut text) => Self::handle_text(&mut value, &mut text)?,
+                XmlEvent::CData(cdata) => Self::handle_cdata(&mut value, &cdata)?,
+                XmlEvent::CharRef(char_ref) => char_ref.decode_into(&mut value)?,
+                _ => {}
+            }
+        }
+        Ok((consumed_event, value))
+    }
+
+    /// Retrieve consolidated text for a specified element up to its end tag.
+    pub(crate) fn get_element_text(&mut self, start: &XmlStartElement<'_>) -> XmlResult<String> {
+        self.get_text(|event| matches!(event, XmlEvent::End(el) if el.name().0 == start.name()))
+            .map(|(_, text)| text)
+    }
+
+    /// See [`Self::get_text`]
+    pub(crate) fn get_text_till_either(
+        &mut self,
+        start: &str,
+        till: &str,
+    ) -> XmlResult<(Option<XmlEvent<'a>>, String)> {
+        self.get_text(|event| {
+            let predicate = |el| el == start || el == till;
+
+            match event {
+                XmlEvent::Start(el) if predicate(el.name()) => true,
+                XmlEvent::End(el) if predicate(el.name().0) => true,
+                _ => false,
+            }
+        })
+    }
+
+    fn handle_cdata(value: &mut String, cdata: &BytesCData) -> XmlResult<()> {
+        value.push_str(cdata.trim());
+        Ok(())
+    }
+
+    fn handle_text(value: &mut String, bytes_text: &mut BytesText) -> XmlResult<()> {
+        let bytes = bytes_text.as_bytes();
+        // Determine if to add spacing
+        let has_whitespace_start = bytes.first().is_some_and(|c| c.is_ascii_whitespace());
+        let has_whitespace_end = bytes.last().is_some_and(|c| c.is_ascii_whitespace());
+        let text = bytes_text.trim_ascii();
+        let current_last_char = value.chars().last().unwrap_or_default();
+
+        // Check "start" spacing
+        if (text.is_empty() || has_whitespace_start) && current_last_char != ' ' {
+            // Only add spacing if there's content
+            if !value.is_empty() {
+                // Add a space to ensure all text doesn't squeeze together
+                value.push(' ');
+            }
+            // Return early if there is no text to process
+            if text.is_empty() {
+                return Ok(());
+            }
+        }
+
+        // Consolidate into a single paragraph
+        for text in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            value.push_str(text);
+            value.push(' ');
+        }
+        // If there should be no end spacing, remove the last space added by the loop
+        if !has_whitespace_end {
+            value.pop();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Iterator for XmlReader<'a> {
+    type Item = XmlResult<XmlEvent<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let event = match self.reader.read_event() {
+            Ok(QEvent::Eof) => return None,
+            Ok(event) => event,
+            Err(e) => return Some(Err(XmlError::QError(e))),
+        };
+        // 空标签不增加后续深度, 但仍消耗事件预算
+        if self.remaining == 0
+            || (self.depth >= 128 && matches!(event, QEvent::Start(_) | QEvent::Empty(_)))
+        {
+            return Some(Err(XmlError::Limit));
+        }
+        self.remaining -= 1;
+        match &event {
+            QEvent::Start(_) => self.depth += 1,
+            QEvent::End(_) => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+        Some(Ok(XmlEvent::new(self.ctx(), event)))
+    }
+}
+
+pub(crate) struct XmlStartElement<'a> {
+    ctx: XmlContext,
+    element: BytesStart<'a>,
+    is_self_closing: bool,
+}
+
+impl<'a> XmlStartElement<'a> {
+    fn new(ctx: XmlContext, element: BytesStart<'a>, is_self_closing: bool) -> Self {
+        Self {
+            ctx,
+            element,
+            is_self_closing,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.element.name().0
+    }
+
+    pub(crate) fn local_name(&self) -> &str {
+        self.element.local_name().into_inner()
+    }
+
+    pub(crate) fn is_prefix(&self, target_prefix: &str) -> bool {
+        self.element
+            .name()
+            .prefix()
+            .is_some_and(|p| p.as_ref() == target_prefix)
+    }
+
+    pub(crate) fn is_self_closing(&self) -> bool {
+        self.is_self_closing
+    }
+
+    /// Returns the raw attribute value
+    pub(crate) fn get_attribute_raw(&self, key: &str) -> XmlResult<Option<Cow<'_, str>>> {
+        match self.element.try_get_attribute(key) {
+            Ok(option) => Ok(option.map(|attribute| attribute.value)),
+            Err(error) if self.ctx.config.strict => Err(XmlError::QError(error.into())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn get_attribute(&self, key: &str) -> XmlResult<Option<String>> {
+        self.get_attribute_raw(key).and_then(|value| match value {
+            Some(value) => self.ctx.unescape_value(value).map(Some),
+            None => Ok(None),
+        })
+    }
+
+    pub(crate) fn has_attribute(&self, key: &str) -> XmlResult<bool> {
+        match self.element.try_get_attribute(key) {
+            Ok(attribute) => Ok(attribute.is_some()),
+            Err(error) if self.ctx.config.strict => Err(XmlError::QError(error.into())),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub(crate) fn attributes(&self) -> XmlAttributes<'_> {
+        let mut attributes = self.element.attributes();
+        attributes.with_checks(self.ctx.config.strict);
+
+        XmlAttributes {
+            ctx: self.ctx,
+            attributes,
+        }
+    }
+}
+
+pub(crate) struct XmlAttribute<'a> {
+    ctx: XmlContext,
+    attribute: QAttribute<'a>,
+}
+
+impl<'a> XmlAttribute<'a> {
+    pub(crate) fn name(&self) -> &'a str {
+        self.attribute.key.0
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        &self.attribute.value
+    }
+
+    pub(crate) fn into_cow_value(self) -> Cow<'a, str> {
+        self.attribute.value
+    }
+
+    pub(crate) fn into_unescaped_value(self) -> XmlResult<String> {
+        self.ctx.unescape_value(self.attribute.value)
+    }
+}
+
+impl TryFrom<XmlAttribute<'_>> for Attribute {
+    type Error = XmlError;
+
+    fn try_from(attribute: XmlAttribute<'_>) -> Result<Self, Self::Error> {
+        let name = attribute.name();
+        let value = attribute.into_unescaped_value()?;
+        Ok(Attribute::create(name, value))
+    }
+}
+
+pub(crate) struct XmlAttributes<'a> {
+    ctx: XmlContext,
+    attributes: QAttributes<'a>,
+}
+
+impl<'a> Iterator for XmlAttributes<'a> {
+    type Item = XmlResult<XmlAttribute<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.attributes.next().map(|result| {
+            result
+                .map(|attribute| XmlAttribute {
+                    ctx: self.ctx,
+                    attribute,
+                })
+                .map_err(|error| XmlError::QError(error.into()))
+        })
+    }
+}
+
+impl TryFrom<XmlAttributes<'_>> for AttributesData {
+    type Error = XmlError;
+
+    fn try_from(attributes: XmlAttributes<'_>) -> Result<Self, Self::Error> {
+        attributes
+            .map(|result| result.and_then(TryInto::try_into))
+            .collect::<XmlResult<Vec<Attribute>>>()
+            .map(AttributesData::from)
+    }
+}
+
+pub(crate) struct XmlCharRef<'a> {
+    ctx: XmlContext,
+    reference: BytesRef<'a>,
+}
+
+impl<'a> XmlCharRef<'a> {
+    pub(crate) fn new(ctx: XmlContext, reference: BytesRef<'a>) -> Self {
+        Self { ctx, reference }
+    }
+
+    pub(crate) fn decode_into(&self, buffer: &mut String) -> XmlResult<()> {
+        fn push_unsupported(value: &mut String, reference: &str) {
+            // Unsupported custom entity/character reference
+            // - This is a rare scenario if there are non-standard entities/char refs.
+            // - NOTE: Despite this being a safe option when parsing,
+            //   when writing back, the unresolved entity/ref will be double-escaped.
+            value.push('&');
+            value.push_str(reference);
+            value.push(';');
+        }
+
+        if self.reference.is_char_ref() {
+            match self.reference.resolve_char_ref() {
+                Ok(Some(resolved)) => buffer.push(resolved),
+                // The `None` case should never happen as
+                // `is_char_ref` was called before resolving
+                Ok(None) => {}
+                // An invalid char ref is given
+                Err(QError::Escape(_)) if !self.ctx.config.strict => {
+                    push_unsupported(buffer, &self.reference);
+                }
+                Err(error) => return Err(XmlError::QError(error)),
+            }
+        } else {
+            // Resolve xml/html entity
+            match crate::entities::resolve(&self.reference) {
+                Some(resolved) => buffer.push_str(resolved),
+                None => push_unsupported(buffer, &self.reference),
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! extract_attributes {
+    {
+        $attributes:expr,
+        $($mapping:path $(where $cond:expr)? => $var:ident $(as |$attr:ident| $map:expr)?,)*
+        $(..$remaining:ident,)?
+    } => {
+        $(let mut $remaining = Vec::new();)?
+        $(let mut $var = None;)*
+
+        for result in $attributes {
+            let attribute = result?;
+
+            match attribute.name() {
+                $(
+                $mapping $(if $cond)? => $var = Some(
+                    extract_attributes!(@value_helper attribute $( $attr $map )?)
+                ),
+                )*
+                _ => {
+                    $($remaining.push(attribute.try_into()?);)?
+                }
+            }
+        }
+    };
+    (@value_helper $attribute:ident $attr:ident $map:expr) => {{
+        let $attr = $attribute;
+        $map
+    }};
+    (@value_helper $attribute:ident) => {{
+        $attribute.into_unescaped_value()?
+    }};
+}
+
+pub(crate) use extract_attributes;
+
+#[cfg(test)]
+mod tests {
+    use super::XmlReader;
+    use quick_xml::events::BytesText;
+
+    #[test]
+    fn test_text_to_str() {
+        let mut s = String::new();
+        XmlReader::handle_text(
+            &mut s,
+            &mut BytesText::from_escaped(" \n \t \r  data1 &amp; data2  \n\r \n  \t "),
+        )
+        .unwrap();
+        // If there is whitespace at the end, a single `space` must replace it all.
+        assert_eq!("data1 &amp; data2 ", s);
+
+        XmlReader::handle_text(&mut s, &mut BytesText::from_escaped("data3 ")).unwrap();
+        assert_eq!("data1 &amp; data2 data3 ", s);
+
+        XmlReader::handle_text(&mut s, &mut BytesText::from_escaped("  data4")).unwrap();
+        assert_eq!("data1 &amp; data2 data3 data4", s);
+
+        XmlReader::handle_text(&mut s, &mut BytesText::from_escaped("data5")).unwrap();
+        assert_eq!("data1 &amp; data2 data3 data4data5", s);
+    }
+}

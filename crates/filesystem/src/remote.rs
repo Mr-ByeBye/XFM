@@ -21,6 +21,7 @@ mod dav;
 
 pub mod object;
 mod sftp;
+pub use sftp::auth::{PrivateKeyError, SshHost, host_changed, run_askpass};
 
 const MAX_ITEMS: usize = 10000;
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -148,11 +149,24 @@ impl Progress {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if matches!(completion, Completion::SftpClose) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()?;
         let input = child.stdin.take().ok_or_else(invalid)?;
         let output = child.stdout.take().ok_or_else(invalid)?;
         std::thread::scope(|scope| {
+            let diagnostics = child.stderr.take().map(|mut pipe| {
+                scope.spawn(move || {
+                    // 持续排空 stderr, 只识别错误类别, 不保留主机地址和本地路径
+                    let mut bytes = Vec::new();
+                    let _ = pipe.by_ref().take(16384).read_to_end(&mut bytes);
+                    let _ = io::copy(&mut pipe, &mut io::sink());
+                    sftp::auth::diagnostic(&String::from_utf8_lossy(&bytes))
+                })
+            });
             let worker = std::thread::Builder::new()
                 .name("xfm-remote-io".into())
                 .spawn_scoped(scope, move || process(input, output));
@@ -194,6 +208,12 @@ impl Progress {
             if stopped {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            if let Some(d) = diagnostics
+                && let Some(error) = d.join().map_err(|_| invalid())?
+                && (host_changed(&error) || result.is_err())
+            {
+                return Err(error);
+            }
             let res = result?;
             // 某些 SFTP 服务器完成 CLOSE 后直接关闭子系统, 没有 SSH exit-status.
             // Windows OpenSSH 此时返回 -1. 只在全部数据和 SSH_FX_OK 已验证后接受该状态
@@ -212,7 +232,14 @@ impl Progress {
     }
 }
 
+impl Drop for Login {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
 struct Login {
+    ssh: Option<xfm_core::SshOptions>,
     user: String,
     password: String,
 }
@@ -274,6 +301,7 @@ impl Location {
         Ok(Self {
             url,
             auth: Arc::new(Login {
+                ssh: None,
                 user: user.into(),
                 password,
             }),

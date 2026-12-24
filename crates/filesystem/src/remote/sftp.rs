@@ -231,47 +231,12 @@ impl<W: Write, R: Read> Channel<W, R> {
     }
 }
 
-fn command(loc: &Location) -> io::Result<Command> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = Command::new("/usr/bin/ssh");
-    #[cfg(windows)]
-    let mut cmd = Command::new(system()?.join(r"OpenSSH\ssh.exe"));
-    let host = loc
-        .url
-        .host_str()
-        .ok_or_else(invalid)?
-        .trim_matches(['[', ']']);
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-.:_".contains(&c))
-    {
-        return Err(invalid());
-    }
-    cmd.args([
-        "-F",
-        "none",
-        "-T",
-        "-oBatchMode=yes",
-        "-oStrictHostKeyChecking=yes",
-        "-oUpdateHostKeys=no",
-        "-oForwardAgent=no",
-        "-oConnectTimeout=10",
-        "-oClearAllForwardings=yes",
-        "-oPasswordAuthentication=no",
-        "-p",
-        &loc.url.port().unwrap_or(22).to_string(),
-    ]);
-    if !loc.auth.user.is_empty() {
-        cmd.arg("-l").arg(&loc.auth.user);
-    }
-    cmd.args(["-s", host, "sftp"]);
-    Ok(cmd)
-}
+pub(super) mod auth;
+use auth::command;
 pub(super) fn list(loc: &Location, p: &Progress) -> io::Result<Vec<Entry>> {
     let path = text(loc.url.path())?;
     p.run(
-        &mut command(loc)?,
+        &mut command(loc)?.cmd,
         Completion::SftpClose,
         |input, output| {
             Channel {
@@ -291,7 +256,7 @@ pub(super) fn get(
 ) -> io::Result<()> {
     let path = text(loc.url.path())?;
     p.run(
-        &mut command(loc)?,
+        &mut command(loc)?.cmd,
         Completion::SftpClose,
         |input, output| {
             Channel {

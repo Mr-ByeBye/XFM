@@ -1,0 +1,116 @@
+// XFMBook, modified from rbook 0.7.13 by Devin Sterling (Apache-2.0).
+use crate::epub::consts::{epub, xhtml, xml};
+use crate::epub::metadata::EpubVersion;
+use crate::epub::parser::EpubParserValidator;
+use crate::epub::parser::toc::TocParser;
+use crate::epub::toc::{EpubTocEntryData, TocGroups};
+use crate::parser::ParserResult;
+use crate::parser::xml::{XmlEvent, XmlStartElement, extract_attributes};
+
+impl<'a> TocParser<'_, 'a> {
+    pub(super) fn parse_epub3_nav(mut self) -> ParserResult<TocGroups> {
+        // Reading text may consume an important event, so
+        // temporarily store consumed events to continue from.
+        let mut next_event = None;
+
+        while let Some(event) = self.reader.take_or_next(&mut next_event) {
+            match event? {
+                XmlEvent::Start(el) => match el.local_name() {
+                    // Root Entry
+                    xhtml::NAV => self.push_nav_root(&el)?,
+                    // Nested Entry
+                    xhtml::LIST_ITEM => next_event = self.push_nav_child(&el)?,
+                    xhtml::ANCHOR => self.handle_nav_anchor(&el)?,
+                    _ => {}
+                },
+                XmlEvent::End(el) => match el.local_name().as_ref() {
+                    xhtml::NAV | xhtml::LIST_ITEM => {
+                        self.handle_pop(EpubVersion::EPUB3);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        Ok(self.groups)
+    }
+
+    fn push_nav_root(&mut self, el: &XmlStartElement<'_>) -> ParserResult<()> {
+        extract_attributes! {
+            el.attributes(),
+            // Extract root kind
+            epub::TYPE => epub_type,
+            // Optional
+            xml::ID    => id,
+            ..remaining,
+        }
+        // Validate
+        let mut epub_type = self.require_attribute(epub_type, "nav[*epub:type]")?;
+        // Although rare, `epub:type` allows several properties
+        // separated by whitespace for toc elements. As a result,
+        // get the first value as it is the most relevant and ignore the rest.
+        epub_type.shrink_to(epub_type.find(' ').unwrap_or(epub_type.len()));
+
+        // Extracts the title of the root toc entry.
+        let (_, label) = self
+            .reader
+            .get_text_till_either(el.name(), xhtml::ORDERED_LIST)?;
+
+        self.stack.push(EpubTocEntryData {
+            attributes: remaining.into(),
+            kind: Some(epub_type.into_boxed_str()),
+            id: id.map(String::into_boxed_str),
+            label,
+            ..EpubTocEntryData::default()
+        });
+        Ok(())
+    }
+
+    fn push_nav_child(&mut self, el: &XmlStartElement<'_>) -> ParserResult<Option<XmlEvent<'a>>> {
+        extract_attributes! {
+            el.attributes(),
+            xml::ID => id,
+            ..remaining,
+        }
+        // For EPUB 3, <li> elements may act as a grouping header
+        // if there's no direct <a> element containing an href & label.
+        //
+        // If the element does contain a direct <a> element,
+        // the label retrieved here will be overridden.
+        let (consumed_event, label) = self.reader.get_text_till_either(el.name(), xhtml::ANCHOR)?;
+
+        self.stack.push(EpubTocEntryData {
+            attributes: remaining.into(),
+            id: id.map(String::into_boxed_str),
+            label,
+            ..EpubTocEntryData::default()
+        });
+        Ok(consumed_event)
+    }
+
+    fn handle_nav_anchor(&mut self, el: &XmlStartElement) -> ParserResult<()> {
+        if let Some(nav_entry) = self.stack.last_mut() {
+            extract_attributes! {
+                el.attributes(),
+                xhtml::HREF => href_raw,
+                xml::ID     => id,
+                epub::TYPE  => epub_type,
+            }
+            // Validate
+            self.ctx.check_attribute(&href_raw, "a[*href]")?;
+            let href = href_raw
+                .as_deref()
+                .map(|raw| self.ctx.require_href(self.resolver.resolve(raw)))
+                .transpose()?;
+
+            nav_entry.id = id.map(String::into_boxed_str);
+            nav_entry.href = href
+                .zip(href_raw)
+                .map(|(h, r)| crate::epub::PackedHref::new(h, r));
+            nav_entry.kind = epub_type.map(String::into_boxed_str);
+            nav_entry.label = self.reader.get_element_text(el)?;
+        }
+        Ok(())
+    }
+}

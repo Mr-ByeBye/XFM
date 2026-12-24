@@ -1,0 +1,37 @@
+// XFMBook, modified from rbook 0.7.13 by Devin Sterling (Apache-2.0).
+use crate::ebook::resource::consts::mime;
+use crate::epub::consts::ocf;
+use crate::epub::errors::EpubError;
+use crate::epub::parser::{EpubParser, EpubParserValidator};
+use crate::parser::ParserResult;
+use crate::parser::xml::{XmlEvent, XmlReader, extract_attributes};
+use crate::util::uri;
+
+impl EpubParser<'_> {
+    /// Parses `META-INF/container.xml` and retrieves the package `.opf` file location.
+    pub(super) fn parse_container(&self, data: &[u8]) -> ParserResult<String> {
+        for event in XmlReader::from_bytes(self.xml_config(), data) {
+            let el = match event? {
+                XmlEvent::Start(el) if el.local_name() == ocf::ROOT_FILE => el,
+                _ => continue,
+            };
+            extract_attributes! {
+                el.attributes(),
+                ocf::MEDIA_TYPE => media_type as |attr| attr.into_cow_value(),
+                ocf::FULL_PATH => full_path,
+            }
+
+            // Although rare, multiple package.opf locations could exist.
+            // Only accept the first path as it is the default
+            let (Some(mime::OEBPS_PACKAGE), Some(package_file)) =
+                (media_type.as_deref(), full_path)
+            else {
+                continue;
+            };
+
+            // Make location absolute
+            return self.require_href(uri::into_absolute(package_file));
+        }
+        Err(EpubError::NoOpfReference.into())
+    }
+}

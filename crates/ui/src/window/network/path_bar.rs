@@ -70,9 +70,10 @@ impl Page {
         if let Some(b) = &self.bucket {
             let p = b.connection.profile();
             let login = b.display_profile(profiles);
-            let root = if b.connection.is_files() {
-                p.endpoint.clone()
-            } else if b.connection.multi_bucket() || login.label != p.bucket {
+            let root = if b.connection.is_files()
+                || b.connection.multi_bucket()
+                || login.label != p.bucket
+            {
                 login.label.clone()
             } else {
                 let service = if p.r2 { "R2" } else { "S3" };
@@ -436,6 +437,35 @@ mod tests {
         assert!(matches!(page.current(),Some(Target::Prefix(p)) if p=="photos/2026/"));
         assert!(matches!(page.parent(),Some(Target::Prefix(p)) if p=="photos/"));
         assert!(matches!(page.ancestor(2),Some(Target::Prefix(p)) if p.is_empty()));
+    }
+    #[test]
+    fn file_services_follow_connection_names_without_exposing_start_paths() {
+        use xfm_filesystem::remote::{Location, object::Connection};
+        for (address, label) in [
+            ("https://dav.example.org/dav/", "坚果云"),
+            ("sftp://ssh.example.org:2222/private/", "VPS"),
+        ] {
+            let loc = Location::parse(address, "test", String::new()).unwrap();
+            let c = Connection::named_files(loc, label, false).unwrap();
+            let mut saved = c.profile().clone();
+            let mut page = bucket::test_page(c, Default::default());
+            assert_eq!(page.crumbs(&[]), [label]);
+            assert!(page.parent().is_none());
+            saved.label = "Work".into();
+            let profiles = std::slice::from_ref(&saved);
+            assert_eq!(page.tab_name(profiles).as_deref(), Some("Work"));
+            page.bucket.as_mut().unwrap().prefix = "docs/2026/".into();
+            assert_eq!(page.crumbs(profiles), ["Work", "docs", "2026"]);
+            assert_eq!(
+                page.caption(profiles),
+                format!("{} > Work > docs > 2026", tr("网络位置"))
+            );
+            assert!(matches!(page.ancestor(2), Some(Target::Prefix(p)) if p.is_empty()));
+            assert_eq!(
+                page.bucket.as_ref().unwrap().connection.profile().endpoint,
+                address
+            );
+        }
     }
     #[test]
     fn custom_single_bucket_name_keeps_fixed_prefix_as_root() {

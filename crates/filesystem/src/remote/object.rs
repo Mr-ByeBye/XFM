@@ -141,7 +141,7 @@ pub fn profile(mut p: BucketProfile) -> io::Result<BucketProfile> {
             .map_err(|_| io::ErrorKind::Other)?;
         p.id = hex(&bytes);
     }
-    if p.file_service || p.anonymous || !account(&p.id) {
+    if p.ssh.is_some() || p.file_service || p.anonymous || !account(&p.id) {
         return Err(input());
     }
     let raw = p.endpoint.trim().trim_end_matches('/');
@@ -228,6 +228,19 @@ fn target(p: &BucketProfile) -> String {
     let mut h = Sha256::new();
     if p.file_service {
         h.update(b"xfm-file-login-v1\0");
+        if let Some(ssh) = &p.ssh {
+            h.update(b"ssh-v2\0");
+            h.update(ssh.host_key.as_bytes());
+            match &ssh.identity {
+                xfm_core::SshIdentity::System => h.update([0]),
+                xfm_core::SshIdentity::Password => h.update([1]),
+                xfm_core::SshIdentity::PrivateKey(path) => {
+                    h.update([2]);
+                    h.update(path.as_bytes());
+                }
+            }
+            h.update([0]);
+        }
     }
     for s in [&p.id, &p.endpoint, &p.bucket, &p.region, &p.prefix] {
         h.update(s.as_bytes());

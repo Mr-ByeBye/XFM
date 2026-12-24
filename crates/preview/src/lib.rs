@@ -5,9 +5,11 @@ pub mod archive;
 mod cache;
 pub mod document;
 pub mod embedded;
+mod epub;
 pub mod media;
 pub mod media_info;
 mod package;
+pub mod reading;
 pub use package::parse as read_office;
 
 pub use package::supports as supports_package;

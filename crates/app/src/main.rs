@@ -17,6 +17,9 @@ fn create_application() -> Application {
 }
 
 fn main() {
+    if let Some(code) = xfm_filesystem::remote::run_askpass() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     if xfm_preview::media_info::run_if_requested(xfm_platform_windows::worker_ready) {
         return;

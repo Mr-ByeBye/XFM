@@ -276,6 +276,24 @@ pub struct Shape {
     pub picture: Option<usize>,
     pub text: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FigureSize {
+    pub width: f32,
+    pub height: f32,
+    pub fraction: Option<f32>,
+    pub superscript: bool,
+    pub inline: bool,
+}
+impl FigureSize {
+    pub fn fit(self, available: f32, scale: f32) -> [f32; 2] {
+        let width = self
+            .fraction
+            .map_or(self.width * scale, |v| available * v)
+            .min(available)
+            .max(1.);
+        [width, (width * self.height / self.width).clamp(1., 32768.)]
+    }
+}
 #[derive(Default)]
 pub struct Book {
     pub paper: Option<Paper>,
@@ -288,6 +306,8 @@ pub struct Book {
     pub breaks: Vec<usize>,
     pub cells: Vec<usize>,
     pub figures: Vec<(usize, usize)>,
+    pub dark_glyphs: Vec<(usize, usize)>,
+    pub figure_sizes: Vec<(usize, FigureSize)>,
     pub pictures: Vec<Vec<u8>>,
 }
 struct Content {
@@ -523,6 +543,7 @@ impl Document {
             + 2 * size_of::<usize>()
             + self.book().map_or(0, |b| {
                 b.pictures.iter().map(Vec::capacity).sum::<usize>()
+                    + b.figure_sizes.capacity() * size_of::<(usize, FigureSize)>()
                     + b.layouts.capacity() * size_of::<(usize, Slide)>()
                     + b.layouts
                         .iter()

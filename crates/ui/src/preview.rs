@@ -8,6 +8,8 @@ mod copy_menu;
 #[cfg(windows)]
 mod device;
 mod document;
+pub(crate) struct ReadingRoot(pub Option<std::path::PathBuf>);
+impl gpui::Global for ReadingRoot {}
 mod gallery;
 mod loading;
 mod media;
@@ -474,7 +476,8 @@ impl Workspace {
     ) {
         let parent = window.window_handle();
         let owner = cx.weak_entity();
-        let popping = pop.is_some();
+        let fullscreen = pop.as_ref().is_some_and(|p| p.return_book.is_some());
+        let popping = pop.is_some() && !fullscreen;
         let resume = pop
             .or_else(|| {
                 self.pane_preview_item(cx)
@@ -529,12 +532,17 @@ impl Workspace {
             if main.read(cx).privacy.active() {
                 return;
             }
+            let bounds = initial.unwrap_or_else(|| bounds(layout, saved, cx));
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some(preview_title(&entry).into()),
                     ..Default::default()
                 }),
-                window_bounds: Some(initial.unwrap_or_else(|| bounds(layout, saved, cx))),
+                window_bounds: Some(if fullscreen {
+                    WindowBounds::Fullscreen(bounds.get_bounds())
+                } else {
+                    bounds
+                }),
                 window_min_size: Some(size(px(400.), px(136.))),
                 ..Default::default()
             };
@@ -591,6 +599,23 @@ impl Workspace {
                         preview.device.source = resume.device.clone();
                     }
                     preview.resume = resume;
+                    if let Some((pane, serial)) = preview.resume.return_book.take() {
+                        preview.fullscreen_book = true;
+                        cx.on_release(move |v, cx| {
+                            let (Some(s), Some(r)) = (&v.reading, &v.reader) else {
+                                return;
+                            };
+                            let progress = s.snapshot(r);
+                            cx.defer(move |cx| {
+                                let _ = pane.update(cx, |p, cx| {
+                                    if p.serial == serial && p.pane.is_some() {
+                                        p.resume_reading(progress, cx);
+                                    }
+                                });
+                            });
+                        })
+                        .detach();
+                    }
                     preview._window_observers = Some((settings, resize));
                     preview
                 });
@@ -661,6 +686,8 @@ pub(crate) struct Preview {
     #[cfg(windows)]
     zip_drop: Option<std::rc::Rc<std::cell::Cell<Option<u64>>>>,
     archive: Option<xfm_preview::archive::Archive>,
+    fullscreen_book: bool,
+    reading: Option<document::reading::State>,
     reader: Option<document::Reader>,
     table: Option<table::Table>,
     #[cfg(target_os = "macos")]
@@ -749,6 +776,8 @@ impl Preview {
             #[cfg(windows)]
             zip_drop: None,
             archive: None,
+            fullscreen_book: false,
+            reading: None,
             reader: None,
             table: None,
             #[cfg(target_os = "macos")]
@@ -757,7 +786,9 @@ impl Preview {
             native_failed: false,
             #[cfg(windows)]
             device: device::State::new(platform.clone()),
-            provider: Provider::start(platform, render).ok(),
+            provider: Provider::start(platform, render).ok().map(|p| {
+                p.with_reading_root(cx.try_global::<ReadingRoot>().and_then(|r| r.0.clone()))
+            }),
             task: None,
             image: None,
             source: None,
@@ -796,7 +827,7 @@ impl Preview {
     }
 
     fn save_bounds(&self, window: &Window, cx: &mut Context<Self>) {
-        if window.is_fullscreen() {
+        if self.fullscreen_book || window.is_fullscreen() {
             return;
         }
         let b = window.window_bounds().get_bounds();
@@ -835,7 +866,7 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_zip(window, cx) {
+        if self.fullscreen_book || self.guard_zip(window, cx) {
             return;
         }
         self.clear_wall(window);
@@ -976,6 +1007,7 @@ impl Preview {
         self.notice = None;
         self.clear(window);
         self.source = None;
+        self.reading = None;
         self.reader = None;
         self.table = None;
         self.zip_editor = None;
@@ -1300,6 +1332,11 @@ impl Preview {
                             }
                             std::time::Duration::ZERO
                         }
+                        Output::Reading(opened) => {
+                            this.start_reading(*opened, cx);
+                            this.reason = "";
+                            std::time::Duration::ZERO
+                        }
                         Output::Document(doc) => {
                             let mut reader = document::Reader::new(doc);
                             reader.restore(this.resume.text);
@@ -1430,6 +1467,16 @@ impl Preview {
         }
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen_book
+            && matches!(event.keystroke.key.as_str(), "escape" | "f11")
+            && event.keystroke.modifiers == Default::default()
+        {
+            if !event.is_held {
+                window.remove_window()
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.zip_key(event, window, cx) {
             return;
         }
@@ -1697,6 +1744,13 @@ impl Render for Preview {
                     stage = stage.child(table.view(p, h, cx));
                 }
             }
+        } else if let (Some(reading), Some(reader)) = (&self.reading, &self.reader) {
+            info = format!(
+                "{}  {}",
+                reading.book_title(),
+                self.entry.size.map(format_size).unwrap_or_default()
+            );
+            stage = stage.child(reading.view(reader, p, self.stage_bounds(window).size.width, cx));
         } else if let Some(r) = &self.reader {
             if self.table.is_some() {
                 labels.push("表格");
@@ -2014,7 +2068,11 @@ impl Render for Preview {
             .when(self.icon_sizes.len() > 1, |d| {
                 d.child(self.icon_strip(p, cx))
             })
-            .child(bar)
+            .when(
+                !self.fullscreen_book
+                    && (self.reading.is_none() || !window.is_fullscreen() || embedded),
+                |d| d.child(bar),
+            )
             .when(self.dock_confirm, |d| d.child(self.dock_message(p, cx)))
             .children(self.zip_prompt(p, cx))
             .into_any_element()

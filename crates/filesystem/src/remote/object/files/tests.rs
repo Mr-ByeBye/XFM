@@ -671,3 +671,67 @@ fn temporary_webdav_login_roundtrip() {
     assert_eq!(restored.profile(), &profile);
     assert_eq!(restored.files.unwrap().auth.password, "fixture-password");
 }
+
+fn ssh_fixture(identity: xfm_core::SshIdentity, remember: bool) -> Connection {
+    let opts = xfm_core::SshOptions {
+        identity,
+        host_key:
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICQ5cck4hEsH+fJ4NGbqlZDC7oAMPcnjz9Yi33iCO7XS"
+                .into(),
+    };
+    let loc = Location::parse(
+        "sftp://example.invalid:2200/",
+        "fixture-user",
+        String::new(),
+    )
+    .unwrap()
+    .with_ssh(opts, "fixture-login".into())
+    .unwrap();
+    Connection::named_files(loc, "test", remember).unwrap()
+}
+
+fn ssh_vault_checks(vault: &dyn Platform) {
+    use xfm_core::SshIdentity::*;
+    for identity in [
+        Password,
+        PrivateKey(std::env::temp_dir().join("test key").display().to_string()),
+    ] {
+        let temporary = ssh_fixture(identity.clone(), false);
+        assert!(temporary.remember(vault).is_err());
+        let c = ssh_fixture(identity, true);
+        let mut p = c.profile().clone();
+        let serialized = serde_json::to_string(&p).unwrap();
+        assert!(!serialized.contains("fixture-login") && !serialized.contains("fixture-user"));
+        p.label = "renamed".into();
+        c.remember(vault).unwrap();
+        let restored = Connection::restore(p.clone(), vault);
+        let mut different = p.clone();
+        different.endpoint = "sftp://example.invalid:2201/".into();
+        let moved = Connection::restore(different, vault);
+        let mut different = p.clone();
+        different.ssh.as_mut().unwrap().host_key.push('A');
+        let changed = Connection::restore(different, vault);
+        let mut different = p.clone();
+        different.ssh.as_mut().unwrap().identity =
+            PrivateKey(std::env::temp_dir().join("other").display().to_string());
+        let replaced = Connection::restore(different, vault);
+        forget(&p, vault).unwrap();
+        assert!(Connection::restore(p.clone(), vault).is_err());
+        assert!(moved.is_err() && changed.is_err() && replaced.is_err());
+        let restored = restored.unwrap();
+        assert_eq!(restored.profile(), &p);
+        assert_eq!(restored.files.unwrap().auth.password, "fixture-login");
+    }
+}
+#[test]
+fn sftp_secrets_bind_host_key_port_and_private_key_but_not_label() {
+    ssh_vault_checks(&Vault::default());
+}
+#[test]
+#[ignore = "使用随机连接 ID 和虚构登录信息验证 SFTP 凭据保存和遗忘"]
+fn temporary_sftp_credentials() {
+    #[cfg(windows)]
+    ssh_vault_checks(&xfm_platform_windows::Windows);
+    #[cfg(target_os = "macos")]
+    ssh_vault_checks(&xfm_platform_macos::Mac);
+}

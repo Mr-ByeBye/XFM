@@ -17,6 +17,9 @@ pub(crate) struct Bookmark {
     pub(super) zoom: Option<f32>,
     pub(super) offset: Point<Pixels>,
     pub(super) icon: u32,
+    pub(super) book: Option<xfm_preview::reading::Progress>,
+    // 仅在从固定窗格进入全屏的这一次打开请求中携带
+    pub(super) return_book: Option<(WeakEntity<Preview>, u64)>,
     pub(super) text: document::Position,
     pub(super) table: table::Position,
     pub(super) opened: Option<Vec<usize>>,
@@ -86,6 +89,7 @@ impl Preview {
         }
         if let Some(r) = &self.reader {
             state.text = r.position();
+            state.book = self.reading.as_ref().map(|s| s.snapshot(r));
         }
         if let Some(a) = &self.archive {
             state.opened = Some(a.opened());

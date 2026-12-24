@@ -64,6 +64,12 @@ test -s "$stage/安装说明.txt"
 cp vendor/gpui/LICENSE-APACHE "$contents/Resources/GPUI-LICENSE.txt"
 rustup run "$toolchain" cargo tree --locked --offline -p xfm --target "$target" -e normal --prefix none --format '{p} | {l}' |
     sed -E 's/ \([^)]*\)//g' | grep -v '^xfm' | LC_ALL=C sort -u > "$contents/Resources/ThirdParty.txt"
+for notice in LICENSE NOTICE LICENSE-PSF.txt LICENSE-quick-xml.md; do
+    test -s "vendor/xfmbook/$notice"
+    printf '\nxfmbook / %s\n' "$notice" >> "$contents/Resources/ThirdParty.txt"
+    cat "vendor/xfmbook/$notice" >> "$contents/Resources/ThirdParty.txt"
+    printf '\n' >> "$contents/Resources/ThirdParty.txt"
+done
 for notice in LICENSE-MIT NOTICE; do
     test -s "vendor/vuio-media-info/$notice"
     printf '\nvuio-media-info / %s\n' "$notice" >> "$contents/Resources/ThirdParty.txt"

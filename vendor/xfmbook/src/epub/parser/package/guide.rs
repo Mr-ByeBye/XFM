@@ -1,0 +1,96 @@
+// XFMBook, modified from rbook 0.7.13 by Devin Sterling (Apache-2.0).
+use crate::ebook::toc::TocEntryKind;
+use crate::epub::consts::{opf, xml};
+use crate::epub::metadata::EpubVersion;
+use crate::epub::parser::package::PackageParser;
+use crate::epub::parser::{EpubParseConfig, EpubParserContext, EpubParserValidator};
+use crate::epub::toc::{EpubTocData, EpubTocEntryData, EpubTocKey};
+use crate::parser::ParserResult;
+use crate::parser::xml::{XmlReader, XmlStartElement, extract_attributes};
+use crate::util::uri::UriResolver;
+
+struct GuideParser<'package, 'a> {
+    root: EpubTocEntryData,
+    ctx: &'package EpubParserContext<'a>,
+    reader: &'package mut XmlReader<'a>,
+    resolver: UriResolver<'package>,
+}
+
+impl<'package, 'a> GuideParser<'package, 'a> {
+    fn new(
+        ctx: &'package EpubParserContext<'a>,
+        reader: &'package mut XmlReader<'a>,
+        resolver: UriResolver<'package>,
+    ) -> Self {
+        Self {
+            root: EpubTocEntryData::default(),
+            ctx,
+            reader,
+            resolver,
+        }
+    }
+
+    fn parse_guide(mut self, guide: &XmlStartElement<'_>) -> ParserResult<EpubTocData> {
+        self.root.kind = Some(TocEntryKind::Landmarks.as_str().into());
+        // In nearly all cases, the `guide` element has no attributes
+        self.root.attributes = guide.attributes().try_into()?;
+
+        while let Some(reference) = self.next_reference()? {
+            let entry = self.parse_reference(&reference)?;
+            self.root.children.push(entry);
+        }
+
+        let tocs = indexmap::indexmap! {
+            EpubTocKey::new(TocEntryKind::Landmarks.to_string(), EpubVersion::EPUB2) => self.root
+        };
+        Ok(EpubTocData::new(tocs))
+    }
+
+    fn parse_reference(&mut self, el: &XmlStartElement<'_>) -> ParserResult<EpubTocEntryData> {
+        extract_attributes! {
+            el.attributes(),
+            opf::HREF  => href_raw,
+            opf::TITLE => label,
+            opf::TYPE  => kind,
+            // Optional
+            xml::ID    => id,
+            ..remaining,
+        }
+        // Validate
+        self.ctx
+            .check_attribute(&href_raw, "guide > reference[*href]")?;
+        let label = self.require_attribute(label, "guide > reference[*title]")?;
+        let kind = self.require_attribute(Some(kind), "guide > reference[*type]")?;
+        let href = href_raw
+            .as_deref()
+            .map(|raw| self.ctx.require_href(self.resolver.resolve(raw)))
+            .transpose()?;
+
+        Ok(EpubTocEntryData {
+            attributes: remaining.into(),
+            id: id.map(String::into_boxed_str),
+            label,
+            kind: kind.map(String::into_boxed_str),
+            href: href
+                .zip(href_raw)
+                .map(|(h, r)| crate::epub::PackedHref::new(h, r)),
+            ..EpubTocEntryData::default()
+        })
+    }
+
+    fn next_reference(&mut self) -> ParserResult<Option<XmlStartElement<'a>>> {
+        PackageParser::simple_handler(self.reader, opf::GUIDE, opf::REFERENCE)
+    }
+}
+
+impl EpubParserValidator for GuideParser<'_, '_> {
+    fn config(&self) -> &EpubParseConfig {
+        self.ctx.config
+    }
+}
+
+impl PackageParser<'_, '_> {
+    pub(super) fn parse_guide(&mut self, guide: &XmlStartElement<'_>) -> ParserResult<EpubTocData> {
+        GuideParser::new(self.ctx, &mut self.reader, self.resolver).parse_guide(guide)
+    }
+}

@@ -39,18 +39,15 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if initial_url == "sftp://" {
+            return self.sftp_form(id, previous, false, w, cx);
+        }
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;
         }
         let view = cx.weak_entity();
         let serial = self.pane(id).tab().id;
         let (caption, placeholder, help, invalid_hint) = match initial_url {
-            "sftp://" => (
-                tr("连接 SFTP"),
-                "sftp://host:22/",
-                tr("使用 OpenSSH 已信任的主机和密钥"),
-                tr("请检查 sftp:// 地址, 用户名请单独填写"),
-            ),
             "https://" => (
                 tr("连接 WebDAV"),
                 "https://host/dav/",

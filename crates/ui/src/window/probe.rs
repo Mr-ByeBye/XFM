@@ -10,6 +10,10 @@ pub(super) fn start(root: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) 
         dock(root, w, cx);
         return;
     }
+    if std::env::var_os("XFM_BOOK_PROBE").is_some() {
+        book_probe(root, w, cx);
+        return;
+    }
     if std::env::var_os("XFM_STATION_PROBE").is_some() {
         super::collection::station_probe(root, w, cx);
         return;
@@ -346,3 +350,181 @@ fn dock(root: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) {
 }
 
 // 每次只完成一次真实窗口查询后退出.脚本使用不同配置轮换进程,正常构建不包含此入口.
+
+fn book_probe(root: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(w, async move |weak, cx| {
+        let target = root.join("source").join("sample.epub");
+        let id = PaneId::Left;
+        let full = std::env::var_os("XFM_BOOK_FULL_PROBE").is_some();
+        let stages: &[&str] = if full {
+            &[
+                "select",
+                "pane",
+                "fullscreen",
+                "turn",
+                "escape",
+                "returned",
+                "reopen",
+                "f11",
+                "restored",
+            ]
+        } else {
+            &[
+                "select",
+                "pane",
+                "standalone",
+                "turn",
+                "search",
+                "found",
+                "done",
+            ]
+        };
+        for &stage in stages {
+            cx.background_executor()
+                .timer(Duration::from_millis(1000))
+                .await;
+            // 后台隐藏窗口可能不收到系统重绘通知. 在读取布局之前主动推进测试窗口的绘制
+            for _ in 0..4 {
+                let _ = weak.update_in(cx, |ws, win, cx| {
+                    win.defer(cx, |w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear();
+                    });
+                    if let Some(handle) = ws.preview_handle {
+                        cx.defer(move |cx| {
+                            let _ = gpui::AnyWindowHandle::from(handle).update(cx, |_, w, cx| {
+                                w.refresh();
+                                w.draw(cx).clear();
+                            });
+                        });
+                    }
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            let ok = weak.update_in(cx, |ws, win, cx| -> Option<()> {
+                match stage {
+                    "select" => {
+                        ws.pane(id).list_focus.focus(win);
+                        let tab = ws.panes[id.index()].tab_mut();
+                        let list = tab.listing.as_ref()?;
+                        tab.selection.select(
+                            list.paths(),
+                            list.row_for(&target)?,
+                            xfm_core::SelectionMode::Replace,
+                        );
+                        if !ws.toolbar_settings.preview_pane.visible {
+                            ws.toggle_preview_pane(win, cx);
+                        }
+                        cx.notify();
+                    }
+                    "pane" => {
+                        let Some(v) = ws.pane_preview_item(cx) else {
+                            eprintln!(
+                                "XFM_BOOK pane missing visible={}",
+                                ws.toolbar_settings.preview_pane.visible
+                            );
+                            return None;
+                        };
+                        eprintln!("XFM_BOOK pane content={}", v.probe_content());
+                        if v.pane_file().path != target || !v.check_book(0) {
+                            return None;
+                        }
+                        if full {
+                            v.focus_book_probe(win);
+                            win.defer(cx, |w, cx| {
+                                if let Ok(k) = gpui::Keystroke::parse("f11") {
+                                    w.dispatch_keystroke(k, cx);
+                                }
+                            });
+                        } else {
+                            ws.pop_preview(win, cx);
+                        }
+                    }
+                    "fullscreen" | "escape" | "f11" => {
+                        if win.is_fullscreen() || !ws.toolbar_settings.preview_pane.visible {
+                            return None;
+                        }
+                        let h = ws.preview_handle?;
+                        h.update(cx, |root, w, cx| {
+                            let view = root
+                                .view()
+                                .clone()
+                                .downcast::<crate::preview::Preview>()
+                                .ok()?;
+                            eprintln!("XFM_BOOK child_fullscreen={}", w.is_fullscreen());
+                            if !w.is_fullscreen()
+                                || !view.read(cx).check_book(usize::from(stage != "fullscreen"))
+                            {
+                                return None;
+                            }
+                            if stage != "fullscreen" {
+                                w.defer(cx, move |w, cx| {
+                                    if let Ok(k) = gpui::Keystroke::parse(stage) {
+                                        w.dispatch_keystroke(k, cx);
+                                    }
+                                });
+                            }
+                            Some(())
+                        })
+                        .ok()??;
+                    }
+                    "returned" | "restored" | "reopen" => {
+                        let v = ws.pane_preview_item(cx)?;
+                        if win.is_fullscreen()
+                            || !v.check_book(1)
+                            || ws.preview_handle.is_some_and(|h| h.read(cx).is_ok())
+                        {
+                            return None;
+                        }
+                        if stage == "reopen" {
+                            v.focus_book_probe(win);
+                            win.defer(cx, |w, cx| {
+                                if let Ok(k) = gpui::Keystroke::parse("f11") {
+                                    w.dispatch_keystroke(k, cx);
+                                }
+                            });
+                        }
+                    }
+                    "done" => {
+                        let h = ws.preview_handle?;
+                        if !h
+                            .read(cx)
+                            .ok()?
+                            .view()
+                            .clone()
+                            .downcast::<crate::preview::Preview>()
+                            .ok()?
+                            .read(cx)
+                            .check_book(0)
+                        {
+                            return None;
+                        }
+                        ws.close_preview(cx);
+                    }
+                    _ => {
+                        let handle = ws.preview_handle?;
+                        handle
+                            .update(cx, |root, w, cx| {
+                                let viewer = root
+                                    .view()
+                                    .clone()
+                                    .downcast::<crate::preview::Preview>()
+                                    .ok()?;
+                                viewer.update(cx, |v, cx| v.probe_book(stage, w, cx).then_some(()))
+                            })
+                            .ok()??;
+                    }
+                }
+                Some(())
+            });
+            if !matches!(ok, Ok(Some(()))) {
+                eprintln!("XFM_BOOK failed {stage}");
+                return;
+            }
+            eprintln!("XFM_BOOK {stage}");
+        }
+    })
+    .detach();
+}

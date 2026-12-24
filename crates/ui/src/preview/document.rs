@@ -1,5 +1,6 @@
 mod book;
 mod live;
+pub(in crate::preview) mod reading;
 use super::{Preview, theme};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, MouseButton, MouseDownEvent,
@@ -17,12 +18,18 @@ pub(crate) struct Position {
 }
 use xfm_preview::document::{Document, Ink, Text};
 
+#[derive(Default)]
+struct PagePictures {
+    page: usize,
+    images: Vec<Option<std::sync::Arc<gpui::Image>>>,
+}
 pub(super) struct Reader {
+    prefs: Option<reading::Appearance>,
     layout_width: Rc<Cell<f32>>,
     pub(super) reading_slides: bool,
     zoom: f32,
     doc: Document,
-    pictures: Vec<std::sync::Arc<gpui::Image>>,
+    pictures: std::cell::RefCell<PagePictures>,
     live: Option<live::Live>,
     prompt: Option<live::Prompt>,
     note: Option<&'static str>,
@@ -31,6 +38,7 @@ pub(super) struct Reader {
     head: usize,
     tail: usize,
     drag: bool,
+    link_hover: bool,
     scroll: ScrollHandle,
     top: Rc<Cell<usize>>,
     restore: Rc<Cell<Option<usize>>>,
@@ -39,27 +47,11 @@ pub(super) struct Reader {
 impl Reader {
     pub(super) fn new(doc: Document) -> Self {
         Self {
+            prefs: None,
             layout_width: Default::default(),
             reading_slides: false,
             zoom: 1.,
-            pictures: doc
-                .book()
-                .map(|b| {
-                    b.pictures
-                        .iter()
-                        .map(|v| {
-                            std::sync::Arc::new(gpui::Image::from_bytes(
-                                if v.starts_with(&[0xff, 0xd8]) {
-                                    gpui::ImageFormat::Jpeg
-                                } else {
-                                    gpui::ImageFormat::Png
-                                },
-                                v.clone(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            pictures: Default::default(),
             doc,
             live: None,
             prompt: None,
@@ -69,6 +61,7 @@ impl Reader {
             head: 0,
             tail: 0,
             drag: false,
+            link_hover: false,
             scroll: ScrollHandle::new(),
             top: Default::default(),
             restore: Default::default(),

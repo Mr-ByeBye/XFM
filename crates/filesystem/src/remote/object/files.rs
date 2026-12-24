@@ -65,6 +65,7 @@ impl Connection {
         };
         let profile = BucketProfile {
             file_service: true,
+            ssh: root.auth.ssh.clone(),
             anonymous: root.auth.user.is_empty(),
             id: hex(&nonce),
             label: protocol.into(),
@@ -122,7 +123,11 @@ impl Connection {
         if !account(&p.id) || p.anonymous != user.is_empty() {
             return Err(input());
         }
-        let loc = Location::parse(&p.endpoint, user, password)?;
+        let loc = if let Some(ssh) = p.ssh.clone() {
+            Location::parse(&p.endpoint, user, String::new())?.with_ssh(ssh, password)?
+        } else {
+            Location::parse(&p.endpoint, user, password)?
+        };
         let mut c = Self::named_files(loc, &p.label, p.remembered)?;
         Arc::make_mut(&mut c.profile).id = p.id.clone();
         if c.profile() != &p {

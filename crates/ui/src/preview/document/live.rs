@@ -431,6 +431,10 @@ impl Preview {
         let Some(s) = self.reader.as_mut() else {
             return;
         };
+        if self.reading.is_some() && !line {
+            self.find_book(win, cx);
+            return;
+        }
         // 上一次跳行的后台响应只能关闭当时的输入框.
         if let Some(live) = &mut s.live {
             live.jumping = false;
@@ -490,6 +494,9 @@ impl Preview {
     ) -> bool {
         if self.grid_mode() {
             return false;
+        }
+        if self.reading.is_some() && self.reading_key(event, win, cx) {
+            return true;
         }
         let Some(r) = &mut self.reader else {
             return false;

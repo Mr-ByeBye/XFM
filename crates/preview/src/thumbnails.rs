@@ -2,7 +2,7 @@
 //! 再查缓存, 即使命中也不扩大访问许可. 缓存键不保存明文路径和 EXIF.
 use crate::album::{self, Album};
 use async_channel::{Receiver, Sender};
-use image::{ImageDecoder, ImageEncoder, RgbaImage};
+use image::{ImageDecoder, RgbaImage};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -111,13 +111,12 @@ fn encode(img: &Bitmap) -> Option<Vec<u8>> {
     data.extend(img.1.0.to_le_bytes());
     data.extend(img.1.1.to_le_bytes());
     // 缓存内部保留 BGRA 字节顺序, 读取端原样还原.
-    PngEncoder::new_with_quality(&mut data, CompressionType::Fast, FilterType::Sub)
-        .write_image(
-            img.0.as_raw(),
-            img.0.width(),
-            img.0.height(),
-            image::ExtendedColorType::Rgba8,
-        )
+    img.0
+        .write_with_encoder(PngEncoder::new_with_quality(
+            &mut data,
+            CompressionType::Fast,
+            FilterType::Sub,
+        ))
         .ok()?;
     Some(data)
 }

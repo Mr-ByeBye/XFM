@@ -1,0 +1,1 @@
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>Demo</text></docTitle><navMap><navPoint id="second" playOrder="1"><navLabel><text>second</text></navLabel><content src="second.xhtml"/></navPoint><navPoint id="first" playOrder="2"><navLabel><text>first</text></navLabel><content src="first.xhtml"/></navPoint></navMap></ncx>

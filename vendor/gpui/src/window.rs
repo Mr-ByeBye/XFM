@@ -1281,9 +1281,12 @@ impl Window {
     }
 }
 
+/// 使公开的 dispatch_event 可用于隔离窗口的输入测试
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DispatchEventResult {
+pub struct DispatchEventResult {
+    /// 是否继续传播事件
     pub propagate: bool,
+    /// 是否阻止默认处理
     pub default_prevented: bool,
 }
 

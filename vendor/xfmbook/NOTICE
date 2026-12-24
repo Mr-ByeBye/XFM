@@ -1,0 +1,5 @@
+XFMBook 0.0.2
+Modified from rbook 0.7.13 by Devin Sterling, licensed under Apache-2.0.
+https://github.com/DevinSterling/rbook/tree/c7b905dbe0183d5e210431353cafc88bc94797f2
+The read-only adaptation replaces archive access and adds bounded chapter parsing and a shared reading model.
+HTML entity data is derived from CPython. See LICENSE-PSF.txt and LICENSE-quick-xml.md.

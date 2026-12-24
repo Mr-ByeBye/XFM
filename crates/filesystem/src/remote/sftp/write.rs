@@ -11,7 +11,7 @@ pub(in crate::remote) fn session<T: Send>(
     f: impl FnOnce(&mut dyn Session) -> io::Result<T> + Send,
 ) -> io::Result<T> {
     p.run(
-        &mut command(root)?,
+        &mut command(root)?.cmd,
         Completion::SftpClose,
         move |input, output| {
             let mut c = Channel {

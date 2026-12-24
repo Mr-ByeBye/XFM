@@ -4196,6 +4196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6575,7 +6584,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "338e30461b3a2b67d70eb30a6d89f8e0c93a833e07d2ae89085cd070c4a00ac0"
 dependencies = [
  "proc-macro2",
- "quick-xml",
+ "quick-xml 0.41.0",
  "quote",
 ]
 
@@ -7260,7 +7269,7 @@ checksum = "a6c2ad15e0e922856ee89afe862b8992334bbe7953adad56cd1199358cb30566"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
- "quick-xml",
+ "quick-xml 0.41.0",
  "x11",
 ]
 
@@ -7272,7 +7281,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xfm"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "gpui",
  "gpui-component",
@@ -7287,11 +7296,11 @@ dependencies = [
 
 [[package]]
 name = "xfm-copy-engine"
-version = "2026.1224.6"
+version = "2026.1224.17"
 
 [[package]]
 name = "xfm-core"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "chrono",
  "regex",
@@ -7303,7 +7312,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-filesystem"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7342,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "serde",
  "xfm-copy-engine",
@@ -7350,7 +7359,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-macos"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "block2",
  "libc",
@@ -7367,7 +7376,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-windows"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "image",
  "resvg",
@@ -7387,7 +7396,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-preview"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7396,6 +7405,7 @@ dependencies = [
  "futures-lite 2.7.0",
  "image",
  "markdown",
+ "percent-encoding",
  "regex",
  "resvg",
  "roxmltree 0.20.0",
@@ -7408,11 +7418,12 @@ dependencies = [
  "xfm-filesystem",
  "xfm-platform",
  "xfm-platform-macos",
+ "xfmbook",
 ]
 
 [[package]]
 name = "xfm-ui"
-version = "2026.1224.6"
+version = "2026.1224.17"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7432,6 +7443,19 @@ dependencies = [
  "xfm-platform",
  "xfm-platform-windows",
  "xfm-preview",
+]
+
+[[package]]
+name = "xfmbook"
+version = "0.0.2"
+dependencies = [
+ "async_zip",
+ "futures-lite 2.7.0",
+ "indexmap",
+ "percent-encoding",
+ "quick-xml 0.42.0",
+ "roxmltree 0.20.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

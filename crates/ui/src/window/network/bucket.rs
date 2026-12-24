@@ -117,6 +117,21 @@ fn listing_failure(c: &Connection, error: &io::Error) -> &'static str {
 }
 
 fn failure(error: &io::Error) -> &'static str {
+    use xfm_filesystem::remote::PrivateKeyError;
+    if let Some(reason) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<PrivateKeyError>())
+    {
+        return tr(match reason {
+            PrivateKeyError::Permissions => {
+                "私钥文件权限过宽, OpenSSH 已拒绝使用, 请限制为仅本人可读后重试"
+            }
+            PrivateKeyError::Passphrase => "私钥口令不正确, 请检查后重试",
+        });
+    }
+    if xfm_filesystem::remote::host_changed(error) {
+        return tr("主机密钥已变化或已撤销, 已停止连接, 请联系管理员核对指纹");
+    }
     if error
         .get_ref()
         .is_some_and(|err| err.is::<object::DirectoryVersionRequired>())

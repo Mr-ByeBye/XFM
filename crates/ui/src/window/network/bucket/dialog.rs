@@ -112,18 +112,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if profile.file_service && profile.bucket == "SFTP" {
+            return self.sftp_form(id, Some(profile), editing, w, cx);
+        }
         if profile.file_service {
-            return self.remote_profile_form(
-                id,
-                if profile.bucket == "SFTP" {
-                    "sftp://"
-                } else {
-                    "https://"
-                },
-                Some(profile),
-                w,
-                cx,
-            );
+            return self.remote_profile_form(id, "https://", Some(profile), w, cx);
         }
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;
