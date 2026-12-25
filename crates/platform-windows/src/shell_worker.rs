@@ -211,6 +211,7 @@ fn set_progress(state: u8, n: u8, raw: &[u8]) -> Option<Vec<u8>> {
         result
     }
 }
+pub(super) mod columns;
 mod version;
 const FIELDS: u8 = 13;
 pub(crate) fn property_fields(path: &std::path::Path) -> Option<Vec<(&'static str, String)>> {
@@ -246,6 +247,7 @@ fn respond(data: &[u8]) -> Option<Vec<u8>> {
         [12] => bin::enumerate(),
         [PORTABLE] => device_list(&super::portable::devices().ok()?),
         [PROGRESS, state, n, raw @ ..] => set_progress(*state, *n, raw),
+        [columns::COLUMNS, raw @ ..] => columns::respond(raw),
         [FIELDS, raw @ ..] => {
             let path = PathBuf::from(wide(raw)?);
             if !crate::preview::local(&path) {

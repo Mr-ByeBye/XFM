@@ -69,15 +69,12 @@ impl Settings {
                 let Some(id) = self.toolbar_selection.filter(|id| can_hide(id)) else {
                     return;
                 };
-                if id == "columns" {
-                    opts.show_columns = !opts.show_columns;
-                } else if id == "tree" {
-                    opts.show_tree = !opts.show_tree;
-                } else if !opts.hidden.remove(id) {
-                    opts.hidden.insert(id.into());
-                    if is_separator(id) {
-                        self.toolbar_selection = None;
-                    }
+                let show = ordered(&opts)
+                    .iter()
+                    .any(|it| it.id == id && it.hidden(&opts));
+                opts.set_button(id, show);
+                if !show && is_separator(id) {
+                    self.toolbar_selection = None;
                 }
             }
             Edit::Shift(down) => {

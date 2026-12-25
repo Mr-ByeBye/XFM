@@ -323,6 +323,12 @@ impl PopupMenu {
         cx.new(|cx| f(Self::new(cx), window, cx))
     }
 
+    /// 设置当前菜单和后续子菜单的行高, 不含行间距
+    pub fn item_height(mut self, height: Pixels) -> Self {
+        self.size = Size::Size(height);
+        self
+    }
+
     /// Set the focus handle of Entity to handle actions.
     ///
     /// When the menu is dismissed or before an action is triggered, the focus will be returned to this handle.
@@ -620,7 +626,13 @@ impl PopupMenu {
         cx: &mut Context<Self>,
         f: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
     ) -> Self {
-        let submenu = PopupMenu::build(window, cx, f);
+        let submenu = PopupMenu::build(window, cx, |menu, window, cx| {
+            let menu = match self.size {
+                Size::Size(height) => menu.item_height(height),
+                _ => menu,
+            };
+            f(menu, window, cx)
+        });
         let parent_menu = cx.entity().downgrade();
         submenu.update(cx, |view, _| {
             view.parent_menu = Some(parent_menu);
@@ -1038,6 +1050,7 @@ impl PopupMenu {
         let group_name = format!("popup-menu-item-{}", ix);
 
         let (item_height, radius) = match self.size {
+            Size::Size(height) => (height, options.radius),
             Size::Small => (px(20.), options.radius.half()),
             _ => (px(26.), options.radius),
         };

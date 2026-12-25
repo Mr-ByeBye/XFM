@@ -86,6 +86,59 @@ pub fn suggestions(
         .collect())
 }
 
+/// 用户明确展开路径中的一级, 只枚举直接子目录, 保留原生文件名
+pub fn child_folders(
+    platform: &dyn Platform,
+    parent: &Path,
+    show_hidden: bool,
+    listing: Option<&Directory>,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let check = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    if let Some(dir) = listing {
+        for e in dir.entries.iter() {
+            check()?;
+            if e.kind == Kind::Directory
+                && (show_hidden || !e.hidden)
+                && e.path.parent() == Some(parent)
+            {
+                paths.push(e.path.clone());
+            }
+        }
+    } else {
+        for item in fs::read_dir(parent)? {
+            check()?;
+            let item = item?;
+            if !item.file_type()?.is_dir() {
+                continue;
+            }
+            let meta = item.metadata()?;
+            if !blocked(&meta)
+                && (show_hidden || !platform.is_hidden(&item.path(), Some(&meta)))
+                && !platform.is_application(&item.path())
+            {
+                paths.push(item.path());
+            }
+        }
+    }
+    check()?;
+    paths.sort_unstable_by(|a, b| {
+        compare(
+            a.file_name().unwrap_or_default(),
+            b.file_name().unwrap_or_default(),
+        )
+    });
+    Ok(paths)
+}
+
 #[cfg(windows)]
 fn may_read(platform: &dyn Platform, parent: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -108,6 +161,25 @@ mod tests {
     use super::*;
     use xfm_platform_windows::Windows;
 
+    #[test]
+    fn expanded_menu_lists_all_immediate_children_and_obeys_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..135 {
+            fs::create_dir(tmp.path().join(format!("dir{i}"))).unwrap();
+        }
+        fs::write(tmp.path().join("file"), []).unwrap();
+        let stop = AtomicBool::new(false);
+        let folders = child_folders(&Windows, tmp.path(), false, None, &stop).unwrap();
+        assert_eq!(folders.len(), 135);
+        assert!(folders[2].ends_with("dir2"));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            child_folders(&Windows, tmp.path(), false, None, &stop)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
     #[test]
     fn bounded_candidates_retain_the_first_natural_names() {
         let mut names = Vec::new();

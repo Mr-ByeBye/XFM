@@ -188,3 +188,78 @@ fn folder_tags_only_match_entries_in_the_selected_directory() {
     assert_eq!(results.entries.len(), 1);
     assert_eq!(results.entries[0].path, wanted);
 }
+
+#[test]
+fn folder_form_combines_filters_and_respects_scope() {
+    use xfm_core::SearchCriteria;
+    use xfm_filesystem::search::{Tags, search_filtered};
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("Edits");
+    fs::create_dir(&child).unwrap();
+    let a = child.join("Note 1.txt");
+    let b = child.join("Note 2.txt");
+    fs::write(&a, "apple").unwrap();
+    fs::write(&b, "other").unwrap();
+    let scan = |source, c: &SearchCriteria| {
+        let tags = Tags::from([
+            (
+                a.clone(),
+                vec!["Red".to_owned(), "Review".to_owned()].into(),
+            ),
+            (b.clone(), vec!["Red".to_owned()].into()),
+        ]);
+        search_filtered(
+            &Windows,
+            Some(c),
+            Request {
+                source,
+                tags: Some(tags),
+                text: String::new(),
+                hidden: false,
+                exact: false,
+                regex: false,
+                case_sensitive: false,
+            },
+            &AtomicBool::new(false),
+            |_| {},
+            &|entry, text, _| Some(fs::read_to_string(&entry.path).ok()?.contains(text)),
+        )
+    };
+    let mut c = SearchCriteria {
+        name: r"Note [0-9]\.txt".into(),
+        regex: true,
+        exact: true,
+        sensitive: true,
+        extensions: "*.TXT".into(),
+        kind: 4,
+        low: "4".into(),
+        high: "6".into(),
+        units: 3,
+        comparison: 2,
+        period: 1,
+        tags: vec!["RED".into(), "Review".into()],
+        ..Default::default()
+    };
+    assert!(
+        scan(Source::Folder(dir.path().into()), &c)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let tree = || Source::Tree(dir.path().into());
+    let result = scan(tree(), &c).unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].path, a);
+    c.any = 1;
+    assert_eq!(scan(tree(), &c).unwrap().entries.len(), 2);
+    c.content = "other".into();
+    let result = scan(tree(), &c).unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].path, b);
+    c.low = "6".into();
+    assert!(scan(tree(), &c).unwrap().entries.is_empty());
+    c.name = "[".into();
+    assert!(scan(tree(), &c).is_err());
+    c.name.clear();
+    assert!(scan(Source::Local, &c).is_err());
+}

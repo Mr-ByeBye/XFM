@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use xfm_core::DirectoryView;
 
 // 当前 Windows 后端最多请求 192px 缩略图. 相邻尺寸尽量共用缓存键.
+// 旧配置保存像素值, 新档位用高位区分, 避免 15px 等基准反算百分比时丢失精度
+const PERCENT_FLAG: u16 = 1 << 15;
 const PHOTO_SIZES: &[u16] = &[
     72, 88, 104, 120, 140, 160, 192, 224, 256, 304, 360, 432, 512,
 ];
@@ -22,6 +24,7 @@ pub(crate) struct Scale {
     // 仅由 at_size 通过 STORED 的实际位置构造, 不直接接受会话里的编号.
     mode: u8,
     pub(super) size: u16,
+    percent: u16,
 }
 
 // 缩放相对当前视图的默认尺寸计算, 与界面缩放及显示器 DPI 无关
@@ -33,6 +36,11 @@ pub(crate) fn zoom_percent(size: u16, base: u16) -> Option<u32> {
 
 impl Display {
     pub(crate) fn zoom_percent(self) -> Option<u32> {
+        if let Self::Zoom(s) = self
+            && s.percent != 0
+        {
+            return Some(u32::from(s.percent));
+        }
         zoom_percent(self.icon_size() as u16, self.preset().icon_size() as u16)
     }
 
@@ -52,7 +60,11 @@ impl Display {
     pub(crate) fn saved(self) -> Option<(u8, u16)> {
         let index = Self::STORED.iter().position(|m| *m == self.preset())?;
         let size = if let Self::Zoom(scale) = self {
-            scale.size
+            if scale.percent == 0 {
+                scale.size
+            } else {
+                PERCENT_FLAG | scale.percent
+            }
         } else {
             0
         };
@@ -62,7 +74,13 @@ impl Display {
     pub(crate) fn restored(view: &DirectoryView) -> Self {
         Self::STORED
             .get(usize::from(view.mode))
-            .map(|mode| mode.at_size(view.icon_size))
+            .map(|mode| {
+                if view.icon_size & PERCENT_FLAG != 0 {
+                    mode.at_percent(view.icon_size & !PERCENT_FLAG)
+                } else {
+                    mode.at_size(view.icon_size)
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -95,7 +113,49 @@ impl Display {
         Self::Zoom(Scale {
             mode: mode as u8,
             size,
+            percent: 0,
         })
+    }
+
+    pub(crate) fn at_percent(self, percent: u16) -> Self {
+        let base = self.preset();
+        let Some((mode, _)) = base.saved() else {
+            return base;
+        };
+        if percent == 100 || percent == 0 || !percent.is_multiple_of(10) {
+            return base;
+        }
+        let edge = (base.icon_size() * f32::from(percent) / 100.).round() as u16;
+        let (min, max) = if base == Self::Photos {
+            (72, 512)
+        } else if base.details() || base == Self::List {
+            (12, 100)
+        } else {
+            (12, 192)
+        };
+        if !(min..=max).contains(&edge) {
+            return base;
+        }
+        Self::Zoom(Scale {
+            mode,
+            size: edge,
+            percent,
+        })
+    }
+
+    fn percentage_step(self, up: bool) -> Self {
+        let n = self.zoom_percent().unwrap_or(100) as u16;
+        let next = if up {
+            n / 10 * 10 + 10
+        } else {
+            n.saturating_sub(1) / 10 * 10
+        };
+        let mode = self.at_percent(next);
+        if mode == self.preset() && next != 100 {
+            self
+        } else {
+            mode
+        }
     }
 
     pub(crate) fn step(self, up: bool) -> Self {
@@ -140,11 +200,24 @@ fn photos_keep_distinct_zoom_levels_and_existing_mode_numbers() {
 #[derive(Default)]
 pub(crate) struct ZoomWheel {
     distance: f32,
+    emitted: Option<(Instant, bool)>,
     last: Option<Instant>,
     top_item: Option<usize>,
 }
 
 impl ZoomWheel {
+    fn list_turn(&mut self, delta: ScrollDelta, now: Instant, mac: bool) -> Option<bool> {
+        let up = self.turn(delta, now)?;
+        if mac
+            && self.emitted.is_some_and(|(last, direction)| {
+                direction == up && now.saturating_duration_since(last) < Duration::from_millis(85)
+            })
+        {
+            return None;
+        }
+        self.emitted = Some((now, up));
+        Some(up)
+    }
     pub(crate) fn reflow(
         &mut self,
         old: Grid,
@@ -211,6 +284,8 @@ impl Workspace {
         tab.zoom_wheel = ZoomWheel::default();
         if preset != tab.display {
             self.apply_display(id, preset, false, win, cx);
+            self.store_directory_view(id, None);
+            self.remember(win);
         }
     }
 
@@ -237,21 +312,13 @@ impl Workspace {
         }
         cx.stop_propagation();
         let tab = self.panes[id.index()].tab_mut();
-        let Some(up) = tab.zoom_wheel.turn(event.delta, Instant::now()) else {
+        let Some(up) =
+            tab.zoom_wheel
+                .list_turn(event.delta, Instant::now(), cfg!(target_os = "macos"))
+        else {
             return;
         };
-        let mut mode = tab.display.step(up);
-        if let Some(wall) = &tab.photos.wall {
-            // 窄栏的多个档位可能对应相同列数. 一次滚轮至少变化一列, 到边界后保留原档
-            let cols = wall.column_count(tab.display.icon_size());
-            while wall.column_count(mode.icon_size()) == cols {
-                let next = mode.step(up);
-                if next == mode {
-                    return;
-                }
-                mode = next;
-            }
-        }
+        let mode = tab.display.percentage_step(up);
         if mode != tab.display {
             self.apply_display(id, mode, false, win, cx);
         }
@@ -326,6 +393,38 @@ mod tests {
         assert_eq!(zoom_percent(116, base), Some(85));
         assert_eq!(zoom_percent(160, base), Some(118));
         assert_eq!(zoom_percent(192, base), Some(141));
+    }
+
+    #[test]
+    fn percentage_round_trip_and_burst_limit() {
+        let mut wheel = ZoomWheel::default();
+        let start = Instant::now();
+        let mut mode = Display::Details;
+        for i in 0..14 {
+            if let Some(up) = wheel.list_turn(
+                ScrollDelta::Lines(point(0., 9.)),
+                start + Duration::from_millis(4 * i),
+                true,
+            ) {
+                mode = mode.percentage_step(up)
+            }
+        }
+        assert_eq!(mode.zoom_percent(), Some(110));
+        for base in Display::MODES.into_iter().chain([Display::Photos]) {
+            let zoom = base.percentage_step(true).percentage_step(true);
+            assert_eq!(zoom.zoom_percent(), Some(120));
+            let (m, s) = zoom.saved().unwrap();
+            assert_eq!(Display::restored(&saved(m, s)), zoom);
+            assert_eq!(zoom.percentage_step(false).percentage_step(false), base);
+        }
+        assert_eq!(
+            wheel.list_turn(
+                ScrollDelta::Lines(point(0., -1.)),
+                start + Duration::from_millis(60),
+                true
+            ),
+            Some(false)
+        );
     }
 
     fn saved(mode: u8, icon_size: u16) -> DirectoryView {

@@ -178,6 +178,7 @@ impl Batch {
             .id("presets")
             .flex_1()
             .min_h_0()
+            .track_scroll(&self.preset_scroll)
             .overflow_y_scroll()
             .p(theme::GAP);
         let defaults = xfm_core::rename::builtins();
@@ -284,7 +285,21 @@ impl Batch {
                     .pb(px(0.))
                     .child(Input::new(&self.preset_search).small().cleanable(true)),
             )
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.preset_scroll)
+                                .scrollbar_show(ScrollbarShow::Always),
+                        ),
+                    ),
+            )
             .when(custom, |d| {
                 d.child(
                     line()

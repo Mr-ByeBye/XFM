@@ -276,6 +276,7 @@ pub(crate) fn reset(opts: &mut ToolbarSettings) {
     opts.show_columns = false;
     opts.show_tree = false;
     opts.hidden.clear();
+    opts.pinned_tools.clear();
     opts.search_width = ToolbarSettings::default().search_width;
 }
 

@@ -6,7 +6,7 @@ use xfm_filesystem::TaskControl;
 const BUSY: &str = "名称与传输中的源或目标重叠, 请等待传输结束";
 
 impl Operations {
-    pub(super) fn can_rename(&self) -> bool {
+    pub(crate) fn can_rename(&self) -> bool {
         !self.batch_running
             && !self.checking_delete
             && !self.close_after

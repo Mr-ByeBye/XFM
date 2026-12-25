@@ -55,6 +55,7 @@ enum Category {
     Appearance,
     Toolbar,
     Panels,
+    Headers,
     Dashboard,
     Visibility,
     Search,
@@ -72,6 +73,7 @@ impl Category {
         Self::Appearance,
         Self::Toolbar,
         Self::Panels,
+        Self::Headers,
         Self::Dashboard,
         Self::Visibility,
         Self::Search,
@@ -84,16 +86,38 @@ impl Category {
         Self::About,
     ];
 
+    fn nav_width(window: &Window) -> gpui::Pixels {
+        // 预留图标和内边距, 按选中时的字重测量, 切换分类时保持导航宽度稳定
+        let mut style = window.text_style();
+        style.font_family = theme::FONT.into();
+        style.font_weight = FontWeight::SEMIBOLD;
+        let padding = theme::INSET * 4. + theme::GAP + px(18.);
+        Self::ALL
+            .iter()
+            .fold(theme::SETTINGS_NAV, |width, category| {
+                let label = category.label();
+                let line = window.text_system().shape_line(
+                    label.into(),
+                    theme::BODY_TEXT,
+                    &[style.to_run(label.len())],
+                    None,
+                );
+                width.max(line.width.ceil() + padding)
+            })
+            .min(px(244.))
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => xfm_core::tr("外观与主题"),
-            Self::Toolbar => xfm_core::tr("工具栏"),
+            Self::Toolbar => xfm_core::tr("工具栏与底栏"),
             Self::Dashboard => xfm_core::tr("首页"),
             Self::Panels => xfm_core::tr("标签页与面板"),
             Self::Visibility => xfm_core::tr("侧边栏"),
             Self::Search => xfm_core::tr("搜索"),
             Self::Preview => xfm_core::tr("快速预览"),
             Self::Operations => xfm_core::tr("文件操作"),
+            Self::Headers => xfm_core::tr("列头与视图"),
             Self::Menu => xfm_core::tr("右键菜单"),
             Self::Integration => xfm_core::tr("系统集成"),
             Self::Keys => xfm_core::tr("快捷键"),
@@ -112,6 +136,7 @@ impl Category {
             Self::Search => "search",
             Self::Preview => "preview-pane",
             Self::Operations => "copy",
+            Self::Headers => "view-details",
             Self::Menu => "list",
             Self::Integration => "settings",
             Self::Keys => "keyboard",
@@ -159,6 +184,8 @@ enum Change {
     Appearance(Appearance),
     Sidebar(bool),
     SidebarRight(bool),
+    SidebarMode(&'static str, xfm_core::SidebarMode),
+    SidebarWidth(u16),
     CollectionInTools(bool),
     Capacity(bool),
     Shortcuts(crate::commands::shortcuts::Overrides, xfm_core::ViewKeys),
@@ -174,13 +201,15 @@ enum Change {
     NativeIconExtensions(xfm_core::NativeIconExtensions),
     TaskbarFolderName(bool),
     TaskbarIcon(usize),
+    Footer(xfm_core::FooterSettings),
+    TagsEnabled(bool),
+    TagDisplay(xfm_core::TagDisplay),
     ToolbarLayout(ToolbarSettings),
     QuickPreview(bool),
     Preview(xfm_core::PreviewSettings),
     ToolbarLeftLabels(bool),
     ToolbarRightLabels(bool),
     ToolbarIconSize(u16),
-    HeaderMenu(xfm_core::HeaderMenu),
     WindowsNativeMenu(bool),
     #[cfg(windows)]
     DiagnoseMenu,
@@ -208,7 +237,8 @@ pub struct Settings {
     owner_window: AnyWindowHandle,
     category: Category,
     last_title: Option<(&'static str, &'static str)>,
-    header_choice: Option<xfm_core::SortKey>,
+    header_form: Option<Entity<crate::folder_views::Form>>,
+    header_target: Option<(PaneId, usize)>,
     sidebar_expanded: std::collections::HashSet<&'static str>,
     #[cfg(windows)]
     migration: profile::State,
@@ -237,6 +267,9 @@ impl Workspace {
         self.open_settings_at(None, None, owner_window, cx);
     }
 
+    pub(crate) fn open_footer_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Some(Category::Toolbar), Some(Group::Footer), w, cx);
+    }
     pub(crate) fn open_usage_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
         self.open_settings_at(Some(Category::Dashboard), Some(Group::HomeHistory), w, cx);
     }
@@ -264,6 +297,25 @@ impl Workspace {
         &mut self,
         category: Option<Category>,
         group: Option<Group>,
+        owner_window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_target(category, group, None, owner_window, cx)
+    }
+    pub(crate) fn folder_editor(
+        &mut self,
+        id: PaneId,
+        page: usize,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_target(Some(Category::Headers), None, Some((id, page)), w, cx)
+    }
+    fn open_settings_target(
+        &mut self,
+        category: Option<Category>,
+        group: Option<Group>,
+        target: Option<(PaneId, usize)>,
         owner_window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -299,6 +351,10 @@ impl Workspace {
                             && let Ok(view) = root.view().clone().downcast::<Settings>()
                         {
                             view.update(cx, |settings, cx| {
+                                if let Some(target) = target {
+                                    settings.header_target = Some(target);
+                                    settings.header_form = None;
+                                }
                                 if let Some(g) = group {
                                     settings.locate(g, None, window, cx)
                                 } else {
@@ -340,7 +396,8 @@ impl Workspace {
                         owner_window,
                         category: Category::Appearance,
                         last_title: None,
-                        header_choice: None,
+                        header_form: None,
+                        header_target: target,
                         sidebar_expanded: ["network"].into_iter().collect(),
                         #[cfg(windows)]
                         migration: Default::default(),
@@ -637,6 +694,8 @@ impl Settings {
                 let recent = workspace.desktop.view.remember_files;
                 let sizes_enabled = workspace.desktop.view.folder_sizes;
                 let station_hidden = workspace.desktop.view.hide_collection;
+                let tags_disabled = workspace.desktop.quick_tools.disable_tags;
+                let tag_style = workspace.desktop.quick_tools.display();
                 let shortcuts_changed = matches!(
                     &change,
                     Change::Shortcuts(..)
@@ -747,6 +806,12 @@ impl Settings {
                         workspace.sidebar_visible = value;
                         workspace.refresh_space(cx);
                     }
+                    Change::SidebarMode(key, mode) => {
+                        workspace.desktop.view.set_sidebar_mode(key, mode)
+                    }
+                    Change::SidebarWidth(width) => {
+                        workspace.desktop.view.sidebar_layout.min_width = width
+                    }
                     Change::SidebarRight(value) => workspace.desktop.sidebar_right = value,
                     Change::CollectionInTools(value) => workspace.place_collection(value, main, cx),
                     Change::Capacity(value) => {
@@ -787,6 +852,11 @@ impl Settings {
                         workspace.windows_taskbar_app_icon = index == 0;
                         workspace.windows_taskbar_folder_icon = index == 2;
                     }
+                    Change::Footer(value) => workspace.desktop.quick_tools.footer = value,
+                    Change::TagsEnabled(value) => {
+                        workspace.desktop.quick_tools.disable_tags = !value
+                    }
+                    Change::TagDisplay(value) => workspace.desktop.quick_tools.set_display(value),
                     Change::ToolbarLayout(value) => workspace.toolbar_settings = value,
                     Change::Preview(value) => workspace.desktop.preview = value,
                     Change::QuickPreview(value) => {
@@ -806,7 +876,6 @@ impl Settings {
                     Change::DiagnoseMenu => workspace.toggle_diagnosis(main, cx),
                     #[cfg(windows)]
                     Change::MenuBlock(id, name) => workspace.block_extension(id, name, main, cx),
-                    Change::HeaderMenu(menu) => workspace.desktop.header_menu = menu,
                     Change::WindowsNativeMenu(value) => {
                         workspace.windows_native_menu = value;
                         #[cfg(windows)]
@@ -875,7 +944,12 @@ impl Settings {
                                 main,
                                 cx,
                             );
+                            let old = &mut workspace.desktop.quick_tools;
+                            let tags = std::mem::take(&mut old.tags);
+                            let searches = std::mem::take(&mut old.searches);
                             workspace.desktop = defaults.desktop;
+                            workspace.desktop.quick_tools.tags = tags;
+                            workspace.desktop.quick_tools.searches = searches;
                             workspace.schedule_backups(main, cx);
                             #[cfg(windows)]
                             {
@@ -932,7 +1006,21 @@ impl Settings {
                     });
                     self.nav.refresh_locale(window, cx);
                 }
-                if shortcuts_changed || station_hidden != workspace.desktop.view.hide_collection {
+                let tags_changed = tags_disabled != workspace.desktop.quick_tools.disable_tags;
+                if tags_changed || tag_style != workspace.desktop.quick_tools.display() {
+                    workspace.refresh_tag_display(main, cx);
+                }
+                if workspace.desktop.view.hidden_sidebar.contains("tags") {
+                    workspace.marks.hover = None;
+                    workspace.marks.targets.borrow_mut().clear();
+                }
+                if tags_changed || station_hidden != workspace.desktop.view.hide_collection {
+                    workspace.refresh_language(main, cx);
+                }
+                if shortcuts_changed
+                    || tags_changed
+                    || station_hidden != workspace.desktop.view.hide_collection
+                {
                     crate::commands::shortcuts::install(
                         cx,
                         &workspace.desktop,
@@ -1029,11 +1117,26 @@ impl Render for Settings {
             window.set_window_title(&format!("{} - {}", title.0, title.1));
             self.last_title = Some(title);
         }
+        if !searching && self.category == Category::Headers && self.header_form.is_none() {
+            let main = owner.read(cx);
+            let (id, page) = self.header_target.unwrap_or((main.active, 0));
+            {
+                self.header_form = Some(crate::folder_views::Form::create(
+                    &owner,
+                    self.owner_window,
+                    id,
+                    page,
+                    window,
+                    cx,
+                ));
+            }
+        }
         let controls = if searching {
             self.results(&query, p, cx)
         } else {
             self.controls(owner.read(cx), p, cx)
         };
+        let folder_page = !searching && self.category == Category::Headers;
         let content_id = if searching {
             usize::MAX
         } else if let Some(section) = self.nav.only {
@@ -1052,7 +1155,7 @@ impl Render for Settings {
             .child(
                 div()
                     .min_h_0()
-                    .w(theme::SETTINGS_NAV)
+                    .w(Category::nav_width(window))
                     .flex_shrink_0()
                     .bg(p.sidebar)
                     .border_r_1()
@@ -1115,12 +1218,13 @@ impl Render for Settings {
                             .flex_col()
                             .p(theme::SETTINGS_PADDING)
                             .gap(theme::INSET)
-                            .when(!searching && self.nav.only.is_some(), |d| {
+                            .when(!folder_page && !searching && self.nav.only.is_some(), |d| {
                                 d.child(self.show_all_button(cx))
                             })
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .when(folder_page, |d| d.flex_1().min_h_0())
+                                    .when(!folder_page, |d| d.flex_shrink_0())
                                     .bg(p.chrome)
                                     .border_1()
                                     .border_color(p.border)
@@ -1129,7 +1233,9 @@ impl Render for Settings {
                                     .child(controls),
                             ),
                     )
-                    .child(self.footer(searching, p, cx)),
+                    .when(!folder_page || self.confirm.is_some(), |d| {
+                        d.child(self.footer(searching, p, cx))
+                    }),
             )
             .children(Root::render_dialog_layer(window, cx))
     }
@@ -1157,7 +1263,7 @@ fn child_setting(
         .child(setting_row(label, hint, p, control))
 }
 
-fn setting_row(
+pub(crate) fn setting_row(
     label: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     p: Palette,
@@ -1199,6 +1305,6 @@ fn setting_row(
         .child(div().flex_none().child(control))
 }
 
-fn divider(p: Palette) -> Div {
+pub(crate) fn divider(p: Palette) -> Div {
     div().h(px(1.)).flex_shrink_0().bg(p.border)
 }

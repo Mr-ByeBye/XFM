@@ -129,7 +129,10 @@ impl Workspace {
         flag!(CreateFolder, file(FileCommand::Create(true)));
         flag!(CreateFile, file(FileCommand::Create(false)));
         flag!(RenameItem, file(FileCommand::Rename));
-        flag!(ManageFileTags, ready && target.selection_count() > 0);
+        flag!(ManageFileTags, !self.desktop.quick_tools.disable_tags);
+        flag!(FindTab, true);
+        flag!(AdvancedSearch, true);
+        flag!(FeatureGuide, true);
         flag!(BatchRename, file(FileCommand::BatchRename));
         flag!(CutItems, file(FileCommand::Cut));
         flag!(CopyItems, file(FileCommand::Copy));

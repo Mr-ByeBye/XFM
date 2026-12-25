@@ -32,9 +32,6 @@ impl Wall {
     pub fn columns(space: f32, zoom: f32) -> usize {
         (space / (zoom + GAP)).round().clamp(1., 128.) as usize
     }
-    pub fn column_count(&self, zoom: f32) -> usize {
-        Self::columns((self.width - self.rail - 13. - GAP).max(20.), zoom)
-    }
     pub(super) fn new(width: f32, zoom: f32, group: u8, order: &[usize], info: &[Info]) -> Self {
         let rail = if group != 3 && width >= 320. {
             if group == 1 { 51. } else { 72. }

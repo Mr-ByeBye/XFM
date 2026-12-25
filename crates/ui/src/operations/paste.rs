@@ -70,14 +70,15 @@ impl Workspace {
             return;
         };
         let started = std::time::Instant::now();
-        self.operations.reading_clipboard = Some(started);
+        let read = (started, self.file_target());
+        self.operations.reading_clipboard = Some(read);
         self.operations.cancel_read = Arc::default();
         let cancel = self.operations.cancel_read.clone();
         let timer = cx.background_executor().timer(Duration::from_millis(550));
         cx.spawn(async move |weak, cx| {
             timer.await;
             let _ = weak.update(cx, |v, cx| {
-                if v.operations.reading_clipboard == Some(started) {
+                if v.operations.reading_clipboard == Some(read) {
                     cx.notify()
                 }
             });
@@ -88,7 +89,7 @@ impl Workspace {
                 .background_spawn(async move { api.read_paste(content, device, sequence, &cancel) })
                 .await;
             let _ = weak.update_in(cx, |v, w, cx| {
-                if v.operations.reading_clipboard != Some(started) {
+                if v.operations.reading_clipboard != Some(read) {
                     return;
                 }
                 v.operations.reading_clipboard = None;
@@ -244,7 +245,8 @@ impl Workspace {
             return;
         };
         let platform = self.browser.platform.clone();
-        self.shell_menu_feedback(xfm_core::tr("正在保存剪贴板内容"), cx);
+        self.show_file_message(xfm_core::tr("正在保存剪贴板内容").into(), cx);
+        let target = self.notice_target(Some(&data.parent));
         let job = cx.background_spawn(async move {
             let ops = platform
                 .file_ops()
@@ -258,7 +260,7 @@ impl Workspace {
             let _ = v.update(cx, |v, cx| match result {
                 Ok((path, undo)) => {
                     let msg = xfm_core::i18n::render("已保存 {}", &[path.display().to_string()]);
-                    v.publish_file_notice(FileNotice::finished(msg), cx);
+                    v.pane_feedback(target, FileNotice::finished(msg), cx);
                     v.record_saved_files(
                         xfm_core::tr("粘贴图片或文字为文件"),
                         undo.into_iter().collect(),

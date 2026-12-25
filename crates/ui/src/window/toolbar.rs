@@ -117,6 +117,8 @@ const ITEMS: &[Item] = &[
     item("display", "view-details", "显示"),
     #[cfg(target_os = "macos")]
     item("mac-window-pin", "pushpin", "窗口置顶"),
+    item("command-palette", "keyboard", "命令面板"),
+    item("file-tags", "tag", "文件标签"),
     item("appearance", "theme", "颜色模式"),
     item("settings", "settings", "设置"),
 ];
@@ -127,6 +129,9 @@ impl Item {
         self
     }
     pub fn hidden(self, opts: &ToolbarSettings) -> bool {
+        if ToolbarSettings::opt_in(self.id) {
+            return !opts.pinned_tools.contains(self.id);
+        }
         if self.id == "tree" {
             return !opts.show_tree;
         }
@@ -205,6 +210,12 @@ impl Workspace {
             let mut after_gap = false;
             for (position, slot) in slots.iter().enumerate() {
                 let it = slot.item;
+                if it.id == "file-tags"
+                    && self.desktop.quick_tools.disable_tags
+                    && !self.editing_toolbar
+                {
+                    continue;
+                }
                 if let Some(edit) = edit {
                     if position > 0 {
                         row = row.child(edit.between(it.id, layout.gap, self.palette, cx));
@@ -448,17 +459,34 @@ impl Workspace {
                     .min_w_0()
                     .cleanable(true)
                     .prefix(
-                        icon(if scope == Scope::List {
-                            "filter"
-                        } else {
-                            "search"
-                        })
-                        .size(px(15. + (search_height - 24.) * 0.5))
-                        .text_color(if scope == Scope::Local {
-                            self.palette.accent
-                        } else {
-                            self.palette.muted
-                        }),
+                        div()
+                            .id("advanced-search")
+                            .flex()
+                            .items_center()
+                            .px(px(2.))
+                            .cursor_pointer()
+                            .rounded(theme::RADIUS)
+                            .hover({
+                                let p = self.palette;
+                                move |d| d.bg(p.selected)
+                            })
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new(xfm_core::tr("高级搜索"))
+                                    .build(w, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                                w.prevent_default();
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.advanced_search(w, cx)
+                            }))
+                            .child(
+                                icon("search")
+                                    .size(px(15. + (search_height - 24.) * 0.5))
+                                    .text_color(self.palette.accent),
+                            ),
                     )
                     .when(
                         pane.tab().analysis.is_none() && !xfm_core::is_bin(pane.tab().path()),
@@ -529,6 +557,7 @@ impl Workspace {
                         let _ = owner.update(cx, |this, cx| this.toggle_columns(pane, w, cx));
                     }),
             );
+            let menu = crate::folder_views::shortcuts(menu, weak.clone(), pane);
             if !saved {
                 return menu;
             }
@@ -818,16 +847,13 @@ impl Workspace {
             "preview-pane" => b
                 .selected(self.toolbar_settings.preview_pane.visible)
                 .on_click(cx.listener(|this, _, win, cx| this.toggle_preview_pane(win, cx))),
-            "sidebar" => {
-                b.selected(self.sidebar_visible)
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        this.sidebar_visible = !this.sidebar_visible;
-                        this.restore_collection_placement(win, cx);
-                        this.refresh_space(cx);
-                        this.remember(win);
-                        cx.notify()
-                    }))
+            "sidebar" => b
+                .selected(self.sidebar_visible)
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar_button(w, cx))),
+            "command-palette" => {
+                b.on_click(cx.listener(|this, _, w, cx| this.command_palette(w, cx)))
             }
+            "file-tags" => b.on_click(cx.listener(|this, _, w, cx| this.edit_selected_tags(w, cx))),
             "link-browse" => disabled(b, !self.linked_browsing() && !self.pair_ready())
                 .selected(self.linked_browsing())
                 .on_click(cx.listener(|this, _, _, cx| this.link_browse(cx))),
@@ -894,6 +920,18 @@ mod tests {
         assert_eq!(items.iter().filter(|it| it.id == "tree").count(), 1);
         reset(&mut opts);
         assert!(!opts.show_columns && !opts.show_tree);
+    }
+    #[test]
+    fn optional_tools_are_independent() {
+        let mut opts = ToolbarSettings::default();
+        for id in ["sidebar", "command-palette", "file-tags"] {
+            let it = ordered(&opts).into_iter().find(|it| it.id == id).unwrap();
+            assert!(it.hidden(&opts));
+            opts.set_button(id, true);
+            assert!(!it.hidden(&opts));
+            opts.set_button(id, false);
+            assert!(it.hidden(&opts));
+        }
     }
     #[test]
     fn independent_toolbar_buttons_follow_both_flags() {

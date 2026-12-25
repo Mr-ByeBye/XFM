@@ -1,4 +1,6 @@
 mod items;
+mod tree;
+use xfm_filesystem::{BatchRange, BatchScope};
 mod view;
 use super::*;
 use gpui::{AnyWindowHandle, App, Task, TitlebarOptions, WeakEntity, WindowOptions, size};
@@ -10,16 +12,13 @@ use xfm_filesystem::{BatchPlan, BatchSelection, BatchSnapshot, BatchSort, TaskCo
 use xfm_platform::Platform;
 
 impl Workspace {
-    pub(super) fn open_batch(
+    pub(crate) fn open_batch(
         &mut self,
         paths: Vec<PathBuf>,
         numbered: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
-            return;
-        }
         #[cfg(windows)]
         let main_handle = crate::title_bar::native_handle(window);
         let owner = cx.weak_entity();
@@ -135,6 +134,8 @@ impl Workspace {
                         location: items::location(&paths),
                         start: paths.first().and_then(|p| p.parent()).map(Path::to_owned),
                         scroll: Default::default(),
+                        preset_scroll: Default::default(),
+                        error_scroll: Default::default(),
                         menu: None,
                         picks: Picks::default(),
                         list_focus: cx.focus_handle(),
@@ -146,6 +147,10 @@ impl Workspace {
                         platform,
                         selection: BatchSelection {
                             order: (0..paths.len()).collect(),
+                            ..Default::default()
+                        },
+                        tree: tree::Tree {
+                            roots: paths.clone(),
                             ..Default::default()
                         },
                         paths: Arc::new(paths),
@@ -239,9 +244,12 @@ struct Batch {
     parent: AnyWindowHandle,
     platform: Arc<dyn Platform>,
     paths: Arc<Vec<PathBuf>>,
+    tree: tree::Tree,
     location: String,
     start: Option<PathBuf>,
     scroll: gpui::UniformListScrollHandle,
+    preset_scroll: gpui::ScrollHandle,
+    error_scroll: gpui::ScrollHandle,
     menu: Option<Subscription>,
     picks: Picks,
     list_focus: gpui::FocusHandle,
@@ -340,6 +348,8 @@ impl Batch {
         }
         if rule.mode == Mode::Numbered {
             rule.prefix = value(Field::Base);
+            rule.include_parent = self.rule.include_parent;
+            rule.number_width = self.rule.number_width;
             rule.start = number(Field::Start)?;
             rule.step = number(Field::Step)?;
         }
@@ -371,31 +381,44 @@ impl Batch {
         }
         self.refilter();
         cx.notify();
-        if self.paths.is_empty() {
+        if self.tree.roots.is_empty() {
+            self.paths = Arc::default();
+            self.selection = BatchSelection::default();
+            self.tree.nodes.clear();
+            self.tree.files = 0;
+            self.tree.folders = 0;
+            self.tree.skipped = 0;
+            self.tree.removed.clear();
+            self.location.clear();
             self.previous = None;
             return;
         }
         let previous = self.previous.clone();
-        let paths = self.paths.clone();
+        let range = BatchRange {
+            roots: self.tree.roots.clone(),
+            depth: self.tree.depth,
+            scope: self.tree.scope,
+            removed: self.tree.removed.clone(),
+        };
         let platform = self.platform.clone();
         let control = self.control.clone();
         let work = cx.background_spawn(async move {
             let ops = platform
                 .file_ops()
                 .ok_or(xfm_core::tr("无法读取文件系统"))?;
-            BatchSnapshot::rebuild(ops, paths.as_ref().clone(), &control, previous.as_deref())
+            range
+                .read(ops, &control, previous.as_deref())
                 .map_err(|e| e.to_string())
         });
         self.task = Some(cx.spawn(async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| match result {
                 Ok(snapshot) => {
-                    this.previous = None;
-                    this.snapshot = Some(Arc::new(snapshot));
+                    this.install(snapshot);
                     this.schedule(cx);
                 }
                 Err(e) => {
-                    this.failed = Some(e);
+                    this.message = Some(e);
                     cx.notify();
                 }
             });
@@ -423,7 +446,7 @@ impl Batch {
                 return;
             }
         };
-        if r.mode == Mode::Numbered && r.prefix.trim().is_empty() {
+        if r.mode == Mode::Numbered && !r.include_parent && r.prefix.trim().is_empty() {
             return;
         }
         let list = if r.mode == Mode::List {
@@ -475,28 +498,11 @@ impl Batch {
             let order = sort.await;
             let _ = weak.update(cx, |this, cx| {
                 this.selection.order = order;
+                this.tree.arrange(&mut this.selection.order, |_| {});
                 this.schedule(cx)
             });
         }));
         cx.notify();
-    }
-    fn refilter(&mut self) {
-        self.visible = self
-            .selection
-            .order
-            .iter()
-            .copied()
-            .filter(|&i| {
-                self.plan.as_ref().is_none_or(|p| match self.filter {
-                    Filter::All => true,
-                    Filter::Changes => p.rows()[i].changed,
-                    Filter::Errors => p.rows()[i].issue.is_some(),
-                })
-            })
-            .collect();
-        if self.filter != Filter::All {
-            self.picks.restrict(&self.visible);
-        }
     }
     fn confirm_numbered(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.plan.is_some() {
@@ -507,7 +513,8 @@ impl Batch {
         if self.running
             || self.snapshot.is_none()
             || self.message.is_some()
-            || self.field(Field::Base).read(cx).value().trim().is_empty()
+            || (!self.rule.include_parent
+                && self.field(Field::Base).read(cx).value().trim().is_empty())
         {
             return;
         }
@@ -541,6 +548,49 @@ impl Batch {
         else {
             return;
         };
+        if self.tree.scope != BatchScope::Selected {
+            let weak = cx.weak_entity();
+            let count = plan.count();
+            let folders = plan
+                .rows()
+                .iter()
+                .zip(&self.tree.nodes)
+                .filter(|(row, node)| row.changed && node.folder)
+                .count();
+            let text = xfm_core::i18n::render(
+                "将重命名 {} 个文件和 {} 个文件夹, 包含折叠项",
+                &[(count - folders).to_string(), folders.to_string()],
+            );
+            window.open_dialog(cx, move |d, _, _| {
+                let weak = weak.clone();
+                let plan = plan.clone();
+                d.title(xfm_core::tr("确认递归重命名"))
+                    .confirm()
+                    .child(text.clone())
+                    .button_props(
+                        gpui_component::dialog::DialogButtonProps::default()
+                            .ok_text(xfm_core::tr("执行重命名"))
+                            .cancel_text(xfm_core::tr("取消")),
+                    )
+                    .on_ok(move |_, w, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this
+                                .plan
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &plan))
+                                && !this.running
+                            {
+                                this.run_plan(plan.clone(), w, cx)
+                            }
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.run_plan(plan, window, cx);
+    }
+    fn run_plan(&mut self, plan: Arc<BatchPlan>, window: &mut Window, cx: &mut Context<Self>) {
         let control = Arc::new(TaskControl::default());
         let ready = self
             .owner
@@ -562,11 +612,11 @@ impl Batch {
                     main.operations.message = None;
                 }
                 cx.notify();
-                Some(main.operations.reserved_transfers())
+                Some((main.file_target(), main.operations.reserved_transfers()))
             })
             .ok()
             .flatten();
-        let Some(jobs) = ready else {
+        let Some((target, jobs)) = ready else {
             self.message = Some(xfm_core::tr("请先完成主窗口中的文件操作").into());
             cx.notify();
             return;
@@ -630,7 +680,7 @@ impl Batch {
                                 format!("{} | {error}", xfm_core::tr("批量重命名未完成")),
                             ),
                         };
-                        main.publish_file_notice(notice.with_history_warning(warning), cx);
+                        main.pane_feedback(target, notice.with_history_warning(warning), cx);
                         main.refresh_renamed(&this.paths, main_win, cx);
                         main.next_transfer(main_win, cx);
                         cx.notify();

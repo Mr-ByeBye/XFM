@@ -164,7 +164,7 @@ fn capacity_switch(used: bool, p: Palette, cx: &Context<Workspace>) -> gpui::Sta
         .items_center()
         .pr(px(4.))
         .font_weight(FontWeight::NORMAL)
-        .cursor_pointer()
+        .cursor_default()
         // GPUI 在布局时确定字色. 悬停只改变两层的可见性, 保持标题和点击范围不动
         .child(
             div()
@@ -344,12 +344,14 @@ fn capacity_row(
         .child(details.w_full().when(wide, |details| details.pl(px(25.))))
 }
 
+pub(crate) mod layout;
 mod storage;
 pub(crate) use storage::network_mounts;
 
 pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("favorites", "收藏夹"),
     ("common", "常用目录"),
+    ("tags", "文件标签"),
     ("cloud", "云盘"),
     #[cfg(windows)]
     ("portable", "便携设备"),
@@ -420,16 +422,8 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
     #[cfg(not(windows))]
     let allow_tips = true;
     let opts = &workspace.desktop.view;
-    let compact = opts.compact_drives
-        && width
-            >= if workspace.desktop.show_capacity
-                && opts.capacity_total == Some(true)
-                && !opts.capacity_percent
-            {
-                260.
-            } else {
-                190.
-            };
+    let tips = allow_tips && opts.sidebar_layout.tips;
+    workspace.marks.targets.borrow_mut().clear();
     let p = workspace.palette;
     let current = workspace.pane(workspace.active).tab().path();
     let network_group = workspace.desktop.view.network_group_visible();
@@ -451,10 +445,14 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
             !workspace.sidebar_hidden(key)
         })
         .map(|(group, (key, title))| {
+            let columns = opts.sidebar_columns(key, width, workspace.desktop.show_capacity);
+            if key == "tags" {
+                return workspace.tag_sidebar(columns, cx).into_any_element();
+            }
             let title = xfm_core::tr(title);
             let collapsed = workspace.desktop.view.collapsed_sidebar.contains(key);
             let show_switch = key == "volumes" && workspace.desktop.show_capacity;
-            let dual = compact && key == "volumes";
+            let dual = columns > 1 && key == "volumes";
             let entries = workspace
                 .browser
                 .places
@@ -484,7 +482,8 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                         place.path.clone()
                     };
                     let selected = current == location;
-                    let item = location_row(symbol, label, selected, p);
+                    let item = location_row(symbol, label.clone(), selected, p)
+                        .when(columns > 1 && !dual, layout::compact);
                     let mut tip = location.display().to_string();
                     let item = match workspace.browser.volumes.values.get(&location) {
                         Some(&space)
@@ -508,17 +507,20 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                 row,
                                 space,
                                 p,
-                                if dual { width / 2. } else { width },
+                                width / columns as f32,
                                 dual,
                                 &workspace.desktop.view,
                             )
                         }
                         _ => item,
                     };
+                    if tips && place.kind != PlaceKind::Volume {
+                        tip = format!("{label}\n{tip}");
+                    }
                     let item = item
                         .id(("navigation", row))
                         .when(
-                            allow_tips && (dual || place.kind == PlaceKind::Volume),
+                            allow_tips && (tips || place.kind == PlaceKind::Volume),
                             |item| {
                                 item.tooltip(move |window, cx| {
                                     gpui_component::tooltip::Tooltip::new(tip.clone())
@@ -608,15 +610,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                             })
                             .into_any_element()
                         };
-                        if dual {
-                            div()
-                                .w(gpui::relative(0.50))
-                                .min_w_0()
-                                .child(item)
-                                .into_any_element()
-                        } else {
-                            item.into_any_element()
-                        }
+                        item.into_any_element()
                     }
                 });
             let favorites = workspace.favorites.items();
@@ -630,13 +624,30 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                     let file = favorite.file;
                     let menu_path = path.clone();
                     let view = cx.weak_entity();
+                    let tip = format!("{}\n{}", favorite.name, path.display());
+                    let ghost = favorite.name.clone();
+                    let target = path.clone();
                     let favorite = location_row(
                         if file { "file" } else { "star" },
                         favorite.name.clone(),
                         current == path,
                         p,
                     )
+                    .when(columns > 1, layout::compact)
                     .id(("favorite", index))
+                    .when(tips, |d| {
+                        d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    })
+                    .on_drag(layout::FavoriteDrag(path.clone()), move |_, _, _, cx| {
+                        cx.new(|_| layout::FavoriteGhost(ghost.clone(), p))
+                    })
+                    .drag_over::<layout::FavoriteDrag>(move |s, _, _, _| s.bg(p.selected))
+                    .on_drop(cx.listener(move |ws, drag: &layout::FavoriteDrag, w, cx| {
+                        if ws.favorites.move_to(&drag.0, &target) {
+                            ws.remember(w);
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
                         if file {
                             workspace.open_entry(workspace.active, path.clone(), window, cx);
@@ -653,9 +664,10 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                             view.clone(),
                         )
                     });
-                    div().id(("favorite-menu-host", index)).child(favorite)
+                    layout::cell(columns, favorite).id(("favorite-menu-host", index))
                 });
             div()
+                .id(("sidebar-section", group))
                 .pb(px(if collapsed { 2. } else { 10. }))
                 .child(
                     div()
@@ -666,9 +678,8 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                         .items_center()
                         .justify_between()
                         .text_size(theme::BODY_TEXT)
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.muted)
-                        .child(
+                        .child(layout::heading(
                             div()
                                 .id(("sidebar-group", group))
                                 .flex()
@@ -686,6 +697,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                 .child(
                                     div()
                                         .id(("sidebar-heading", group))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .min_w_0()
                                         .truncate()
                                         .child(title),
@@ -700,7 +712,10 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                     this.remember(window);
                                     cx.notify();
                                 })),
-                        )
+                            key,
+                            workspace,
+                            cx,
+                        ))
                         .when(key == "cloud", |heading| {
                             heading.child(
                                 tool("add-cloud", "plus", Some(xfm_core::tr("添加云盘"))).on_click(
@@ -770,7 +785,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 )
                 .when(!collapsed, |rows| {
                     let rows = rows.when(key == "network", |rows| {
-                        rows.child(storage::render_connections(workspace, cx))
+                        rows.child(storage::render_connections(workspace, columns, tips, cx))
                     });
                     let rows = rows.when(key == "cloud", |rows| {
                         rows.children(
@@ -819,7 +834,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                     let rows = rows.when(key == "portable", |d| {
                         d.child(portable_devices(workspace, cx))
                     });
-                    let rows = rows.when(key == "common", |rows| {
+                    let grid = layout::grid(columns).when(key == "common", |rows| {
                         rows.children(
                             SYSTEM_PLACES
                                 .into_iter()
@@ -838,8 +853,21 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                     } else {
                                         xfm_core::is_computer(current)
                                     };
-                                    location_row(symbol, xfm_core::tr(title).into(), selected, p)
+                                    layout::cell(
+                                        columns,
+                                        location_row(
+                                            symbol,
+                                            xfm_core::tr(title).into(),
+                                            selected,
+                                            p,
+                                        )
+                                        .when(columns > 1, layout::compact)
                                         .id(("system-place", if home { 2 } else { bin as usize }))
+                                        .when(tips, |d| {
+                                            d.tooltip(move |w, cx| {
+                                                Tooltip::new(xfm_core::tr(title)).build(w, cx)
+                                            })
+                                        })
                                         .on_click(cx.listener(move |this, _, w, cx| {
                                             if home {
                                                 this.open_virtual_place(xfm_core::DASHBOARD, w, cx)
@@ -847,10 +875,13 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                                 this.open_place(bin, w, cx)
                                             }
                                         }))
-                                        .context_menu(move |menu, _, _| {
-                                            let view = view.clone();
-                                            menu.item(
-                                                PopupMenuItem::new(xfm_core::tr("从常用目录移除"))
+                                        .context_menu(
+                                            move |menu, _, _| {
+                                                let view = view.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(xfm_core::tr(
+                                                        "从常用目录移除",
+                                                    ))
                                                     .on_click(move |_, w, cx| {
                                                         let _ = view.update(cx, |this, cx| {
                                                             if !this
@@ -865,18 +896,24 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                                             }
                                                         });
                                                     }),
-                                            )
-                                        })
+                                                )
+                                            },
+                                        ),
+                                    )
+                                    .id(key)
                                 }),
                         )
                     });
                     rows.child(
-                        div()
-                            .when(dual, |grid| grid.flex().flex_wrap())
-                            .children(entries),
+                        grid.children(
+                            entries.enumerate().map(|(i, item)| {
+                                layout::cell(columns, item).id(("sidebar-place", i))
+                            }),
+                        )
+                        .children(favorite_rows),
                     )
-                    .children(favorite_rows)
                 })
+                .into_any_element()
         });
     let station = workspace.collection_in_sidebar();
     let manual = station && workspace.desktop.view.station_height.is_some();
@@ -903,7 +940,18 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 .min_h_0()
                 .when(!station, |d| d.flex_1())
                 .when(manual, |d| d.flex_1().min_h(MIN_NAV))
-                .when(station && !manual, |d| d.max_h(gpui::relative(0.58)))
+                .when(station && !manual, |d| {
+                    d.max_h(gpui::relative(
+                        if !workspace.desktop.quick_tools.disable_tags
+                            && !workspace.desktop.view.hidden_sidebar.contains("tags")
+                            && workspace.marks.has_tags()
+                        {
+                            0.72
+                        } else {
+                            0.58
+                        },
+                    ))
+                })
                 .overflow_y_scroll()
                 .pt(px(12.))
                 .when(workspace.browser.loading_places, |sidebar| {
@@ -1020,7 +1068,7 @@ fn location_with_icon(glyph: impl IntoElement, label: String, selected: bool, p:
         })
         .when(!selected, |row| row.hover(|style| style.bg(p.hover)))
         .child(glyph)
-        .child(div().truncate().child(label))
+        .child(div().min_w_0().truncate().child(label))
 }
 
 #[cfg(test)]

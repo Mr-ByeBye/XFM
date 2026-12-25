@@ -7,6 +7,8 @@ pub const SMALL_TEXT: Pixels = px(11.);
 pub const FONT: &str = ".SystemUIFont";
 pub const ROW: Pixels = px(26.);
 pub const MENU: Pixels = px(28.);
+// 弹出菜单行间距为 2px, 行距与文件右键菜单对齐
+pub const POPUP_ITEM_HEIGHT: Pixels = px(24.);
 pub const TOOLBAR: Pixels = px(42.);
 pub const TAB_BAR: Pixels = px(35.);
 pub const TAB_HEIGHT: Pixels = px(30.);

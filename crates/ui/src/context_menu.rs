@@ -303,6 +303,19 @@ pub fn file_menu(
         }
         let pins = paths.clone();
         let pin_view = view.clone();
+        if view
+            .upgrade()
+            .is_some_and(|v| !v.read(cx).desktop.quick_tools.disable_tags)
+        {
+            let tag_view = view.clone();
+            let tag_paths = std::sync::Arc::new(paths.clone());
+            menu = menu.item(PopupMenuItem::new(xfm_core::tr("文件标签...")).on_click(
+                move |_, w, cx| {
+                    let _ =
+                        tag_view.update(cx, |this, cx| this.edit_tags(tag_paths.clone(), w, cx));
+                },
+            ));
+        }
         let color_view = view.clone();
         menu = menu
             .item(PopupMenuItem::new(label).on_click(move |_, w, cx| {

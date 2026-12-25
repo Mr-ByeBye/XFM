@@ -188,6 +188,11 @@ impl crate::window::Workspace {
             .view
             .directory_views
             .retain(|v| v.path != tab.path());
+        self.desktop
+            .view
+            .folders
+            .rules
+            .retain(|r| r.scope != xfm_core::ViewScope::Here || r.view.path != tab.path());
         if tab.tree.enabled() {
             tab.tree_override = Some(false);
             tab.leave_tree();
@@ -199,6 +204,11 @@ impl crate::window::Workspace {
         tab.sort.descending = false;
         tab.sort.extra = Default::default();
         tab.scroll = Default::default();
+        if self.desktop.view.folders.rule(tab.path()).is_some() {
+            let path = tab.path().to_owned();
+            self.refresh_folders(Some(&path), None, w, cx);
+            return;
+        }
         if !xfm_core::is_network(tab.path()) {
             self.change_view(id, w, cx);
         }
@@ -286,8 +296,10 @@ impl crate::window::Workspace {
         tab.update_display(mode);
         tab.preview_scroll = gpui::UniformListScrollHandle::new();
         self.marquee = None;
-        self.store_directory_view(id, None);
-        self.remember(window);
+        if switch_view {
+            self.store_directory_view(id, None);
+            self.remember(window);
+        }
         cx.notify();
     }
 }

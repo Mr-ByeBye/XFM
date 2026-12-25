@@ -533,7 +533,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2380c0236432f7b22a70229df30f218f5293870c056beb76f5ca068e3273a366"
 dependencies = [
  "arrayvec",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
+]
+
+[[package]]
+name = "blake3"
+version = "1.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3888aaa89e4b2a40fca9848e400f6a658a5a3978de7be858e209cafa8be9a4a0"
+dependencies = [
+ "arrayref",
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq 0.3.1",
 ]
 
 [[package]]
@@ -922,6 +935,12 @@ dependencies = [
  "getrandom 0.4.4",
  "tiny-keccak",
 ]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
 
 [[package]]
 name = "constant_time_eq"
@@ -7278,7 +7297,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xfm"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "gpui",
  "gpui-component",
@@ -7293,11 +7312,11 @@ dependencies = [
 
 [[package]]
 name = "xfm-copy-engine"
-version = "2026.1225.12"
+version = "2026.1226.10"
 
 [[package]]
 name = "xfm-core"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "chrono",
  "regex",
@@ -7309,11 +7328,12 @@ dependencies = [
 
 [[package]]
 name = "xfm-filesystem"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "crc32fast",
  "encoding_rs",
@@ -7333,6 +7353,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha1_smol",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
@@ -7348,7 +7369,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "serde",
  "xfm-copy-engine",
@@ -7356,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-macos"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "block2",
  "libc",
@@ -7373,7 +7394,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-windows"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "image",
  "resvg",
@@ -7393,7 +7414,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-preview"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7418,7 +7439,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-ui"
-version = "2026.1225.12"
+version = "2026.1226.10"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",

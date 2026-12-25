@@ -14,6 +14,8 @@ pub use navigation::*;
 pub use selection::*;
 pub use session::*;
 pub use sorting::*;
+mod fields;
+pub use fields::*;
 
 /// 文件列表和归档清单采用相同的二进制单位
 pub fn format_size(bytes: u64) -> String {

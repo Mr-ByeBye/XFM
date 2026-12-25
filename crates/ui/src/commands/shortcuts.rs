@@ -18,6 +18,9 @@ pub(super) fn new_default(id: &str) -> bool {
             | "PasteMoveItems"
             | "ManageWorkspaces"
             | "CommandPalette"
+            | "FindTab"
+            | "AdvancedSearch"
+            | "FeatureGuide"
             | "ManageFileTags"
             | "LinkBrowse"
             | "ToggleCompare"
@@ -122,6 +125,9 @@ fn title(action: &str, key: &str) -> &'static str {
         "FastDelete" => xfm_core::tr("快速删除(永久)"),
         "RecycleSelected" => xfm_core::DeleteMode::Recycle.label(),
         "RenameItem" => xfm_core::tr("重命名"),
+        "FindTab" => xfm_core::tr("查找标签页"),
+        "AdvancedSearch" => xfm_core::tr("高级搜索"),
+        "FeatureGuide" => xfm_core::tr("功能指引"),
         "ManageFileTags" => xfm_core::tr("管理文件标签"),
         "BatchRename" => xfm_core::tr("批量重命名"),
         "CancelInlineRename" => xfm_core::tr("取消重命名"),
@@ -426,7 +432,9 @@ pub(crate) fn install(
         .cloned()
         .collect();
     for spec in &catalog {
-        if !spec.enabled(desktop.quick_preview, station) {
+        if (desktop.quick_tools.disable_tags && spec.id == "ManageFileTags")
+            || !spec.enabled(desktop.quick_preview, station)
+        {
             continue;
         }
         let value = spec.value(&resolved.keys);
@@ -453,7 +461,7 @@ pub(crate) fn install(
     cx.clear_key_bindings();
     cx.bind_keys(keys);
     // AppKit 在安装菜单时读取按键映射, 改键后同步原生菜单的按键提示
-    crate::window::set_application_menus(cx, station);
+    crate::window::set_application_menus(cx, station, !desktop.quick_tools.disable_tags);
 }
 
 #[cfg(test)]

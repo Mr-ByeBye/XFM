@@ -7,6 +7,7 @@ use gpui_component::{
 };
 
 struct Choice {
+    id: String,
     title: &'static str,
     keys: String,
     search: CommandSearch,
@@ -19,24 +20,28 @@ struct CommandSearch {
     terms: String,
 }
 
+pub(crate) fn phonetic_keys(name: &str) -> (String, String) {
+    use pinyin::ToPinyin;
+    let mut full = String::new();
+    let mut short = String::new();
+    for (i, ch) in name.char_indices() {
+        if name[i..].starts_with("重命名") || name[i..].starts_with("重新") {
+            full.push_str("chong");
+            short.push('c');
+        } else if let Some(syllable) = ch.to_pinyin() {
+            full.push_str(syllable.plain());
+            short.push_str(syllable.first_letter());
+        } else {
+            full.push(ch);
+            short.push(ch);
+        }
+    }
+    (full, short)
+}
 impl CommandSearch {
     fn new(title: &str, id: &str, key: &str) -> Self {
         let name = title.to_lowercase();
-        use pinyin::ToPinyin;
-        let mut full = String::new();
-        let mut short = String::new();
-        for (i, ch) in name.char_indices() {
-            if name[i..].starts_with("重命名") || name[i..].starts_with("重新") {
-                full.push_str("chong");
-                short.push('c');
-            } else if let Some(syllable) = ch.to_pinyin() {
-                full.push_str(syllable.plain());
-                short.push_str(syllable.first_letter());
-            } else {
-                full.push(ch);
-                short.push(ch);
-            }
-        }
+        let (full, short) = phonetic_keys(&name);
         let key = key.to_lowercase().replace('-', "+");
         let terms = format!("{name} {} {key} {full} {short}", id.to_lowercase());
         Self { name, key, terms }
@@ -59,6 +64,7 @@ impl CommandSearch {
     }
 }
 struct Panel {
+    owner: WeakEntity<Workspace>,
     field: Entity<InputState>,
     choices: Vec<Choice>,
     cursor: usize,
@@ -78,10 +84,11 @@ impl Workspace {
             &self.workspaces,
             cx.keyboard_mapper().as_ref(),
         );
-        let choices = specs
+        let mut choices: Vec<_> = specs
             .iter()
             .filter(|s| {
-                !s.id.contains(".alternate")
+                !(self.desktop.quick_tools.disable_tags && s.id == "ManageFileTags")
+                    && !s.id.contains(".alternate")
                     && !matches!(s.id.as_str(), "CommandPalette" | "CancelFileDrag")
                     && s.enabled(
                         self.desktop.quick_preview,
@@ -91,6 +98,7 @@ impl Workspace {
             .map(|s| {
                 let keys = shortcuts::display(s.value(&resolved.keys));
                 Choice {
+                    id: s.id.clone(),
                     enabled: self.menu_state(s.binding.action()).0,
                     title: s.title,
                     search: CommandSearch::new(s.title, &s.id, &keys),
@@ -99,6 +107,15 @@ impl Workspace {
                 }
             })
             .collect();
+        choices.sort_by_key(|item| {
+            self.desktop
+                .quick_tools
+                .recent
+                .iter()
+                .position(|id| id == &item.id)
+                .unwrap_or(usize::MAX)
+        });
+        let owner = cx.weak_entity();
         let focus = self.pane(self.file_target()).list_focus.clone();
         let field =
             cx.new(|cx| InputState::new(w, cx).placeholder(xfm_core::tr("搜索命令或快捷键")));
@@ -110,6 +127,7 @@ impl Workspace {
                 }
             });
             Panel {
+                owner,
                 field: field.clone(),
                 choices,
                 cursor: 0,
@@ -131,6 +149,14 @@ impl Panel {
             return;
         }
         let action = self.choices[index].action.boxed_clone();
+        let id = self.choices[index].id.clone();
+        let _ = self.owner.update(cx, |main, _| {
+            let recent = &mut main.desktop.quick_tools.recent;
+            recent.retain(|v| v != &id);
+            recent.insert(0, id);
+            recent.truncate(8);
+            main.remember(w);
+        });
         let focus = self.focus.clone();
         w.close_dialog(cx);
         w.defer(cx, move |w, cx| {

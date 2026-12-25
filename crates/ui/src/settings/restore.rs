@@ -56,6 +56,9 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.hide_stripes = source.hide_stripes;
         }
         Category::Visibility => {
+            d.quick_tools.disable_tags = false;
+            d.quick_tools.tag_display = xfm_core::TagDisplay::Dots;
+            d.quick_tools.previous_tag_display = xfm_core::TagDisplay::Dots;
             d.sidebar_right = defaults.sidebar_right;
             d.show_capacity = defaults.show_capacity;
             v.hide_collection = source.hide_collection;
@@ -64,6 +67,7 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.station_thumb_size = source.station_thumb_size;
             v.ask_collection_format = source.ask_collection_format;
             v.collection_in_tools = source.collection_in_tools;
+            v.sidebar_layout = source.sidebar_layout;
             v.compact_drives = source.compact_drives;
             v.drive_one_line = source.drive_one_line;
             v.capacity_total = source.capacity_total;
@@ -132,8 +136,10 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
         }
         Category::Backup => d.backup = defaults.backup,
         // 索引需要调用 Workspace 的切换逻辑,不能提前改偏好.
-        Category::Search | Category::Toolbar | Category::About => {}
-        Category::Menu => d.header_menu = defaults.header_menu,
+        Category::Search | Category::About => {}
+        Category::Toolbar => d.quick_tools.footer = defaults.quick_tools.footer,
+        Category::Headers => {}
+        Category::Menu => {}
     }
 }
 
@@ -209,7 +215,7 @@ pub(super) fn restore_page(
         }
         Category::Backup => ws.schedule_backups(w, cx),
         Category::Integration => ws.sync_tray(w, cx),
-        Category::Dashboard | Category::Keys | Category::About => {}
+        Category::Headers | Category::Dashboard | Category::Keys | Category::About => {}
     }
 }
 
@@ -307,8 +313,10 @@ impl Settings {
         if page.is_none_or(|p| p == Category::Backup) {
             self.backup = backup::Editor::new(Default::default(), w, cx);
         }
+        if page.is_none_or(|p| p == Category::Headers) {
+            self.header_form = None;
+        }
         if page.is_none_or(|p| p == Category::Menu) {
-            self.header_choice = None;
             self.catalog.reset_selection();
         }
         self.apply(page.map_or(Change::Restore, Change::RestorePage), w, cx);
@@ -480,7 +488,7 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
-    fn menu_restore_only_restores_the_menu_choices() {
+    fn page_resets_preserve_legacy_menu_and_folder_settings() {
         let mut prefs = DesktopPreferences::default();
         prefs.header_menu.toggle(xfm_core::SortKey::Duration);
         reset_preferences(&mut prefs, Category::Toolbar);
@@ -491,7 +499,19 @@ mod tests {
                 .contains(&xfm_core::SortKey::Duration)
         );
         reset_preferences(&mut prefs, Category::Menu);
-        assert_eq!(prefs.header_menu, xfm_core::HeaderMenu::default());
+        assert!(
+            !prefs
+                .header_menu
+                .shown()
+                .contains(&xfm_core::SortKey::Duration)
+        );
+        reset_preferences(&mut prefs, Category::Headers);
+        assert!(
+            !prefs
+                .header_menu
+                .shown()
+                .contains(&xfm_core::SortKey::Duration)
+        );
     }
 
     #[test]

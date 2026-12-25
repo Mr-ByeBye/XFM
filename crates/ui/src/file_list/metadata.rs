@@ -1,4 +1,7 @@
 use super::*;
+mod jobs;
+mod properties;
+use properties::read;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[derive(Default)]
@@ -7,15 +10,15 @@ pub(crate) struct Cache {
     // 同一路径可能同时显示在两个面板, 刷新时各自的目录快照互不失效
     cloud: [HashMap<PathBuf, Value>; 3],
     busy: bool,
+    jobs: [Option<jobs::Job>; 3],
 }
 #[derive(Default)]
 struct Value {
     stamp: (Option<SystemTime>, Option<u64>),
     cloud: Option<xfm_platform::CloudStatus>,
     snapshot: Option<std::sync::Weak<()>>,
-    dimensions: String,
-    duration: String,
-    target: String,
+    fields: HashMap<SortKey, String>,
+    counts: Option<std::sync::Weak<[Entry]>>,
 }
 impl Cache {
     fn get(&self, file: &Entry) -> Option<&Value> {
@@ -48,12 +51,7 @@ impl Cache {
     }
     pub(super) fn text(&self, key: SortKey, file: &Entry) -> Option<String> {
         let v = self.get(file)?;
-        Some(match key {
-            SortKey::Dimensions => v.dimensions.clone(),
-            SortKey::Duration => v.duration.clone(),
-            SortKey::LinkTarget => v.target.clone(),
-            _ => return None,
-        })
+        v.fields.get(&key).cloned()
     }
 }
 #[derive(Clone, Copy)]
@@ -62,6 +60,7 @@ enum Source {
     Media,
     Shortcut,
     Cloud,
+    Other,
 }
 fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
     #[cfg(target_os = "macos")]
@@ -81,6 +80,16 @@ fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
     if cfg!(windows) && !file.symlink && file.details.attributes.is_some_and(|a| a.link) {
         return Some(Source::Cloud);
     }
+    if cfg!(windows)
+        && file.kind == Kind::Directory
+        && !file.symlink
+        && !file.details.attributes.is_some_and(|a| a.link || a.offline)
+        && cols
+            .iter()
+            .any(|(key, _)| matches!(key, SortKey::Owner | SortKey::ShortName))
+    {
+        return Some(Source::Other);
+    }
     if file.kind != Kind::File
         || file.symlink
         || file.details.attributes.is_some_and(|a| a.link || a.offline)
@@ -88,73 +97,62 @@ fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
         return None;
     }
     let shown = |key| cols.iter().any(|c| c.0 == key);
-    let ext = file.extension.as_ref()?.to_str()?.to_ascii_lowercase();
+    let ext = file
+        .extension
+        .as_ref()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let media = cols.iter().any(|(k, _)| {
+        matches!(
+            k,
+            SortKey::Width
+                | SortKey::Height
+                | SortKey::Aspect
+                | SortKey::AspectGroup
+                | SortKey::Dimensions
+        ) || xfm_core::FIELDS
+            .iter()
+            .any(|f| f.0 == *k && matches!(f.1, "音乐" | "视频"))
+    });
     match ext.as_str() {
         #[cfg(target_os = "macos")]
         _ if shown(SortKey::LinkTarget) && ext == "alias" => Some(Source::Shortcut),
         #[cfg(windows)]
         "lnk" if shown(SortKey::LinkTarget) => Some(Source::Shortcut),
         "png" | "gif" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "avif"
-            if shown(SortKey::Dimensions) =>
+            if media =>
         {
             Some(Source::Image)
         }
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma"
-            if shown(SortKey::Duration) =>
-        {
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" if media => {
             Some(Source::Media)
         }
         "mp4" | "avi" | "mkv" | "mov" | "webm" | "m4v" | "wmv" | "ts" | "mpg" | "mpeg" | "flv"
-            if shown(SortKey::Duration) || shown(SortKey::Dimensions) =>
+            if media =>
         {
             Some(Source::Media)
         }
+        _ if cols.iter().any(|c| c.0.metadata()) => Some(Source::Other),
         _ => None,
     }
 }
-fn read(file: &Entry, src: Source, api: &dyn xfm_platform::Platform) -> Value {
-    let mut value = Value {
-        stamp: (file.modified, file.size),
-        ..Default::default()
-    };
-    if matches!(src, Source::Cloud) {
-        value.cloud = api.cloud_status(&file.path);
-        return value;
-    }
-    #[cfg(target_os = "macos")]
-    if file.symlink && matches!(src, Source::Shortcut) {
-        value.target = api.shortcut_target(&file.path).unwrap_or_default();
-        return value;
-    }
-    if api.preview_access(&file.path) != xfm_platform::PreviewAccess::Local {
-        return value;
-    }
-    match src {
-        Source::Cloud => {}
-        Source::Shortcut => value.target = api.shortcut_target(&file.path).unwrap_or_default(),
-        Source::Image => {
-            if let Ok((w, h)) = image::image_dimensions(&file.path) {
-                value.dimensions = format!("{w} × {h}")
-            }
+impl Cache {
+    fn merge(&mut self, path: PathBuf, mut value: Value) {
+        if self.values.len() >= 32768 && !self.values.contains_key(&path) {
+            self.values.clear()
         }
-        Source::Media => {
-            let token = Arc::new(());
-            if let Some(report) =
-                xfm_preview::media_info::read(&file.path, Arc::downgrade(&token), None)
-            {
-                for (key, text) in report.groups.into_iter().flat_map(|g| g.fields) {
-                    match key.as_str() {
-                        "Duration" if value.duration.is_empty() => {
-                            value.duration = text.split('.').next().unwrap_or_default().to_owned()
-                        }
-                        "Resolution" if value.dimensions.is_empty() => value.dimensions = text,
-                        _ => {}
-                    }
-                }
+        if let Some(old) = self.values.get_mut(&path)
+            && old.stamp == value.stamp
+        {
+            if value.counts.is_some() {
+                old.counts = value.counts.take();
             }
+            old.fields.extend(value.fields);
+        } else {
+            self.values.insert(path, value);
         }
     }
-    value
 }
 impl Workspace {
     pub(super) fn request_details(
@@ -170,12 +168,13 @@ impl Workspace {
         let Some(list) = self.pane(id).tab().visible() else {
             return;
         };
-        let media = layout.cells.iter().any(|(k, _)| {
-            matches!(
-                k,
-                SortKey::Dimensions | SortKey::Duration | SortKey::LinkTarget
-            )
-        });
+        let keys: Vec<_> = layout
+            .cells
+            .iter()
+            .map(|c| c.0)
+            .filter(|k| k.metadata())
+            .collect();
+        let media = !keys.is_empty();
         let local = crate::browser::drive_for(&self.browser.places, self.pane(id).tab().path())
             == Some(xfm_platform::DriveKind::Fixed);
 
@@ -200,7 +199,9 @@ impl Workspace {
                         .and_then(|v| v.snapshot.as_ref())
                         .is_some_and(|s| s.ptr_eq(&snapshot))
                 } else {
-                    self.metadata.get(file).is_some()
+                    self.metadata
+                        .get(file)
+                        .is_some_and(|v| keys.iter().all(|k| v.fields.contains_key(k)))
                 };
                 if loaded {
                     return None;
@@ -214,10 +215,11 @@ impl Workspace {
         }
         self.metadata.busy = true;
         let api = self.browser.platform.clone();
+        let current = snapshot.clone();
         let task = cx.background_spawn(async move {
             jobs.into_iter()
                 .map(|(file, src)| {
-                    let mut value = read(&file, src, api.as_ref());
+                    let mut value = read(&file, src, api.as_ref(), &keys);
                     if matches!(src, Source::Cloud) {
                         value.snapshot = Some(snapshot.clone());
                     }
@@ -229,12 +231,20 @@ impl Workspace {
             let results = task.await;
             let _ = weak.update(cx, |v, cx| {
                 v.metadata.busy = false;
+                if v.pane(id)
+                    .tab()
+                    .visible()
+                    .is_none_or(|l| !current.ptr_eq(&Arc::downgrade(&l.snapshot)))
+                {
+                    cx.notify();
+                    return;
+                }
                 for (path, value) in results {
-                    let cache = if value.snapshot.is_some() {
-                        &mut v.metadata.cloud[id.index()]
-                    } else {
-                        &mut v.metadata.values
-                    };
+                    if value.snapshot.is_none() {
+                        v.metadata.merge(path, value);
+                        continue;
+                    }
+                    let cache = &mut v.metadata.cloud[id.index()];
                     if cache.len() >= 2048 {
                         cache.clear()
                     }

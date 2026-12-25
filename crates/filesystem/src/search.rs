@@ -1,5 +1,6 @@
 //! Public build: scan only an explicitly selected folder or an existing listing.
 //! No disk-wide index, background service or persistent search state.
+mod form;
 use regex::{Regex, RegexBuilder};
 use std::{
     io,
@@ -36,7 +37,7 @@ pub fn run(
     stop: &AtomicBool,
     preview: impl FnMut(&[Entry]),
 ) -> io::Result<Directory> {
-    scan(platform, q, stop, preview, None)
+    scan(platform, q, stop, preview, None, None)
 }
 pub fn search_content(
     platform: &dyn Platform,
@@ -45,7 +46,33 @@ pub fn search_content(
     preview: impl FnMut(&[Entry]),
     content: &ReadContent<'_>,
 ) -> io::Result<Directory> {
-    scan(platform, q, stop, preview, Some(content))
+    search_filtered(platform, None, q, stop, preview, content)
+}
+pub fn search_filtered(
+    platform: &dyn Platform,
+    criteria: Option<&xfm_core::SearchCriteria>,
+    mut q: Request,
+    stop: &AtomicBool,
+    preview: impl FnMut(&[Entry]),
+    content: &ReadContent<'_>,
+) -> io::Result<Directory> {
+    if let Some(c) = criteria {
+        q.text = c.name.clone();
+        q.regex = c.regex;
+        q.exact = c.exact && !c.name.is_empty();
+        q.case_sensitive = c.sensitive;
+        q.hidden = c.hidden;
+    }
+    scan(
+        platform,
+        q,
+        stop,
+        preview,
+        criteria
+            .is_none_or(|c| !c.content.is_empty())
+            .then_some(content),
+        criteria,
+    )
 }
 fn matcher(q: &Request) -> io::Result<Regex> {
     let mut pattern = if q.regex {
@@ -69,8 +96,10 @@ fn scan(
     stop: &AtomicBool,
     mut preview: impl FnMut(&[Entry]),
     content: Option<&ReadContent<'_>>,
+    criteria: Option<&xfm_core::SearchCriteria>,
 ) -> io::Result<Directory> {
     let names = matcher(&q)?;
+    let filter = criteria.map(form::Filter::new).transpose()?;
     let label = q
         .text
         .trim()
@@ -81,6 +110,7 @@ fn scan(
         .strip_prefix("content:")
         .unwrap_or("")
         .trim_matches('"');
+    let query = criteria.map_or(query, |c| &c.content);
     let recursive = matches!(q.source, Source::Tree(_));
     let mut pending = Vec::new();
     let mut listing = match q.source {
@@ -141,7 +171,15 @@ fn scan(
             {
                 pending.push(entry.path.clone())
             }
-            let matched = if let (Some(tags), Some(label)) = (&q.tags, label) {
+            if let Some(f) = &filter
+                && (!names.is_match(&entry.name.to_string_lossy())
+                    || !f.matches(entry, q.tags.as_ref()))
+            {
+                continue;
+            }
+            let matched = if filter.is_none()
+                && let (Some(tags), Some(label)) = (&q.tags, label)
+            {
                 tags.get(&entry.path).is_some_and(|values| {
                     values.iter().any(|t| {
                         if q.case_sensitive {
@@ -158,7 +196,7 @@ fn scan(
                     && !query.is_empty()
                     && read(entry, query, q.case_sensitive) == Some(true)
             } else {
-                names.is_match(&entry.name.to_string_lossy())
+                filter.is_some() || names.is_match(&entry.name.to_string_lossy())
             };
             if matched {
                 hits.push(entry.clone());

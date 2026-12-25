@@ -230,11 +230,11 @@ pub enum TerminalCursor {
 pub struct HeaderMenu(Vec<crate::SortKey>);
 
 impl HeaderMenu {
-    pub const ALL: [crate::SortKey; 12] = {
+    pub const ALL: [crate::SortKey; 13] = {
         use crate::SortKey::*;
         [
             Name, Size, Kind, Modified, Extension, Created, Accessed, Attributes, Parent,
-            Dimensions, Duration, LinkTarget,
+            Dimensions, Duration, LinkTarget, Tags,
         ]
     };
 
@@ -395,6 +395,7 @@ fn network_layout_migrates_old_sessions_and_remembers_hidden_groups() {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
+    pub quick_tools: QuickTools,
     pub quick_preview: bool,
     pub preview: PreviewSettings,
     pub view_zoom_wheel: bool,
@@ -922,6 +923,7 @@ pub struct ViewOptions {
     /// 左栏,右栏,搜索结果独立保存, 空列表沿用旧版列权重
     pub detail_columns: [Vec<DetailColumn>; 3],
     pub directory_views: Vec<DirectoryView>,
+    pub folders: FolderViews,
     pub color_icons: bool,
     pub ui_scale: u16,
     pub hide_lnk_extension: bool,
@@ -950,6 +952,7 @@ pub struct ViewOptions {
     pub address_new_tab: bool,
     pub address_completion: bool,
     pub address_navigation: bool,
+    pub sidebar_layout: SidebarLayout,
     pub compact_drives: bool,
     pub drive_one_line: bool,
     pub capacity_used: bool,
@@ -988,6 +991,7 @@ impl Default for ViewOptions {
         Self {
             detail_columns: Default::default(),
             directory_views: Vec::new(),
+            folders: Default::default(),
             color_icons: true,
             ui_scale: 100,
             hide_lnk_extension: false,
@@ -1019,6 +1023,7 @@ impl Default for ViewOptions {
             address_new_tab: false,
             address_completion: true,
             address_navigation: false,
+            sidebar_layout: Default::default(),
             compact_drives: true,
             drive_one_line: false,
             capacity_used: false,
@@ -1253,7 +1258,11 @@ impl ViewOptions {
     }
 
     pub fn directory_view(&self, path: &Path) -> Option<&DirectoryView> {
-        self.directory_views.iter().rev().find(|v| v.path == path)
+        self.directory_views
+            .iter()
+            .rev()
+            .find(|v| v.path == path)
+            .or_else(|| self.folders.rule(path).map(|r| &r.view))
     }
 
     pub fn save_directory_view(&mut self, view: DirectoryView) {
@@ -1264,6 +1273,15 @@ impl ViewOptions {
             return;
         }
         self.directory_views.retain(|v| v.path != view.path);
+        if let Some(r) = self
+            .folders
+            .rules
+            .iter_mut()
+            .find(|r| r.scope == ViewScope::Here && r.view.path == view.path)
+        {
+            r.view = view;
+            return;
+        }
         self.directory_views.push(view);
         let excess = self.directory_views.len().saturating_sub(128);
         self.directory_views.drain(..excess);
@@ -1345,10 +1363,170 @@ impl Default for ExternalFolders {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum TagDisplay {
+    #[default]
+    Dots,
+    Icons,
+    Badges,
+    Column,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum FooterStyle {
+    Hidden,
+    #[default]
+    Icon,
+    Labeled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct FooterSettings {
+    pub commands: FooterStyle,
+    pub tags: FooterStyle,
+    pub collection: FooterStyle,
+    pub guide: FooterStyle,
+    pub sidebar: FooterStyle,
+}
+impl Default for FooterSettings {
+    fn default() -> Self {
+        Self {
+            commands: FooterStyle::Labeled,
+            tags: FooterStyle::Labeled,
+            collection: FooterStyle::Icon,
+            guide: FooterStyle::Icon,
+            sidebar: FooterStyle::Icon,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct QuickTools {
+    pub footer: FooterSettings,
+    pub disable_tags: bool,
+    pub tag_menu_initialized: bool,
+    pub previous_tag_display: TagDisplay,
+    pub tags: Vec<(String, u8)>,
+    pub tag_display: TagDisplay,
+    pub hide_tags: bool,
+    pub fold_tags: bool,
+    pub recent: Vec<String>,
+    pub searches: Vec<(String, SearchCriteria)>,
+}
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct SearchCriteria {
+    pub name: String,
+    pub extensions: String,
+    pub content: String,
+    pub low: String,
+    pub high: String,
+    pub from: String,
+    pub to: String,
+    pub scope: usize,
+    pub kind: usize,
+    pub comparison: usize,
+    pub units: usize,
+    pub period: usize,
+    pub any: usize,
+    pub tags: Vec<String>,
+    pub sensitive: bool,
+    pub exact: bool,
+    pub regex: bool,
+    pub hidden: bool,
+}
+impl QuickTools {
+    pub fn display(&self) -> TagDisplay {
+        if self.disable_tags {
+            TagDisplay::Hidden
+        } else {
+            self.tag_display
+        }
+    }
+    pub fn set_display(&mut self, style: TagDisplay) {
+        if self.tag_display != TagDisplay::Column {
+            self.previous_tag_display = self.tag_display;
+        }
+        self.tag_display = style;
+    }
+    pub fn without_column(&self) -> TagDisplay {
+        match self.previous_tag_display {
+            TagDisplay::Column => TagDisplay::Dots,
+            style => style,
+        }
+    }
+}
+
+impl DesktopPreferences {
+    pub fn upgrade_tag_settings(&mut self) {
+        let tools = &mut self.quick_tools;
+        if std::mem::take(&mut tools.hide_tags) {
+            self.view.hidden_sidebar.insert("tags".into());
+        }
+        if !tools.tag_menu_initialized {
+            tools.tag_menu_initialized = true;
+            let keys = self.header_menu.shown();
+            if !keys.is_empty() && !keys.contains(&crate::SortKey::Tags) {
+                self.header_menu.toggle(crate::SortKey::Tags);
+            }
+        }
+    }
+}
+
+#[test]
+fn tag_icons_survive_session_reload_and_column_toggle() -> serde_json::Result<()> {
+    let mut tools: QuickTools = serde_json::from_str("{}")?;
+    assert_eq!(tools.display(), TagDisplay::Dots);
+    tools.tags.push(("Work".into(), 5));
+    tools.set_display(TagDisplay::Icons);
+    let mut restored: QuickTools = serde_json::from_str(&serde_json::to_string(&tools)?)?;
+    assert_eq!(restored, tools);
+    restored.set_display(TagDisplay::Column);
+    restored.set_display(restored.without_column());
+    restored.disable_tags = true;
+    assert_eq!(restored.display(), TagDisplay::Hidden);
+    restored.disable_tags = false;
+    assert_eq!(restored.display(), TagDisplay::Icons);
+    assert_eq!(restored.tags, tools.tags);
+    Ok(())
+}
+
+#[test]
+fn previous_pins_do_not_duplicate_existing_commands_or_drop_tags() {
+    let mut prefs: DesktopPreferences = serde_json::from_str(r#"{"header_menu":["name","size"],"quick_tools":{"positions":["Bottom","Bottom","Top","Top","Top"],"tags":[["A",2]],"hide_tags":true,"tag_display":"Badges"}}"#).unwrap();
+    prefs.upgrade_tag_settings();
+    assert!(prefs.view.hidden_sidebar.contains("tags"));
+    assert_eq!(prefs.quick_tools.footer, FooterSettings::default());
+    let prior: FooterSettings =
+        serde_json::from_str(r#"{"commands":"Hidden","tags":"Icon","collection":"Labeled"}"#)
+            .unwrap();
+    assert_eq!(prior.guide, FooterStyle::Icon);
+    assert_eq!(prior.commands, FooterStyle::Hidden);
+    assert_eq!(prior.tags, FooterStyle::Icon);
+    assert_eq!(prior.collection, FooterStyle::Labeled);
+    assert!(prefs.header_menu.shown().contains(&crate::SortKey::Tags));
+    prefs.header_menu.toggle(crate::SortKey::Tags);
+    prefs.upgrade_tag_settings();
+    assert!(!prefs.header_menu.shown().contains(&crate::SortKey::Tags));
+    let q = &mut prefs.quick_tools;
+    q.set_display(TagDisplay::Column);
+    q.disable_tags = true;
+    assert_eq!(q.display(), TagDisplay::Hidden);
+    q.disable_tags = false;
+    assert_eq!(q.display(), TagDisplay::Column);
+    q.set_display(q.without_column());
+    assert_eq!(q.display(), TagDisplay::Badges);
+    assert_eq!(q.tags, [("A".into(), 2)]);
+}
+
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             view: ViewOptions::default(),
+            quick_tools: QuickTools::default(),
             quick_preview: true,
             preview: PreviewSettings::default(),
             view_zoom_wheel: true,
@@ -1475,6 +1653,7 @@ pub enum ToolKind {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct ToolbarSettings {
+    pub pinned_tools: std::collections::BTreeSet<String>,
     pub remote_mode_column: bool,
     pub show_columns: bool,
     pub show_tree: bool,
@@ -1520,6 +1699,7 @@ fn deserialize_toolbar_icon_size<'de, D: serde::Deserializer<'de>>(
 impl Default for ToolbarSettings {
     fn default() -> Self {
         Self {
+            pinned_tools: Default::default(),
             remote_mode_column: false,
             show_columns: false,
             show_tree: false,
@@ -1544,6 +1724,28 @@ impl Default for ToolbarSettings {
 }
 
 impl ToolbarSettings {
+    pub fn opt_in(id: &str) -> bool {
+        matches!(id, "sidebar" | "command-palette" | "file-tags")
+    }
+    pub fn set_button(&mut self, id: &str, show: bool) {
+        self.hidden.remove(id);
+        match id {
+            "columns" => self.show_columns = show,
+            "tree" => self.show_tree = show,
+            id if Self::opt_in(id) => {
+                if show {
+                    self.pinned_tools.insert(id.into());
+                } else {
+                    self.pinned_tools.remove(id);
+                }
+            }
+            _ if !show => {
+                self.hidden.insert(id.into());
+            }
+            _ => {}
+        }
+    }
+
     pub const ICON_SIZES: [u16; 5] = [16, 20, 24, 28, 32];
 
     pub fn icon_size(&self) -> u16 {
@@ -1897,6 +2099,19 @@ impl FavoriteList {
         true
     }
 
+    pub fn move_to(&mut self, path: &Path, target: &Path) -> bool {
+        let index = |p: &Path| self.0.iter().position(|f| f.path == p);
+        let (Some(a), Some(b)) = (index(path), index(target)) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        let item = self.0.remove(a);
+        self.0.insert(b, item);
+        true
+    }
+
     pub fn shift(&mut self, path: &Path, direction: isize) -> bool {
         let Some(current) = self.0.iter().position(|item| item.path == path) else {
             return false;
@@ -1918,6 +2133,10 @@ impl FavoriteList {
     }
 }
 
+mod folders;
+pub use folders::*;
+mod sidebar;
+pub use sidebar::*;
 mod dashboard;
 pub use dashboard::*;
 mod native_path {

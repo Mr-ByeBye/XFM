@@ -130,6 +130,8 @@ struct CreationDraft {
     targets: usize,
 }
 struct Running {
+    pane: PaneId,
+    began: std::time::Instant,
     progress_window: Option<gpui::WindowHandle<gpui_component::Root>>,
     id: u64,
     task: FileTask,
@@ -202,7 +204,7 @@ pub struct Operations {
     #[cfg(windows)]
     sending_progress: bool,
     #[cfg(windows)]
-    reading_clipboard: Option<std::time::Instant>,
+    reading_clipboard: Option<(std::time::Instant, PaneId)>,
     #[cfg(windows)]
     cancel_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     new_folder: Option<(PaneId, usize, PathBuf)>,
@@ -215,6 +217,8 @@ pub struct Operations {
     edit: Option<InlineRename>,
     message: Option<FileNotice>,
     notices: NoticeHistory,
+    transfer_tips: [Option<(usize, std::time::Instant, gpui::SharedString)>; 3],
+    pane_messages: [Option<(gpui::SharedString, gpui::Task<()>)>; 3],
     checking_delete: bool,
     close_after: bool,
     next_id: u64,
@@ -645,7 +649,7 @@ impl Workspace {
                     #[cfg(target_os = "macos")]
                     self.set_mac_files(sources, true, cx);
                     #[cfg(windows)]
-                    self.set_windows_files(sources, true, window, cx);
+                    self.set_windows_files(pane, sources, true, window, cx);
                 } else {
                     #[cfg(windows)]
                     if let Some(page) = self.other_transfer_tab(pane).device() {
@@ -664,7 +668,7 @@ impl Workspace {
                     #[cfg(target_os = "macos")]
                     self.set_mac_files(sources, false, cx);
                     #[cfg(windows)]
-                    self.set_windows_files(sources, false, window, cx);
+                    self.set_windows_files(pane, sources, false, window, cx);
                     cx.notify();
                 } else {
                     #[cfg(windows)]
@@ -930,9 +934,15 @@ impl Workspace {
                 .child(operation_field(p, "目标", destination.clone()))
                 .on_ok(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_file_task(
+                        this.enqueue_to(
+                            if from == PaneId::Results {
+                                this.active
+                            } else {
+                                from.other()
+                            },
                             operation.clone(),
                             title_on_confirm.clone(),
+                            None,
                             window,
                             cx,
                         )
@@ -1418,6 +1428,13 @@ impl Workspace {
         self.operations.next_id += 1;
         self.operations.message = None;
         self.operations.running = Some(Running {
+            pane: self
+                .operations
+                .queue
+                .current
+                .as_ref()
+                .map_or_else(|| self.notice_target(affected.as_deref()), |job| job.pane),
+            began: std::time::Instant::now(),
             progress_window: None,
             id,
             task,
@@ -1883,7 +1900,30 @@ impl Workspace {
         } else {
             notice
         };
-        self.publish_file_notice(notice.with_history_warning(warning), cx);
+        let notice = notice.with_history_warning(warning);
+        let pane = running.pane;
+        let tab = self.pane(pane).tab();
+        if result.is_ok()
+            && !notice.failed
+            && notice.review.is_none()
+            && (self.operations.queue.current.is_none()
+                || running.began.elapsed() < Duration::from_millis(350))
+            && pane != PaneId::Results
+            && !tab.virtual_location()
+            && !tab.search.active()
+            && !tab.search.instant_open()
+            && tab.visible().is_some()
+            && (self.dual_visible() || pane == self.active)
+        {
+            self.operations.transfer_tips[pane.index()] =
+                Some((tab.id, std::time::Instant::now(), notice.text));
+        } else if self.operations.queue.current.is_none()
+            && (notice.failed || notice.review.is_some())
+        {
+            self.local_review(pane, notice, cx);
+        } else {
+            self.pane_feedback(pane, notice, cx);
+        }
         if let (Err(error), Some(editor)) = (&result, &running.rename_editor) {
             self.inline_rename_failed(editor, error, window, cx);
         }
@@ -2048,20 +2088,59 @@ impl Workspace {
     }
 }
 
-pub(crate) fn progress(workspace: &Workspace, cx: &mut Context<Workspace>) -> Option<Div> {
+impl Workspace {
+    pub(crate) fn status_pane(&self, id: PaneId) -> Option<PaneId> {
+        let tab = self.pane(id).tab();
+        (id != PaneId::Results
+            && !tab.virtual_location()
+            && !tab.search.instant_open()
+            && tab.analysis.is_none()
+            && !(self.tools.visible && self.tools.maximized)
+            && (self.dual_visible() || id == self.active))
+            .then_some(id)
+    }
+}
+
+fn progress_target(queued: bool, replay: bool, visible: Option<PaneId>) -> Option<PaneId> {
+    if queued || replay { None } else { visible }
+}
+
+pub(crate) fn task_status(
+    workspace: &Workspace,
+    slot: Option<PaneId>,
+    compact: bool,
+    cx: &mut Context<Workspace>,
+) -> Option<Div> {
+    let row = || {
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .gap(theme::GAP)
+            .text_color(workspace.palette.text)
+            .text_size(theme::SMALL_TEXT)
+    };
     #[cfg(windows)]
     if workspace.operations.running.is_none()
         && workspace
             .operations
             .reading_clipboard
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+            .is_some_and(|(t, pane)| {
+                t.elapsed() >= Duration::from_millis(500) && workspace.status_pane(pane) == slot
+            })
     {
         return Some(
-            div()
-                .h(theme::FOOTER)
-                .px(theme::INSET)
-                .text_size(theme::SMALL_TEXT)
-                .child(xfm_core::tr("正在等待其他程序提供剪贴板数据..."))
+            row()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(xfm_core::tr("正在等待其他程序提供剪贴板数据...")),
+                )
                 .child(
                     div()
                         .ml(theme::GAP)
@@ -2082,22 +2161,29 @@ pub(crate) fn progress(workspace: &Workspace, cx: &mut Context<Workspace>) -> Op
         );
     }
     let running = workspace.operations.running.as_ref()?;
-    let p = workspace.palette;
-    let row = div()
-        .flex()
-        .items_center()
-        .h(theme::FOOTER)
-        .flex_shrink_0()
-        .bg(p.chrome)
-        .border_t_1()
-        .border_color(p.border)
-        .px(theme::INSET)
-        .gap(theme::GAP)
-        .text_size(theme::SMALL_TEXT);
+    if progress_target(
+        workspace.operations.queue.current.is_some(),
+        running.replay.is_some(),
+        workspace.status_pane(running.pane),
+    ) != slot
+    {
+        return None;
+    }
+    // 短任务保持统计稳定, 冲突和排队控制立即出现
+    if running.began.elapsed() < Duration::from_millis(350)
+        && !running.waiting
+        && !running.cancelling
+        && workspace.operations.queue.waiting.is_empty()
+        && !workspace.operations.queue.expanded
+    {
+        return None;
+    }
+    let row = row();
+    let task_id = running.id;
     let progress = running.task.progress();
     let unknown = || xfm_core::tr("未知").to_owned();
     if workspace.operations.queue.current.is_some() {
-        return Some(workspace.transfer_status(row, running, progress, cx));
+        return Some(workspace.transfer_status(row, running, progress, compact, cx));
     }
     #[cfg(windows)]
     let recycling = workspace.browser.platform.recycle_slow();
@@ -2214,21 +2300,50 @@ pub(crate) fn progress(workspace: &Workspace, cx: &mut Context<Workspace>) -> Op
         )
     };
     Some(
-        row.child(div().flex_1().min_w_0().truncate().child(summary))
-            .child(
-                Button::new("cancel-file-task")
-                    .ghost()
-                    .xsmall()
-                    .label(xfm_core::tr("取消"))
-                    .disabled(running.cancelling)
-                    .on_click(cx.listener(|this, _, window, cx| this.cancel_file_task(window, cx))),
-            ),
+        row.child(
+            div()
+                .id("task-summary")
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(summary.clone())
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
+                }),
+        )
+        .child(
+            Button::new("cancel-file-task")
+                .ghost()
+                .xsmall()
+                .label(xfm_core::tr("取消"))
+                .disabled(running.cancelling)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this
+                        .operations
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.id == task_id)
+                    {
+                        this.cancel_file_task(window, cx);
+                    }
+                })),
+        ),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_controls_have_one_visible_owner() {
+        for pane in [PaneId::Left, PaneId::Right] {
+            assert_eq!(progress_target(false, false, Some(pane)), Some(pane));
+            assert_eq!(progress_target(true, false, Some(pane)), None);
+            assert_eq!(progress_target(false, true, Some(pane)), None);
+        }
+        assert_eq!(progress_target(false, false, None), None);
+    }
 
     fn rename_tab() -> crate::tab::DirectoryTab {
         let mut tab = crate::tab::DirectoryTab::new(7, "folder".into());

@@ -133,9 +133,15 @@ impl Settings {
     pub(super) fn sidebar_tree(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
         let opts = &main.desktop.view;
         let mut tree = div().flex().flex_col();
-        for (key, label) in GROUPS.iter().copied().chain(
-            (!opts.hide_collection && !opts.collection_in_tools).then_some(("station", "文件驿站")),
-        ) {
+        for (key, label) in GROUPS
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "tags" || !main.desktop.quick_tools.disable_tags)
+            .chain(
+                (!opts.hide_collection && !opts.collection_in_tools)
+                    .then_some(("station", "文件驿站")),
+            )
+        {
             let items = children(main, key);
             let enabled = !opts.hidden_sidebar.contains(key);
             let network = key == "network";
@@ -150,6 +156,7 @@ impl Settings {
                 "portable" => "tablet",
                 "network" => "database",
                 "station" => "collection",
+                "tags" => "tag",
                 _ => "disk",
             };
             let heading = div()

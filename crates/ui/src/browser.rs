@@ -626,6 +626,19 @@ impl Workspace {
             let pins = self.marks.pins.clone();
             let active = pins.clone();
             let measure = job.measure;
+            let options = self
+                .desktop
+                .view
+                .folders
+                .rule(&job.request.path)
+                .map(|r| r.options.clone());
+            let previous = self.panes[key.0.index()]
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.id == key.1 && t.path() == job.request.path && job.sort.extra.append_new
+                })
+                .and_then(|t| t.listing.clone());
             let opening = job.preview || job.initial.is_some();
             let platform = self.browser.platform.clone();
             let (send, receive) = async_channel::bounded(2);
@@ -635,7 +648,9 @@ impl Workspace {
                 let mut preview = |dir| {
                     if std::mem::take(&mut pending) {
                         let _ = send.send_blocking(Event::Preview(
-                            Listing::new(dir, job.sort).ranked(&pins),
+                            Listing::new(dir, job.sort)
+                                .folder_order(options.as_ref(), None)
+                                .ranked(&pins),
                         ));
                     }
                 };
@@ -666,7 +681,11 @@ impl Workspace {
                 };
                 send.send_blocking(Event::Finished(result.and_then(|list| {
                     job.tree
-                        .build(list, platform.as_ref(), &job.cancelled)
+                        .build(
+                            list.folder_order(options.as_ref(), previous.as_ref()),
+                            platform.as_ref(),
+                            &job.cancelled,
+                        )
                         .map(|(list, error)| (list.ranked(&pins), error))
                 })))
                 .ok();
@@ -827,6 +846,31 @@ impl Workspace {
                             }
                         }
                         if !cached && (previous != tab.path() || tab.listing.is_none()) {
+                            if tab.path().is_absolute() && !tab.virtual_location() {
+                                let prefs = &mut self.desktop.view;
+                                let category =
+                                    prefs.folders.detect(tab.path(), &listing.directory.entries);
+                                if let Some(n) = category {
+                                    apply_latest_view =
+                                        prefs.folders.rule(tab.path()).is_some_and(|r| {
+                                            matches!(r.scope, xfm_core::ViewScope::Category(_))
+                                        });
+                                    if prefs.folders.auto
+                                        && prefs
+                                            .folders
+                                            .rule(tab.path())
+                                            .is_none_or(|r| r.scope == xfm_core::ViewScope::Global)
+                                        && !prefs
+                                            .directory_views
+                                            .iter()
+                                            .any(|v| v.path == tab.path())
+                                    {
+                                        prefs.save_directory_view(
+                                            crate::folder_views::detected_view(tab.path(), n),
+                                        );
+                                    }
+                                }
+                            }
                             tab.photo_group = 0;
                             tab.display = tab.base_display();
                             tab.zoom_wheel = Default::default();
@@ -872,7 +916,7 @@ impl Workspace {
                         }
                         tab.tree.expanded =
                             listing.expanded_paths().map(ToOwned::to_owned).collect();
-                        apply_latest_view = listing.sort != tab.sort;
+                        apply_latest_view |= listing.sort != tab.sort;
                         // 换出十万项时, 最后一份引用释放会逐一析构路径和文件名.
                         // 保留原列表直到滚动锚点和选择已迁移, 再交给现有后台执行器释放.
                         let retired = tab
@@ -1022,6 +1066,8 @@ impl Workspace {
                 self.start_search(key.0, window, cx);
             } else if apply_latest_view {
                 self.change_view(key.0, window, cx);
+            } else {
+                self.sort_metadata(key.0, cx);
             }
         }
         if path_changed {

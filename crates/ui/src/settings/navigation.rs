@@ -43,6 +43,7 @@ sections! {
         macos ["在标题栏显示完整路径", "标题栏显示文件夹图标"];
     TabButtons, Toolbar, "标签栏图标", ["分栏浏览按钮","树形列表","分栏浏览","标签栏"];
     Buttons, Toolbar, "工具栏布局", ["隐藏", "项目", "弹性间隔", "分隔线", "搜索框", "自动分行", "从此项换行", "恢复工具栏布局...", "移除分隔线", "移除弹性间隔"];
+    Footer, Toolbar, "底栏按钮", ["命令面板", "文件标签", "文件驿站", "功能指引", "仅图标", "图标和文字", "隐藏"];
     Labels, Toolbar, "按钮文字与图标", ["左侧工具栏显示文字", "右侧工具栏显示文字", "工具栏图标大小 (px)"];
     HomeMain, Dashboard, "首页功能", ["首页独占显示","启用首页", "关闭首页"];
     HomeLayout, Dashboard, "首页布局", ["首页", "常用目录组合", "工作区", "最近访问的目录", "最近文件", "常用位置", "显示数量", "显示", "折叠", "上移", "下移", "分区顺序", "恢复默认布局"];
@@ -54,8 +55,10 @@ sections! {
     Photos, Panels, "照片流", ["照片流显示文件夹","照片流显示其他文件","拍摄时间","时间轴","瀑布流"];
     View, Panels, "视图与缩放", ["Ctrl+滚轮缩放图标", "显示方式快捷键", "照片流", "Ctrl+Shift", "Ctrl+Alt", "自定义"];
     Sidebar, Visibility, "侧边栏与驿站", ["显示侧边栏", "侧边栏位置", "启用文件驿站", "保存驿站文本时询问格式", "文件驿站位置", "紧凑显示文件驿站", "工具面板"];
-    Capacity, Visibility, "磁盘容量", ["显示磁盘容量", "容量显示方式", "容量数字位置", "盘符和容量同一行", "总容量", "紧凑磁盘布局", "实际容量", "百分比", "条外", "条内"];
-    Places, Visibility, "分组与可见项目", ["云盘", "网络存储", "独立分组", "小图标", "首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片"]
+    SidebarLayout, Visibility, "侧边栏布局", ["单列","双列","自适应","标签云","最小列宽 (px)","显示标签数量","彩色标签背景","悬停显示完整名称和路径","紧凑磁盘布局"];
+    FileTags, Visibility, "文件标签", ["启用文件标签", "文件标签显示方式", "名称列末尾色点", "标签图标", "名称后标签", "独立列", "隐藏"];
+    Capacity, Visibility, "磁盘容量", ["显示磁盘容量", "容量显示方式", "容量数字位置", "盘符和容量同一行", "总容量", "实际容量", "百分比", "条外", "条内"];
+    Places, Visibility, "分组与可见项目", ["文件标签", "云盘", "网络存储", "独立分组", "小图标", "首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片"]
         windows ["此电脑", "回收站", "便携设备", "文档"]
         macos ["废纸篓", "应用程序", "文稿"];
     Results, Search, "搜索结果位置", ["独立显示搜索结果", "独立结果", "停靠左侧", "停靠右侧", "停靠底部"];
@@ -77,7 +80,7 @@ sections! {
     SystemMenu, Menu, "系统菜单", ["在右键菜单显示终端"]
         windows ["使用 Windows 原生右键菜单", "完整 Windows 菜单跟随 XFM 主题", "PowerShell", "CMD"]
         macos ["使用 macOS 原生右键菜单", "AppKit"];
-    HeaderMenu, Menu, "文件列表表头菜单", ["列标题", "表头右键菜单", "名称", "大小", "类型", "修改时间", "扩展名", "创建时间", "访问时间", "属性", "所在文件夹", "分辨率", "时长", "快捷方式目标", "恢复默认菜单"];
+    FolderView, Headers, "文件夹视图", ["列头与视图", "列头设置", "应用范围", "自定义模板", "多列排序", "手动排序", "显示列", "分组", "筛选", "缩放", "文件夹在前", "文件夹在后", "列头菜单", "文件列表表头菜单", "文件标签", "列标题", "表头右键菜单", "名称", "大小", "类型", "修改时间", "扩展名", "创建时间", "访问时间", "属性", "所在文件夹", "分辨率", "时长", "快捷方式目标"];
     MenuHealth, Menu, "右键菜单性能诊断", ["检测扩展","屏蔽扩展","重新检测","加载耗时"];
     MenuItems, Menu, "菜单项管理", ["隐藏选中项", "恢复选中项", "输入右键菜单名称", "按名称隐藏", "可用菜单项"]
         windows ["主菜单布局", "扩展与隐藏", "固定到主菜单", "加入分组", "移出分组", "插入分隔线", "恢复默认顺序"];
@@ -158,7 +161,7 @@ struct SearchHit {
 fn matching_groups(query: &str) -> Vec<SearchHit> {
     let mut hits: Vec<_> = Group::ALL.iter().filter_map(|g| g.hit(query)).collect();
     // 回车打开首项, 完整设置名应排在包含它的其他分组之前, 同级仍按页面顺序
-    hits.sort_by_key(|hit| !hit.exact);
+    hits.sort_by_key(|hit| (!hit.exact, hit.exact && hit.group.title() != hit.label));
     hits
 }
 
@@ -366,7 +369,14 @@ impl Settings {
             .collect::<Vec<_>>();
         let commands = crate::commands::shortcuts::catalog();
         let current = self.shortcuts(&commands, cx);
+        let tags_disabled = self
+            .owner
+            .upgrade()
+            .is_some_and(|o| o.read(cx).desktop.quick_tools.disable_tags);
         for spec in &commands {
+            if tags_disabled && spec.id == "ManageFileTags" {
+                continue;
+            }
             let value = spec.value(&current);
             let display = crate::commands::shortcuts::display(value);
             if keys::key_matches(spec.title, value, &display, q) {
@@ -593,8 +603,20 @@ mod tests {
                     .any(|g| g.available() && g.category() == *page)
             );
         }
-        assert!(Group::HeaderMenu.category() == Category::Menu);
-        assert!(Group::HeaderMenu.hit("分辨率").is_some());
+        assert_eq!(
+            matching_groups("文件标签").first().map(|h| h.group),
+            Some(Group::FileTags)
+        );
+        assert!(Group::Footer.hit("底栏按钮").is_some());
+        assert!(Group::Footer.hit("功能指引").is_some());
+        assert!(Group::FileTags.hit("启用文件标签").is_some());
+        assert!(Group::Places.hit("文件标签").is_some());
+        assert!(Group::FolderView.category() == Category::Headers);
+        assert!(Group::FolderView.hit("列头与视图").is_some());
+        assert!(Group::FolderView.hit("列头设置").is_some());
+        assert!(Group::FolderView.hit("多列排序").is_some());
+        assert!(Group::FolderView.hit("文件列表表头菜单").is_some());
+        assert!(Group::FolderView.hit("分辨率").is_some());
         assert!(Group::ZipSave.category() == Category::Operations);
         for term in ["压缩包", "zip", "快速保存", "完整校验"] {
             assert!(Group::ZipSave.hit(term).is_some());

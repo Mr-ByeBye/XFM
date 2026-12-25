@@ -147,12 +147,7 @@ impl Workspace {
                                 move |_, window, cx| {
                                     let _ = view.update(cx, |this, cx| {
                                         edit.preserve(&mut this.toolbar_settings);
-                                        if it.id == "columns" {
-                                            this.toolbar_settings.show_columns = true;
-                                        } else if it.id == "tree" {
-                                            this.toolbar_settings.show_tree = true;
-                                        }
-                                        this.toolbar_settings.hidden.remove(it.id);
+                                        this.toolbar_settings.set_button(it.id, true);
                                         this.remember(window);
                                         cx.notify();
                                     });
@@ -341,13 +336,7 @@ impl Workspace {
                     if gap {
                         remove_gap(&mut this.toolbar_settings, it.id);
                     } else {
-                        if it.id == "columns" {
-                            this.toolbar_settings.show_columns = false;
-                        } else if it.id == "tree" {
-                            this.toolbar_settings.show_tree = false;
-                        } else {
-                            this.toolbar_settings.hidden.insert(it.id.into());
-                        }
+                        this.toolbar_settings.set_button(it.id, false);
                     }
                     this.remember(window);
                     cx.notify();

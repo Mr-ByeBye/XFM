@@ -115,6 +115,7 @@ color_assets!(
     "tab-list",
     "tab-right",
     "tablet",
+    "tag",
     "terminal",
     "text",
     "theme",
@@ -365,6 +366,10 @@ const ICONS: &[(&str, &str)] = &[
     (
         "settings",
         "M4 6h4m4 0h8M4 12h9m4 0h3M4 18h3m4 0h9M8 4v4h4V4zM13 10v4h4v-4zM7 16v4h4v-4z",
+    ),
+    (
+        "tag",
+        "M3 4h9l9 9-8 8-10-10zM7 8a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
     ),
     ("info", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 8v5m0-8h.01"),
     (

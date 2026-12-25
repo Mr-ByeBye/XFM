@@ -6,6 +6,7 @@ mod display;
 mod file_drag;
 mod file_list;
 mod folder_sizes;
+mod folder_views;
 mod icons;
 mod list_input;
 mod marks;

@@ -30,7 +30,9 @@ pub(super) enum OptionKey {
     DoubleClickUp,
     FolderSizes,
     Stripes,
-    Compact,
+    TagCounts,
+    TagColors,
+    SidebarTips,
     DriveOneLine,
     CapacityInside,
     CapacityPercent,
@@ -107,16 +109,13 @@ impl OptionKey {
             Self::Stripes => opts.hide_stripes = !checked,
             Self::DocumentNumbers => opts.document_line_numbers = checked,
             Self::CodeNumbers => opts.code_line_numbers = checked,
-            Self::Compact => {
-                opts.compact_drives = checked;
-                if checked {
-                    opts.drive_one_line = false;
-                }
-            }
+            Self::TagCounts => opts.sidebar_layout.counts = checked,
+            Self::TagColors => opts.sidebar_layout.colors = checked,
+            Self::SidebarTips => opts.sidebar_layout.tips = checked,
             Self::DriveOneLine => {
                 opts.drive_one_line = checked;
                 if checked {
-                    opts.compact_drives = false;
+                    opts.set_sidebar_mode("volumes", xfm_core::SidebarMode::Single);
                 }
             }
             Self::CapacityInside => opts.capacity_inside = checked,
@@ -126,6 +125,10 @@ impl OptionKey {
                 if checked {
                     opts.hidden_sidebar.remove(&key);
                 } else {
+                    if key == "tags" {
+                        workspace.marks.hover = None;
+                        workspace.marks.brush = None;
+                    }
                     opts.hidden_sidebar.insert(key);
                 }
                 workspace.refresh_space(cx);
@@ -191,6 +194,89 @@ impl Settings {
                 })),
         )
     }
+    fn sidebar_layout(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
+        use crate::sidebar::layout::{SECTIONS, modes};
+        use xfm_core::tr;
+        let opts = &main.desktop.view;
+        let style = opts.sidebar_layout;
+        let tags = !main.desktop.quick_tools.disable_tags;
+        let mut rows = div();
+        for (key, title) in SECTIONS {
+            if key == "tags" && !tags {
+                continue;
+            }
+            let choices = modes(key);
+            let current = opts.sidebar_mode(key);
+            let hint = if key == "volumes" {
+                tr("宽度不足时自动减少列数")
+            } else {
+                ""
+            };
+            rows = rows
+                .child(setting_row(
+                    tr(title),
+                    hint,
+                    p,
+                    RadioGroup::horizontal(SharedString::from(format!("sidebar-mode-{key}")))
+                        .children(
+                            choices
+                                .iter()
+                                .map(|&(_, label)| Radio::new(label).small().label(tr(label))),
+                        )
+                        .selected_index(choices.iter().position(|&(mode, _)| mode == current))
+                        .on_click(cx.listener(move |this, i: &usize, w, cx| {
+                            this.apply(Change::SidebarMode(key, choices[*i].0), w, cx)
+                        })),
+                ))
+                .child(divider(p));
+        }
+        const WIDTHS: [u16; 4] = [80, 100, 120, 140];
+        rows.child(setting_row(
+            tr("最小列宽 (px)"),
+            tr("自适应布局最多显示三列"),
+            p,
+            RadioGroup::horizontal("sidebar-min-width")
+                .children(WIDTHS.map(|v| {
+                    Radio::new(("column-width", v as usize))
+                        .small()
+                        .label(v.to_string())
+                }))
+                .selected_index(WIDTHS.iter().position(|&v| v == style.min_width))
+                .on_click(cx.listener(|this, i, w, cx| {
+                    this.apply(Change::SidebarWidth(WIDTHS[*i]), w, cx)
+                })),
+        ))
+        .child(divider(p))
+        .when(tags, |d| {
+            d.child(self.view_switch(
+                tr("显示标签数量"),
+                "",
+                OptionKey::TagCounts,
+                style.counts,
+                p,
+                cx,
+            ))
+            .child(divider(p))
+            .child(self.view_switch(
+                tr("彩色标签背景"),
+                "",
+                OptionKey::TagColors,
+                style.colors,
+                p,
+                cx,
+            ))
+            .child(divider(p))
+        })
+        .child(self.view_switch(
+            tr("悬停显示完整名称和路径"),
+            "",
+            OptionKey::SidebarTips,
+            style.tips,
+            p,
+            cx,
+        ))
+    }
+
     pub(super) fn sidebar_settings(&self, p: Palette, cx: &Context<Self>) -> Div {
         let Some(owner) = self.owner.upgrade() else {
             return div();
@@ -266,6 +352,53 @@ impl Settings {
                             ))
                             .child(divider(p))
                         })
+                    })
+            }))
+            .child(self.section(Group::SidebarLayout, p, cx, || {
+                self.sidebar_layout(main, p, cx)
+            }))
+            .child(self.section(Group::FileTags, p, cx, || {
+                use crate::marks::tags::DISPLAY_CHOICES;
+                use xfm_core::{TagDisplay, tr};
+                let q = &main.desktop.quick_tools;
+                div()
+                    .child(setting_row(
+                        tr("启用文件标签"),
+                        tr("关闭后隐藏所有标签入口, 保留已有标记和颜色"),
+                        p,
+                        Switch::new("file-tags-enabled")
+                            .small()
+                            .checked(!q.disable_tags)
+                            .on_click(cx.listener(|this, v, w, cx| {
+                                this.apply(Change::TagsEnabled(*v), w, cx)
+                            })),
+                    ))
+                    .when(!q.disable_tags, |d| {
+                        d.child(divider(p)).child(setting_row(
+                            tr("文件标签显示方式"),
+                            match q.tag_display {
+                                TagDisplay::Column => {
+                                    tr("有标签的文件夹会自动显示文件标签列, 手动设置优先")
+                                }
+                                TagDisplay::Dots | TagDisplay::Icons => {
+                                    tr("标记显示在名称列末尾, 手动设置的文件标签列优先")
+                                }
+                                _ => tr("只影响文件列表, 侧栏可在分组与可见项目中调整"),
+                            },
+                            p,
+                            RadioGroup::horizontal("file-tag-display")
+                                .children(DISPLAY_CHOICES.map(|(label, _)| tr(label)))
+                                .selected_index(
+                                    DISPLAY_CHOICES
+                                        .iter()
+                                        .position(|(_, s)| *s == q.tag_display),
+                                )
+                                .on_click(cx.listener(move |this, index, w, cx| {
+                                    if let Some(&(_, style)) = DISPLAY_CHOICES.get(*index) {
+                                        this.apply(Change::TagDisplay(style), w, cx)
+                                    }
+                                })),
+                        ))
                     })
             }))
             .child(self.section(Group::Capacity, p, cx, || {
@@ -357,14 +490,6 @@ impl Settings {
                         ))
                         .child(divider(p))
                     })
-                    .child(self.view_switch(
-                        xfm_core::tr("紧凑磁盘布局"),
-                        xfm_core::tr("宽度足够时每行显示两个磁盘, 悬停查看容量"),
-                        OptionKey::Compact,
-                        opts.compact_drives,
-                        p,
-                        cx,
-                    ))
             }))
             .child(self.section(Group::Places, p, cx, || self.sidebar_tree(main, p, cx)))
     }

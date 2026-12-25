@@ -621,6 +621,9 @@ impl Platform for Windows {
     fn property_fields(&self, path: &std::path::Path) -> Vec<(&'static str, String)> {
         shell_worker::property_fields(path).unwrap_or_default()
     }
+    fn column_properties(&self, path: &Path, keys: &[&str]) -> Vec<(String, String)> {
+        shell_worker::columns::get(path, keys).unwrap_or_default()
+    }
     fn shortcut_target(&self, path: &Path) -> Option<String> {
         shell_worker::shortcut_target(path)
     }

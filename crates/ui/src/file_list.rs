@@ -26,9 +26,15 @@ use crate::{
 
 mod columns;
 mod empty_search;
-pub(crate) use columns::label as column_label;
+pub(crate) use columns::{label as column_label, normalized as normalized_columns};
 pub(crate) mod metadata;
-fn group_title(group: xfm_core::GroupBucket) -> String {
+pub(crate) fn group_title(rank: xfm_core::GroupRank, month: bool) -> String {
+    use xfm_core::GroupRank;
+    let group = match rank {
+        GroupRank::Folders => return xfm_core::tr("文件夹").into(),
+        GroupRank::Other => return xfm_core::tr("其他").into(),
+        GroupRank::Forward(b) | GroupRank::Backward(std::cmp::Reverse(b)) => b,
+    };
     use xfm_core::GroupBucket::*;
     match group {
         Folder => xfm_core::tr("文件夹").into(),
@@ -42,6 +48,7 @@ fn group_title(group: xfm_core::GroupBucket) -> String {
             ">= 1 GiB",
         ][usize::from(n)]
         .into(),
+        Date(date) if month => date.0.format("%Y-%m").to_string(),
         Date(date) => date.0.to_string(),
         Other => xfm_core::tr("其他").into(),
     }
@@ -261,6 +268,7 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                     (
                                         index,
                                         file,
+                                        cx.weak_entity(),
                                         &*window,
                                         tab.tree_active().then(|| {
                                             disclosure(
@@ -281,6 +289,39 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                     (edit, label_hit.clone()),
                                     native,
                                 )
+                                .when(edit.is_none(), |row| {
+                                    let path = file.path.clone();
+                                    row.drag_over::<crate::marks::TagDrag>(move |s, _, _, _| {
+                                        s.bg(p.selected)
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |this, tag: &crate::marks::TagDrag, w, cx| {
+                                            cx.stop_propagation();
+                                            let tab = this.pane(id).tab();
+                                            if tab.virtual_location()
+                                                || tab.navigation.pending().is_some()
+                                            {
+                                                return;
+                                            }
+                                            let selection = tab.visible_selection();
+                                            let targets = if selection.contains(&path) {
+                                                selection
+                                                    .paths()
+                                                    .map(std::path::Path::to_owned)
+                                                    .collect()
+                                            } else {
+                                                vec![path.clone()]
+                                            };
+                                            this.mark_paths(
+                                                &targets,
+                                                std::slice::from_ref(&tag.0),
+                                                true,
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                })
                                 .when(dropping, |row| {
                                     row.bg(workspace.palette.selected)
                                         .border_1()
@@ -292,6 +333,9 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                                             && (!this.item_hit(id, mouse.down.position)
                                                 || !this.item_hit(id, mouse.up.position))
                                         {
+                                            return;
+                                        }
+                                        if this.paint_tag(&clicked_path, window, cx) {
                                             return;
                                         }
                                         if let Some(area) =
@@ -1000,7 +1044,13 @@ pub(crate) fn fitting_label(
 }
 
 fn row(
-    (index, file, _window, disclosure): (usize, &Entry, &gpui::Window, Option<gpui::AnyElement>),
+    (index, file, owner, _window, disclosure): (
+        usize,
+        &Entry,
+        gpui::WeakEntity<Workspace>,
+        &gpui::Window,
+        Option<gpui::AnyElement>,
+    ),
     layout: &columns::Layout,
     selected: bool,
     workspace: &Workspace,
@@ -1050,18 +1100,33 @@ fn row(
         width
     };
     let group = tab.visible().and_then(|list| {
-        let key = list.sort.extra.group?;
-        if !mode.details() || tab.tree_active() || tab.columns_active() {
+        let opts = list.sort.extra;
+        if !(mode.details() || mode.preset() == Display::List)
+            || tab.tree_active()
+            || tab.columns_active()
+        {
             return None;
         }
-        let bucket = file.bucket(key);
+        let bucket = opts.group_rank(file)?;
         let head = index == 0
             || list
                 .entry(index - 1)
-                .is_none_or(|f| f.bucket(key) != bucket);
-        Some((group_title(bucket), head))
+                .is_none_or(|f| opts.group_rank(f).as_ref() != Some(&bucket));
+        Some((group_title(bucket, opts.group_month), head))
     });
     let mark = workspace.marks.get(&file.path);
+    let style = workspace.desktop.quick_tools.display();
+    let tag_column = layout.cells.iter().any(|(k, _)| *k == SortKey::Tags);
+    let show_tags = !mark.tags.is_empty()
+        && (tag_column || style != xfm_core::TagDisplay::Hidden)
+        && edit.is_none();
+    let badges =
+        show_tags && !tag_column && style == xfm_core::TagDisplay::Badges && !mode.stacked();
+    let end_markers = show_tags && !badges && !mode.stacked() && !tag_column;
+    let marker_width = || crate::marks::tags::marker_width(style, mark.tags.len());
+    let highlight = workspace
+        .marks
+        .highlight(&file.path, file.kind == Kind::Directory, &mark.tags);
     let diff = workspace.diff_label(id, &file.path);
     let name = display_name(file, &workspace.desktop.view);
     let label = match &diff {
@@ -1104,6 +1169,14 @@ fn row(
     {
         text = text.truncate();
     }
+    let alignment = layout
+        .align
+        .iter()
+        .find(|v| v.0 == SortKey::Name)
+        .map_or(0, |v| v.1);
+    let text = text
+        .when(mode.details() && alignment == 2, |d| d.text_center())
+        .when(mode.details() && alignment == 3, |d| d.text_right());
     let name = div()
         // 分别记录图标和文本的排版框, 图标两侧及短名称后的空白可直接起框
         .when(spaced, |cell| {
@@ -1116,7 +1189,11 @@ fn row(
         .when(compact, |cell| {
             cell.relative()
                 .h_full()
-                .max_w(column)
+                .max_w(if end_markers {
+                    (column - theme::INSET - px(marker_width())).max(px(26.))
+                } else {
+                    column
+                })
                 .bg(background)
                 .when(!selected, |cell| cell.hover(|style| style.bg(p.hover)))
         })
@@ -1139,7 +1216,12 @@ fn row(
                     .truncate()
                     .text_size(theme::SMALL_TEXT)
                     .text_color(if *head { p.accent } else { p.muted })
-                    .when(*head, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .px_1()
+                    .rounded_sm()
+                    .when(*head, |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                            .bg(p.accent.opacity(0.14))
+                    })
                     .child(label.clone()),
             )
         })
@@ -1148,30 +1230,6 @@ fn row(
             cell.child(icon("pushpin").size(px(13.)).text_color(p.accent))
         })
         .child(entry_icon(file, p, native, mode.icon_size()))
-        .when(
-            !mark.tags.is_empty() && !mode.stacked() && edit.is_none(),
-            |name| {
-                use gpui_component::tooltip::Tooltip;
-                let tags = mark.tags.clone();
-                name.child(
-                    div()
-                        .id("file-tags")
-                        .max_w(px(76.))
-                        .truncate()
-                        .px_1()
-                        .rounded(theme::RADIUS)
-                        .bg(p.accent.opacity(0.13))
-                        .text_color(p.accent)
-                        .text_size(px(11.))
-                        .child(if tags.len() == 1 {
-                            tags[0].clone()
-                        } else {
-                            format!("{} +{}", tags[0], tags.len() - 1)
-                        })
-                        .tooltip(move |w, cx| Tooltip::new(tags.join(", ")).build(w, cx)),
-                )
-            },
-        )
         .child(if let Some(edit) = edit {
             rename_editor(workspace, edit).into_any_element()
         } else {
@@ -1183,7 +1241,9 @@ fn row(
                     name.max_w((width - theme::GAP * 2.).max(px(1.)))
                         .text_center()
                 })
-                .when(!mode.stacked() && !compact && !spaced, |name| name.flex_1())
+                .when(!mode.stacked() && !compact && !spaced && !badges, |name| {
+                    name.flex_1()
+                })
                 .child(
                     text.when_some(label_hit, |text, area| {
                         let name = display_name(file, &workspace.desktop.view);
@@ -1192,7 +1252,9 @@ fn row(
                                 return;
                             };
                             if let Some(width) = fitting_label(win, &name, b.size.width) {
-                                if mode.stacked() {
+                                if mode.details() && alignment == 3 {
+                                    b.origin.x += b.size.width - width;
+                                } else if mode.stacked() || mode.details() && alignment == 2 {
                                     b.origin.x += (b.size.width - width) / 2.;
                                 }
                                 b.size.width = width;
@@ -1259,6 +1321,34 @@ fn row(
                 )
             },
         )
+        .when_some(highlight.filter(|(_, n)| *n > 0), |d, (_, n)| {
+            d.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.accent)
+                    .child(xfm_core::i18n::render("内含 {}", &[n.to_string()])),
+            )
+        })
+        .when(badges || end_markers && !compact, |d| {
+            d.when(end_markers && spaced, |d| d.child(div().flex_1()))
+                .child(
+                    div()
+                        .flex()
+                        .max_w(px(if badges {
+                            (layout.name_width * 0.44).clamp(36., 176.)
+                        } else {
+                            marker_width()
+                        }))
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(workspace.tag_badges(
+                            &file.path,
+                            &mark.tags,
+                            !badges,
+                            owner.clone(),
+                        )),
+                )
+        })
         .when(
             tab.columns_active() && file.kind == Kind::Directory && edit.is_none(),
             |cell| {
@@ -1288,6 +1378,11 @@ fn row(
                     .size_full(),
                 ),
             )
+            .when(end_markers, |d| {
+                d.justify_between()
+                    .pr(theme::INSET)
+                    .child(workspace.tag_badges(&file.path, &mark.tags, true, owner.clone()))
+            })
     } else {
         name
     };
@@ -1324,23 +1419,129 @@ fn row(
             for (key, width) in &layout.cells {
                 if *key == SortKey::Name {
                     row = row.children(name.take());
-                } else {
-                    let text = workspace
-                        .metadata
-                        .text(*key, file)
-                        .unwrap_or_else(|| columns::text(*key, file, size));
+                } else if *key == SortKey::Tags {
                     row = row.child(
                         div()
+                            .w(px(*width))
+                            .flex_none()
+                            .overflow_hidden()
+                            .px(theme::INSET)
+                            .when(show_tags, |d| {
+                                d.child(workspace.tag_badges(
+                                    &file.path,
+                                    &mark.tags,
+                                    false,
+                                    owner.clone(),
+                                ))
+                            }),
+                    );
+                } else {
+                    let key = *key;
+                    let list = tab.visible();
+                    let value = list
+                        .filter(|_| key.metadata() || key.digest() || key.count())
+                        .and_then(|l| workspace.metadata.current(key, file, l));
+                    let calculate = value.is_none()
+                        && ((key.digest() && file.kind == Kind::File)
+                            || (key.count() && file.kind == Kind::Directory))
+                        && !file.symlink
+                        && !file.details.attributes.is_some_and(|a| a.link || a.offline)
+                        && workspace.folder_eligible(id);
+                    let text = if calculate {
+                        xfm_core::tr("计算").to_owned()
+                    } else if key == SortKey::RelativePath {
+                        file.path
+                            .strip_prefix(tab.path())
+                            .unwrap_or(&file.path)
+                            .display()
+                            .to_string()
+                    } else {
+                        value
+                            .map(|s| if s.is_empty() { "-".into() } else { s })
+                            .unwrap_or_else(|| columns::text(key, file, size))
+                    };
+                    let align = layout.align.iter().find(|v| v.0 == key).map_or(0, |v| v.1);
+                    let numeric = matches!(
+                        key,
+                        SortKey::Size
+                            | SortKey::Kib
+                            | SortKey::Bytes
+                            | SortKey::Allocated
+                            | SortKey::AllocatedBytes
+                            | SortKey::AllocatedKib
+                    ) || key.count();
+                    let fraction = match key {
+                        SortKey::AllocatedBar | SortKey::SizeBar => {
+                            let n = if key == SortKey::AllocatedBar {
+                                workspace
+                                    .metadata
+                                    .text(SortKey::AllocatedBytes, file)
+                                    .and_then(|s| s.parse().ok())
+                            } else {
+                                file.size
+                            };
+                            n.map(|n| n as f32 / list.map_or(1, |l| l.max_size.max(1)) as f32)
+                        }
+                        SortKey::ModifiedBar | SortKey::CreatedBar => {
+                            let time = if key == SortKey::ModifiedBar {
+                                file.modified
+                            } else {
+                                file.details.created
+                            };
+                            time.map(|t| {
+                                1. / (1. + t.elapsed().unwrap_or_default().as_secs_f32() / 2592000.)
+                            })
+                        }
+                        _ => None,
+                    };
+                    row = row.child(
+                        div()
+                            .relative()
                             .w(px(*width))
                             .flex_shrink_0()
                             .px(theme::INSET)
                             .text_color(p.muted)
                             .text_size(theme::SMALL_TEXT)
-                            .when(*key == SortKey::Size, |cell| {
-                                cell.font(theme::numeric_font()).text_right()
+                            .when(numeric, |cell| cell.font(theme::numeric_font()))
+                            .when(align == 3 || align == 0 && numeric, |cell| {
+                                cell.text_right()
+                            })
+                            .when(align == 2, |cell| cell.text_center())
+                            .when_some(fraction, |cell, n| {
+                                cell.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .bottom_0()
+                                        .h(px(3.))
+                                        .w(px(*width * n.clamp(0., 1.)))
+                                        .bg(p.accent.opacity(0.55)),
+                                )
                             })
                             .truncate()
-                            .child(text),
+                            .child(text)
+                            .map(|cell| {
+                                if calculate {
+                                    let owner = owner.clone();
+                                    let path = file.path.clone();
+                                    cell.id(("calculate", key as usize))
+                                        .text_color(p.accent)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = owner.update(cx, |ws, cx| {
+                                                ws.compute_columns(
+                                                    id,
+                                                    false,
+                                                    Some(path.clone()),
+                                                    cx,
+                                                )
+                                            });
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    cell.into_any_element()
+                                }
+                            }),
                     );
                 }
             }
@@ -1358,6 +1559,24 @@ fn row(
                     .bottom_0()
                     .w(px(2.))
                     .bg(p.accent),
+            )
+        })
+        .when_some(highlight, |d, (direct, inside)| {
+            if direct {
+                d.bg(p.selected)
+            } else if inside == 0 {
+                d.opacity(0.42)
+            } else {
+                d
+            }
+        })
+        .when(show_tags && mode.stacked(), |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(5.))
+                    .child(workspace.tag_badges(&file.path, &mark.tags, true, owner.clone())),
             )
         })
         .when(mark.pinned && mode.stacked(), |cell| {

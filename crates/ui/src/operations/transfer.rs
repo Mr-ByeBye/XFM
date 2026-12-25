@@ -69,6 +69,7 @@ fn move_notes(local: bool, same: bool, cross: usize, count: usize) -> Vec<&'stat
 
 #[derive(Clone)]
 pub(super) struct Transfer {
+    pub(super) pane: PaneId,
     id: usize,
     pub verify_copy: bool,
     pub operation: Operation,
@@ -273,6 +274,7 @@ impl Workspace {
     #[cfg(windows)]
     pub(super) fn set_windows_files(
         &mut self,
+        pane: PaneId,
         paths: Vec<PathBuf>,
         cut: bool,
         w: &Window,
@@ -285,13 +287,13 @@ impl Workspace {
             .platform
             .clipboard_sequence()
             .filter(|s| *s != 0);
-        self.publish_windows_files(paths, cut, seq, true, w, cx)
+        self.publish_windows_files(paths, (pane, cut), seq, true, w, cx)
     }
     #[cfg(windows)]
     fn publish_windows_files(
         &mut self,
         paths: Vec<PathBuf>,
-        cut: bool,
+        (pane, cut): (PaneId, bool),
         sequence: Option<u32>,
         retry: bool,
         w: &Window,
@@ -316,7 +318,7 @@ impl Workspace {
                             && !v.privacy.active()
                             && w.is_window_active()
                         {
-                            v.publish_windows_files(paths, cut, sequence, false, w, cx)
+                            v.publish_windows_files(paths, (pane, cut), sequence, false, w, cx)
                         }
                     });
                 })
@@ -337,7 +339,8 @@ impl Workspace {
                     } else {
                         xfm_core::tr("复制")
                     };
-                    self.publish_file_notice(
+                    self.pane_feedback(
+                        pane,
                         FileNotice::finished(xfm_core::i18n::render(
                             "已{verb} {} 项到系统剪贴板",
                             &[verb.to_string(), count.to_string()],
@@ -388,6 +391,7 @@ impl Workspace {
             return;
         }
         let platform = self.browser.platform.clone();
+        let target = self.notice_target(Some(&parent));
         let sequence = match request {
             Request::Move(sequence) => sequence,
             Request::Auto(_) => None,
@@ -434,7 +438,7 @@ impl Workspace {
                     return;
                 }
                 let Operation::Move(plan) = operation else {
-                    this.enqueue_transfer(operation, xfm_core::tr("复制").into(), None, w, cx);
+                    this.enqueue_to(target, operation, xfm_core::tr("复制").into(), None, w, cx);
                     return;
                 };
                 #[cfg(windows)]
@@ -479,7 +483,8 @@ impl Workspace {
                     } else {
                         plan
                     };
-                    this.enqueue_transfer(
+                    this.enqueue_to(
+                        target,
                         Operation::Move(plan),
                         xfm_core::tr("移动").into(),
                         sequence,
@@ -607,7 +612,8 @@ impl Workspace {
                                     }
                                     this.remember(w);
                                 }
-                                this.enqueue_transfer(
+                                this.enqueue_to(
+                                    target,
                                     Operation::Move((*plan).clone()),
                                     xfm_core::tr("移动").into(),
                                     sequence,
@@ -630,8 +636,27 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.enqueue_to(
+            self.notice_target(operation.affected_directory()),
+            operation,
+            title,
+            sequence,
+            w,
+            cx,
+        )
+    }
+    pub(super) fn enqueue_to(
+        &mut self,
+        pane: PaneId,
+        operation: Operation,
+        title: String,
+        sequence: Option<u32>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.queue_transfer(
             Transfer {
+                pane,
                 id: 0,
                 verify_copy: self.desktop.verify_copy
                     && matches!(operation, Operation::Copy { .. }),
@@ -666,6 +691,7 @@ impl Workspace {
         .detach();
         self.queue_transfer(
             Transfer {
+                pane: self.notice_target(Some(&parent)),
                 id: 0,
                 verify_copy: self.desktop.verify_copy,
                 operation: Operation::Copy { sources, parent },
@@ -691,6 +717,7 @@ impl Workspace {
     ) {
         self.queue_transfer(
             Transfer {
+                pane: self.notice_target(Some(&parent)),
                 id: 0,
                 verify_copy: self.desktop.verify_copy,
                 operation: Operation::Copy { sources, parent },
@@ -1075,6 +1102,8 @@ mod tests {
         };
         let (task, _job) = FileTask::new(operation.clone());
         ops.running = Some(Running {
+            pane: PaneId::Left,
+            began: std::time::Instant::now(),
             id: 1,
             title: String::new(),
             task,
@@ -1091,6 +1120,7 @@ mod tests {
         });
         assert!(!ops.can_rename());
         ops.queue.current = Some(Transfer {
+            pane: PaneId::Left,
             id: 1,
             verify_copy: false,
             title: String::new(),
@@ -1136,6 +1166,7 @@ mod tests {
         let mut q = Queue::default();
         for id in 1..=3 {
             q.waiting.push_back(Transfer {
+                pane: PaneId::Left,
                 id,
                 verify_copy: false,
                 title: id.to_string(),
@@ -1169,6 +1200,7 @@ mod tests {
             attributes: 0,
         };
         let job = Transfer {
+            pane: PaneId::Left,
             id: 1,
             verify_copy: true,
             title: "copy".into(),
@@ -1204,6 +1236,7 @@ mod tests {
     #[test]
     fn retry_precedes_waiting_jobs_and_skips_completed_roots() {
         let copy = |title: &str| Transfer {
+            pane: PaneId::Left,
             id: 1,
             verify_copy: false,
             title: title.into(),

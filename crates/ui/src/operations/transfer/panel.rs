@@ -187,6 +187,7 @@ impl Workspace {
         row: Div,
         running: &Running,
         progress: Progress,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let q = &self.operations.queue;
@@ -199,38 +200,8 @@ impl Workspace {
             running.cancelling,
         );
         let meter = fraction(&progress, q.moving());
-        let row = row.child(
-            Button::new("transfer-window")
-                .ghost()
-                .xsmall()
-                .label(xfm_core::tr("独立进度"))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.show_transfer_progress(window, cx)),
-                ),
-        );
-        row.children(self.queue_button("status-queue", cx))
-            .child(
-                Button::new("pause-transfer")
-                    .ghost()
-                    .xsmall()
-                    .disabled(
-                        running.waiting
-                            || running.cancelling
-                            || progress.phase == TransferPhase::Recycling,
-                    )
-                    .label(if q.paused {
-                        xfm_core::tr("继续")
-                    } else {
-                        xfm_core::tr("暂停")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(task) = &this.operations.running {
-                            this.operations.queue.paused = !this.operations.queue.paused;
-                            task.task.pause(this.operations.queue.paused);
-                            cx.notify();
-                        }
-                    })),
-            )
+        let row = row
+            .children(self.queue_button("status-queue", cx))
             .children(meter.map(|value| {
                 let prefix = if q.moving()
                     && progress.move_total.is_none()
@@ -240,41 +211,113 @@ impl Workspace {
                 } else {
                     ""
                 };
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(theme::GAP)
-                    .child(
-                        div()
-                            .w(px(90.))
-                            .h(px(5.))
-                            .rounded(px(2.))
-                            .bg(p.border)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(2.))
-                                    .w(gpui::relative(value as f32))
-                                    .bg(if q.paused { p.folder } else { p.accent }),
-                            ),
-                    )
-                    .child(format!(
-                        "{prefix}{}%",
-                        (value * 100.).floor().min(99.) as u32
-                    ))
+                div().flex_none().child(format!(
+                    "{prefix}{}%",
+                    (value * 100.).floor().min(99.) as u32
+                ))
             }))
-            .child(div().flex_1().min_w_0().truncate().child(summary))
             .child(
-                Button::new("cancel-file-task")
-                    .ghost()
-                    .xsmall()
-                    .label(xfm_core::tr("取消当前"))
-                    .disabled(running.cancelling || progress.phase == TransferPhase::Recycling)
-                    .on_click(cx.listener(|this, _, w, cx| this.cancel_file_task(w, cx))),
+                div()
+                    .id("transfer-summary")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .cursor_pointer()
+                    .child(summary.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(summary.clone())
+                            .max_w(px(760.))
+                            .build(w, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.operations.queue.expanded = !this.operations.queue.expanded;
+                        cx.notify();
+                    })),
             )
+            .children(meter.map(|value| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h(px(2.))
+                    .w(gpui::relative(value as f32))
+                    .bg(if q.paused { p.folder } else { p.accent })
+            }));
+        if compact || q.expanded {
+            row
+        } else {
+            self.transfer_controls(row, running, &progress, cx)
+        }
+    }
+    fn transfer_controls(
+        &self,
+        row: Div,
+        running: &Running,
+        progress: &Progress,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let q = &self.operations.queue;
+        let task_id = running.id;
+        let row = row.child(
+            Button::new("transfer-window")
+                .ghost()
+                .xsmall()
+                .label(xfm_core::tr("独立进度"))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.show_transfer_progress(window, cx)),
+                ),
+        );
+        row.child(
+            Button::new("pause-transfer")
+                .ghost()
+                .xsmall()
+                .disabled(
+                    running.waiting
+                        || running.cancelling
+                        || progress.phase == TransferPhase::Recycling,
+                )
+                .label(if q.paused {
+                    xfm_core::tr("继续")
+                } else {
+                    xfm_core::tr("暂停")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(task) = &this.operations.running
+                        && task.id == task_id
+                    {
+                        this.operations.queue.paused = !this.operations.queue.paused;
+                        task.task.pause(this.operations.queue.paused);
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            Button::new("cancel-file-task")
+                .ghost()
+                .xsmall()
+                .label(xfm_core::tr("取消当前"))
+                .disabled(running.cancelling || progress.phase == TransferPhase::Recycling)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this
+                        .operations
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.id == task_id)
+                    {
+                        this.cancel_file_task(w, cx);
+                    }
+                })),
+        )
     }
 
+    pub(crate) fn close_queue(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::take(&mut self.operations.queue.expanded) {
+            return false;
+        }
+        self.reopen_transfer_notice(cx);
+        cx.notify();
+        true
+    }
     pub(crate) fn queue_panel(&self, w: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let q = &self.operations.queue;
         if !q.expanded {
@@ -306,6 +349,13 @@ impl Workspace {
                         &[format!("{}", q.waiting.len())],
                     )),
             )
+            .when_some(
+                self.operations
+                    .running
+                    .as_ref()
+                    .filter(|_| q.current.is_some()),
+                |row, running| self.transfer_controls(row, running, &running.task.progress(), cx),
+            )
             .when(!q.waiting.is_empty(), |b| {
                 b.child(
                     Button::new("clear-transfer-queue")
@@ -313,7 +363,15 @@ impl Workspace {
                         .xsmall()
                         .label(xfm_core::tr("取消全部等待"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.operations.queue.waiting.clear();
+                            if this
+                                .operations
+                                .queue
+                                .waiting
+                                .drain(..)
+                                .any(|job| job.expected.is_some())
+                            {
+                                this.collection.copy_stopped(xfm_core::tr("已取消排队"));
+                            }
                             cx.notify();
                         })),
                 )
@@ -326,9 +384,7 @@ impl Workspace {
                 )
                 .xsmall()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.operations.queue.expanded = false;
-                    this.reopen_transfer_notice(cx);
-                    cx.notify();
+                    this.close_queue(cx);
                 })),
             );
         let list = div()
@@ -402,9 +458,33 @@ impl Workspace {
                                 "{} ({} 项)",
                                 &[job.title.to_string(), format!("{}", count)],
                             )))
-                            .child(div().flex_1().min_w_0().truncate().child(source))
+                            .child(
+                                div()
+                                    .id(("queue-source", id))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(source.clone())
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(source.clone())
+                                            .max_w(px(720.))
+                                            .build(w, cx)
+                                    }),
+                            )
                             .child(div().text_color(p.muted).child(xfm_core::tr("到")))
-                            .child(div().flex_1().min_w_0().truncate().child(dest))
+                            .child(
+                                div()
+                                    .id(("queue-target", id))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(dest.clone())
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(dest.clone())
+                                            .max_w(px(720.))
+                                            .build(w, cx)
+                                    }),
+                            )
                             .child(div().w(px(70.)).when(index > 0, |b| {
                                 b.child(
                                     Button::new(("cancel-waiting", id))
@@ -431,8 +511,22 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .flex_shrink_0()
-                .border_t_1()
+                .absolute()
+                .bottom(theme::FOOTER + px(4.))
+                .right(px(8.))
+                .w((w.viewport_size().width - px(16.)).min(px(820.)))
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, w, cx| {
+                    if event.position.y < w.viewport_size().height - theme::FOOTER
+                        && !w.has_active_dialog(cx)
+                    {
+                        this.close_queue(cx);
+                    }
+                }))
+                .shadow_lg()
+                .rounded(px(4.))
+                .overflow_hidden()
+                .border_1()
                 .border_color(p.border)
                 .bg(p.canvas)
                 .text_color(p.text)

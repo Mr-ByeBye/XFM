@@ -943,6 +943,9 @@ pub trait Platform: Send + Sync {
         PreviewAccess::Unavailable
     }
     /// 只读平台属性, 返回可本地化的字段名和原始值.
+    fn column_properties(&self, _path: &Path, _keys: &[&str]) -> Vec<(String, String)> {
+        Vec::new()
+    }
     fn property_fields(&self, _path: &Path) -> Vec<(&'static str, String)> {
         vec![]
     }

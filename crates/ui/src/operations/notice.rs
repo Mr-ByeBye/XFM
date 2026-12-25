@@ -18,6 +18,7 @@ pub(super) struct NoticeHistory {
 }
 
 pub(super) struct FileNotice {
+    owner: Option<(PaneId, usize)>,
     pub(super) id: usize,
     pub(super) text: gpui::SharedString,
     pub(super) failed: bool,
@@ -30,6 +31,7 @@ pub(super) struct FileNotice {
 impl FileNotice {
     pub(super) fn finished(text: String) -> Self {
         Self {
+            owner: None,
             id: 0,
             text: text.into(),
             failed: false,
@@ -177,7 +179,65 @@ impl Operations {
 }
 
 impl Workspace {
+    pub(super) fn notice_target(&self, dir: Option<&Path>) -> PaneId {
+        let source = self.file_target();
+        if let Some(path) = dir
+            && self.dual_visible()
+            && self.pane(source).tab().path() != path
+            && self.pane(source.other()).tab().path() == path
+        {
+            return source.other();
+        }
+        source
+    }
+    pub(crate) fn transfer_tip(&self, id: PaneId) -> Option<&str> {
+        self.operations.transfer_tips[id.index()]
+            .as_ref()
+            .filter(|(tab, at, _)| {
+                *tab == self.pane(id).tab().id && at.elapsed() < Duration::from_secs(5)
+            })
+            .map(|(_, _, text)| text.as_str())
+    }
+    pub(crate) fn pane_message(&self, id: PaneId) -> Option<gpui::SharedString> {
+        self.operations.pane_messages[id.index()]
+            .as_ref()
+            .map(|(text, _)| text.clone())
+    }
+    pub(super) fn pane_feedback(&mut self, id: PaneId, notice: FileNotice, cx: &mut Context<Self>) {
+        if notice.review.is_some()
+            || notice.failed
+            || id == PaneId::Results
+            || self.pane(id).tab().virtual_location()
+            || (!self.dual_visible() && id != self.active)
+        {
+            self.global_notice(notice, cx);
+            return;
+        }
+        // 每栏独立持有定时任务, 替换文本时取消旧任务, 不影响另一栏或队列错误
+        let timer = cx.background_executor().timer(Duration::from_secs(2));
+        let task = cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.operations.pane_messages[id.index()] = None;
+                cx.notify();
+            });
+        });
+        self.operations.pane_messages[id.index()] = Some((notice.text, task));
+        cx.notify();
+    }
     pub(super) fn publish_file_notice(&mut self, notice: FileNotice, cx: &mut Context<Self>) {
+        self.pane_feedback(self.file_target(), notice, cx);
+    }
+    pub(super) fn local_review(
+        &mut self,
+        pane: PaneId,
+        mut notice: FileNotice,
+        cx: &mut Context<Self>,
+    ) {
+        notice.owner = Some((pane, self.pane(pane).tab().id));
+        self.global_notice(notice, cx);
+    }
+    fn global_notice(&mut self, notice: FileNotice, cx: &mut Context<Self>) {
         self.operations.record_notice(notice);
         if let Some(notice) = &mut self.operations.message {
             notice.resume(cx);
@@ -248,7 +308,11 @@ impl Workspace {
     }
 
     // 短提示只占底栏右边, 任务进度和展开的队列仍可独立操作
-    pub(crate) fn footer_notice(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    pub(crate) fn footer_notice(
+        &self,
+        slot: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
         let p = self.palette;
         let queue = &self.operations.queue;
         let showing_failure = queue.showing_failure();
@@ -257,7 +321,8 @@ impl Workspace {
             .items_center()
             .h_full()
             .min_w_0()
-            .max_w(gpui::relative(0.80))
+            .when(slot.is_none(), |d| d.max_w(gpui::relative(0.80)))
+            .when(slot.is_some(), |d| d.flex_1())
             .gap(theme::GAP)
             .text_color(p.text);
         let label = |text: gpui::SharedString, failed: bool| {
@@ -276,6 +341,9 @@ impl Workspace {
         };
         let Some(notice) = self.operations.notice() else {
             let pane = self.file_target();
+            if self.status_pane(pane) != slot {
+                return None;
+            }
             let tab = self.pane(pane).tab();
             let id = tab.id;
             let error = tab.error.as_ref()?;
@@ -306,6 +374,13 @@ impl Workspace {
                     }),
             );
         };
+        let target = notice.owner.and_then(|(pane, tab)| {
+            self.status_pane(pane)
+                .filter(|_| self.pane(pane).tab().id == tab)
+        });
+        if target != slot {
+            return None;
+        }
         let id = notice.id;
         let row = row
             .id(("file-notice", id))

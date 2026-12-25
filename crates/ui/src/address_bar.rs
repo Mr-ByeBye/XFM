@@ -2,7 +2,9 @@ use std::path::Path;
 
 mod completion;
 mod navigation;
+mod picker;
 pub(crate) use completion::Completion;
+pub(crate) use picker::Picker;
 
 use gpui::{App, Context, Div, Entity, Focusable, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
@@ -204,10 +206,11 @@ pub fn render(
             .map_or_else(|| path_title(p), |root| root.label.clone())
     };
     // 始终为编辑保留空白热区, 溢出的祖先目录放入省略菜单
-    let mut budget = width - 138.;
+    let expandable = path.is_absolute() && !pane.tab().virtual_location();
+    let mut budget = width - if expandable { 174. } else { 138. };
     let mut start = ancestors.len().saturating_sub(1);
     let cost = |path: &Path| {
-        42. + title(path)
+        48. + title(path)
             .chars()
             .map(|c| if c.is_ascii() { 7. } else { 13. })
             .sum::<f32>()
@@ -218,6 +221,9 @@ pub fn render(
         budget -= cost(ancestors[start]);
     }
     let mut row = div().flex().min_w_0().overflow_hidden().items_center();
+    if expandable || pane.tab().computer() {
+        row = row.child(picker::arrow(workspace, id, None, 0, cx));
+    }
     for (i, location) in ancestors.iter().enumerate() {
         if i == 1 && start > 1 {
             let hidden: Vec<_> = ancestors[1..start]
@@ -244,7 +250,7 @@ pub fn render(
         if i > 0 && i < start {
             continue;
         }
-        if i > 0 {
+        if i > 0 && !expandable {
             row = row.child(icon("chevron").size(px(11.)).text_color(p.muted));
         }
         let dest = location.to_path_buf();
@@ -296,6 +302,15 @@ pub fn render(
                     }
                 })),
         );
+        if expandable {
+            row = row.child(picker::arrow(
+                workspace,
+                id,
+                Some(location.to_path_buf()),
+                i + 1,
+                cx,
+            ));
+        }
     }
     bar.child(row).child(
         div()

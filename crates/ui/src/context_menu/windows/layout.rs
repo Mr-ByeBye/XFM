@@ -27,6 +27,7 @@ const DEFAULT: &[(&str, &str, &str, &str)] = &[
     ("favorite", "添加到收藏夹", "star", ""),
     ("collect", "加入文件驿站", "collection", "AddToCollection"),
     ("pin", "置顶", "pushpin", ""),
+    ("tags", "文件标签...", "tag", "ManageFileTags"),
     ("color", "设置名称颜色...", "menu-color", ""),
     ("terminal", "在此处打开终端", "terminal", ""),
     ("|", "", "", ""),
@@ -306,6 +307,7 @@ impl Popup {
                     }
                     Action::Pin
                 }
+                "tags" if !blank && !ws.desktop.quick_tools.disable_tags => Action::Tags,
                 "color" if !blank => Action::Color,
                 "terminal" if ws.windows_shell_terminals && (single || blank) => {
                     Action::Branch(TERMINAL)

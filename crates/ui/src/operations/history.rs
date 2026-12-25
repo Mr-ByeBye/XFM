@@ -321,6 +321,8 @@ impl Workspace {
         let label = tr(if redo { "重做" } else { "撤销" });
         self.operations.message = None;
         self.operations.running = Some(Running {
+            pane: self.file_target(),
+            began: std::time::Instant::now(),
             progress_window: None,
             id,
             task,

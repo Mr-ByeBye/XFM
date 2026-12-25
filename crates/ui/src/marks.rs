@@ -9,7 +9,9 @@ use std::{
     sync::Arc,
 };
 use xfm_core::{FileMark, TabColor};
-mod tags;
+mod sidebar;
+pub(crate) mod tags;
+pub(crate) use sidebar::TagDrag;
 
 pub(crate) const COLORS: [(TabColor, &str); 7] = [
     (TabColor::Blue, "蓝色"),
@@ -30,11 +32,20 @@ pub(crate) struct Mark {
 #[derive(Default, Clone)]
 pub(crate) struct Priority {
     manual: HashSet<PathBuf>,
+    tags: std::collections::HashMap<PathBuf, String>,
 }
+type TagBounds = std::rc::Rc<std::cell::RefCell<Vec<(gpui::Bounds<gpui::Pixels>, String)>>>;
 #[derive(Default)]
 pub(crate) struct Marks {
     pub recent: Arc<Vec<xfm_core::FileUse>>,
     items: BTreeMap<PathBuf, Mark>,
+    counts: BTreeMap<String, (String, usize)>,
+    // 按直接父目录统计带标签的项目, 绘制表头时不扫描文件列表
+    tagged_folders: BTreeMap<PathBuf, usize>,
+    pending: Option<gpui::Task<()>>,
+    pub(crate) brush: Option<String>,
+    pub(crate) hover: Option<String>,
+    pub(crate) targets: TagBounds,
     pub pins: Arc<Priority>,
     reorder: Option<gpui::Task<()>>,
 }
@@ -43,6 +54,7 @@ impl Priority {
     pub(crate) fn for_test(path: PathBuf) -> Self {
         Self {
             manual: HashSet::from([path]),
+            ..Default::default()
         }
     }
 }
@@ -115,6 +127,12 @@ impl Marks {
     pub fn get(&self, path: &Path) -> Mark {
         self.items.get(path).cloned().unwrap_or_default()
     }
+    pub fn has_tags(&self) -> bool {
+        !self.counts.is_empty()
+    }
+    pub(crate) fn has_tags_in(&self, path: &Path) -> bool {
+        self.tagged_folders.contains_key(path)
+    }
     pub fn all_pinned(&self, paths: &[PathBuf]) -> bool {
         !paths.is_empty() && paths.iter().all(|path| self.pins.manual.contains(path))
     }
@@ -125,6 +143,42 @@ impl Marks {
                 pins.insert(path.clone());
             } else {
                 pins.remove(&path);
+            }
+        }
+        let old = self.items.get(&path).map_or(&[][..], |m| m.tags.as_ref());
+        if old != mark.tags.as_ref() {
+            if old.is_empty() != mark.tags.is_empty()
+                && let Some(parent) = path.parent()
+            {
+                if old.is_empty() {
+                    *self.tagged_folders.entry(parent.to_owned()).or_default() += 1;
+                } else if let Some(n) = self.tagged_folders.get_mut(parent) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.tagged_folders.remove(parent);
+                    }
+                }
+            }
+            for name in old {
+                let key = name.to_lowercase();
+                if let Some((_, count)) = self.counts.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.counts.remove(&key);
+                    }
+                }
+            }
+            for name in mark.tags.iter() {
+                self.counts
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| (name.clone(), 0))
+                    .1 += 1;
+            }
+            let keys = &mut Arc::make_mut(&mut self.pins).tags;
+            if mark.tags.is_empty() {
+                keys.remove(&path);
+            } else {
+                keys.insert(path.clone(), mark.tags.join(", ").to_lowercase());
             }
         }
         if mark == Mark::default() {
@@ -198,6 +252,31 @@ impl Listing {
             return self;
         }
         self.order = self.normal_order.clone();
+        if self.sort.key == xfm_core::SortKey::Tags {
+            let entries = &self.directory.entries;
+            let key = |i: usize| priority.tags.get(&entries[i].path);
+            let bucket = |i: usize| self.sort.extra.group_rank(&entries[i]);
+            Arc::make_mut(&mut self.order).sort_by(|&a, &b| {
+                bucket(a)
+                    .cmp(&bucket(b))
+                    .then_with(|| {
+                        priority
+                            .manual
+                            .contains(&entries[b].path)
+                            .cmp(&priority.manual.contains(&entries[a].path))
+                    })
+                    .then_with(|| self.sort.extra.folders.compare(&entries[a], &entries[b]))
+                    .then_with(|| key(a).is_none().cmp(&key(b).is_none()))
+                    .then_with(|| {
+                        if self.sort.descending {
+                            key(b).cmp(&key(a))
+                        } else {
+                            key(a).cmp(&key(b))
+                        }
+                    })
+            });
+            return self;
+        }
         if priority.manual.is_empty() {
             return self;
         }
@@ -212,7 +291,7 @@ impl Listing {
         if hits.is_empty() {
             return self;
         }
-        let bucket = |i: usize| self.sort.extra.group.map(|k| entries[i].bucket(k));
+        let bucket = |i: usize| self.sort.extra.group_rank(&entries[i]);
         let normal = &self.normal_order;
         let order = Arc::make_mut(&mut self.order);
         for group in hits.chunk_by(|&a, &b| bucket(normal[a]) == bucket(normal[b])) {
@@ -243,6 +322,7 @@ impl Listing {
     pub(crate) fn pinned(self, pins: &HashSet<PathBuf>) -> Self {
         self.ranked(&Priority {
             manual: pins.clone(),
+            ..Default::default()
         })
     }
 }
@@ -384,20 +464,9 @@ impl Workspace {
                         }),
                 );
             }
-            let weak = owner.clone();
-            let targets = paths.clone();
-            drag.place(d, w, header, px(408.), px(234.))
+            drag.place(d, w, header, px(408.), px(196.))
                 .child(div().truncate().text_color(p.muted).child(title.clone()))
                 .child(choices)
-                .child(
-                    gpui_component::button::Button::new("edit-tags")
-                        .label(xfm_core::tr("管理文件标签"))
-                        .on_click(move |_, w, cx| {
-                            w.close_dialog(cx);
-                            let _ =
-                                weak.update(cx, |this, cx| this.edit_tags(targets.clone(), w, cx));
-                        }),
-                )
         });
     }
 }
@@ -530,6 +599,86 @@ mod tests {
         assert_eq!(m.recent.len(), 2);
         assert_eq!(m.recent[0].path, a.join("item"));
     }
+    #[test]
+    fn sort_tag_column_and_update_nested_counts_after_a_rename() {
+        let mut marks = Marks::default();
+        let entries = ["a", "b", "c"].map(|name| Entry {
+            name: name.into(),
+            path: PathBuf::from("root").join(name),
+            extension: None,
+            kind: Kind::File,
+            hidden: false,
+            symlink: false,
+            size: None,
+            modified: None,
+            details: Default::default(),
+        });
+        let dir = Directory {
+            entries: entries.into(),
+            skipped: 0,
+        };
+        for (file, tag) in [("a", "Z"), ("b", "Blue")] {
+            marks.set(
+                PathBuf::from("root").join(file),
+                Mark {
+                    tags: vec![tag.to_owned()].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        marks.hover = Some("blue".to_owned());
+        assert_eq!(
+            marks.highlight(Path::new("root"), true, &[]),
+            Some((false, 1))
+        );
+        let sort = Sort {
+            key: xfm_core::SortKey::Tags,
+            ..Default::default()
+        };
+        let list = Listing::new(dir, sort).ranked(&marks.pins);
+        assert_eq!(&*list.order, &[1, 0, 2]);
+        marks.apply(&BTreeMap::from([
+            ("root".into(), Some("after".into())),
+            ("root/b".into(), Some("after/name".into())),
+        ]));
+        assert_eq!(marks.counts["blue"].1, 1);
+        assert_eq!(
+            marks.highlight(Path::new("root"), true, &[]),
+            Some((false, 0))
+        );
+        assert_eq!(marks.pins.tags[Path::new("after/name")], "blue");
+    }
+
+    #[test]
+    fn tag_columns_follow_direct_children_moves_and_last_removal() {
+        let mut m = Marks::default();
+        let a = Path::new("root");
+        let b = Path::new("root/sub");
+        let tagged = |names: &[&str]| Mark {
+            tags: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        m.set(
+            a.join("pinned"),
+            Mark {
+                pinned: true,
+                ..Default::default()
+            },
+        );
+        m.set(b.join("one"), tagged(&["work", "draft"]));
+        assert!(!m.has_tags_in(a));
+        assert!(m.has_tags_in(b));
+        m.set(b.join("one"), tagged(&["work"]));
+        m.set(b.join("two"), tagged(&["draft"]));
+        m = Marks::from_saved(m.saved());
+        m.apply(&BTreeMap::from([(b.join("one"), Some(a.join("moved")))]));
+        assert!(m.has_tags_in(a) && m.has_tags_in(b));
+        m.apply(&BTreeMap::from([(b.to_owned(), None)]));
+        assert!(!m.has_tags_in(b));
+        m.set(a.join("moved"), Mark::default());
+        assert!(!m.has_tags_in(a));
+    }
+
     #[test]
     fn pinning_preserves_sort_filters_and_restores_exact_order() {
         let entries = ["a", "y", "z", "h"].map(|name| Entry {

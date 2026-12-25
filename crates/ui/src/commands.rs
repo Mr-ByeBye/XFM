@@ -3,6 +3,7 @@ use gpui::{App, Div, KeyBinding, Stateful, actions, prelude::*};
 use crate::window::Workspace;
 
 mod palette;
+pub(crate) use palette::phonetic_keys;
 pub(crate) mod shortcuts;
 pub(crate) mod views;
 
@@ -59,6 +60,9 @@ actions!(
         CreateFile,
         RenameItem,
         ManageFileTags,
+        FindTab,
+        AdvancedSearch,
+        FeatureGuide,
         BatchRename,
         CancelInlineRename,
         CancelFileDrag,
@@ -149,6 +153,13 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
             CommandPalette,
             APPLICATION,
         ),
+        Key::new(&format!("{command}-shift-a"), FindTab, APPLICATION),
+        Key::new(
+            &format!("{command}-alt-shift-f"),
+            AdvancedSearch,
+            APPLICATION,
+        ),
+        Key::new("f1", FeatureGuide, APPLICATION),
         Key::new("escape", CancelFileDrag, Some("XfmDraggingFile")),
         Key::new(&format!("{command}-t"), NewDirectoryTab, APPLICATION),
         Key::new(&format!("{command}-w"), CloseDirectoryTab, APPLICATION),
@@ -336,7 +347,11 @@ pub fn list_actions(root: Stateful<Div>, cx: &mut gpui::Context<Workspace>) -> S
                 }
             }))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
-                if this.pane(this.file_target()).tab().search.active() {
+                if this.close_queue(cx) {
+                    return;
+                }
+                let search = &this.pane(this.file_target()).tab().search;
+                if search.active() || search.instant_open() {
                     this.close_filter(this.file_target(), window, cx)
                 } else {
                     this.clear_selection(cx)

@@ -5,6 +5,7 @@ pub(crate) mod collection;
 mod compare;
 #[cfg(windows)]
 pub(crate) mod computer;
+mod counts;
 pub(crate) mod dashboard;
 mod external;
 mod menu_state;
@@ -14,6 +15,7 @@ mod preview_pane;
 pub(crate) mod privacy;
 #[cfg(feature = "perf-probe")]
 mod probe;
+mod quick;
 mod split;
 mod terminal;
 pub(crate) mod toolbar;
@@ -32,7 +34,7 @@ use gpui::{
 #[cfg(not(target_os = "macos"))]
 use gpui_component::menu::AppMenuBar;
 use gpui_component::{
-    Disableable, Root, Selectable, Side, Sizable,
+    Disableable, Root, Selectable, Side, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
     scroll::{Scrollbar, ScrollbarShow},
@@ -168,10 +170,10 @@ pub fn init(cx: &mut App) {
         });
     });
     #[cfg(not(target_os = "macos"))]
-    set_application_menus(cx, true);
+    set_application_menus(cx, true, true);
 }
 
-pub(crate) fn set_application_menus(cx: &App, station: bool) {
+pub(crate) fn set_application_menus(cx: &App, station: bool, tags: bool) {
     let mut menus = vec![
         Menu {
             name: "XFM".into(),
@@ -231,6 +233,9 @@ pub(crate) fn set_application_menus(cx: &App, station: bool) {
                 MenuItem::separator(),
                 MenuItem::action(xfm_core::tr("终端"), OpenConsole),
                 MenuItem::action(xfm_core::tr("命令面板"), CommandPalette),
+                MenuItem::action(xfm_core::tr("查找标签页"), FindTab),
+                MenuItem::action(xfm_core::tr("高级搜索"), AdvancedSearch),
+                MenuItem::action(xfm_core::tr("功能指引"), FeatureGuide),
             ],
         },
         Menu {
@@ -291,6 +296,11 @@ pub(crate) fn set_application_menus(cx: &App, station: bool) {
             ],
         },
     ];
+    if !tags {
+        for menu in &mut menus {
+            menu.items.retain(|item| !matches!(item, MenuItem::Action { action, .. } if action.as_any().is::<ManageFileTags>()));
+        }
+    }
     if !station {
         for menu in &mut menus {
             menu.items.retain(|item| !matches!(item, MenuItem::Action { action, .. }
@@ -305,7 +315,7 @@ pub fn new_root(
     home: PathBuf,
     initial: Option<PathBuf>,
     measure: bool,
-    session: WindowSession,
+    mut session: WindowSession,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Root> {
@@ -315,6 +325,8 @@ pub fn new_root(
         Appearance::Light => Some(false),
         Appearance::Dark => Some(true),
     });
+    session.load.session.desktop.upgrade_tag_settings();
+    crate::folder_views::upgrade_preset_tags(&mut session.load.session.desktop.view.folders);
     session.load.session.theme.apply(window, cx);
     crate::icons::set_color_icons(session.load.session.desktop.view.color_icons, cx);
     commands::shortcuts::install(
@@ -675,6 +687,8 @@ pub struct Workspace {
     #[cfg(windows)]
     pub(crate) menus: crate::context_menu::WindowsMenus,
     pub(crate) tab_targets: [crate::tab_strip::Targets; 2],
+    pub(crate) folder_picker: Option<Entity<address_bar::Picker>>,
+    pub(crate) tab_finder: Option<Entity<crate::tab_strip::Finder>>,
     pub(crate) tab_drag: Option<crate::tab_strip::TabDrag>,
     #[cfg(windows)]
     pub(crate) caption: crate::title_bar::CaptionState,
@@ -718,6 +732,7 @@ pub struct Workspace {
     pub list_bounds: [crate::file_drag::ListBounds; 3],
     pub(crate) name_bounds: [crate::file_list::NameBounds; 3],
     pub watches: [crate::watch::WatchSlot; 2],
+    counts: [std::cell::RefCell<counts::Cache>; 3],
     pub operations: Operations,
     comparison: compare::State,
     pub favorites: FavoriteList,
@@ -736,7 +751,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub(crate) fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        set_application_menus(cx, !self.desktop.view.hide_collection);
+        set_application_menus(
+            cx,
+            !self.desktop.view.hide_collection,
+            !self.desktop.quick_tools.disable_tags,
+        );
         #[cfg(not(target_os = "macos"))]
         {
             // AppMenuBar 在创建时缓存菜单文本
@@ -982,6 +1001,8 @@ impl Workspace {
             menus: Default::default(),
             tab_targets: Default::default(),
             tab_drag: None,
+            folder_picker: None,
+            tab_finder: None,
             #[cfg(windows)]
             caption: Default::default(),
             folder_sizes: crate::folder_sizes::Slot::pair(),
@@ -1027,6 +1048,7 @@ impl Workspace {
             list_bounds: Default::default(),
             name_bounds: Default::default(),
             watches: Default::default(),
+            counts: Default::default(),
             operations: Operations::default(),
             comparison: Default::default(),
             favorites,
@@ -1319,7 +1341,11 @@ impl Workspace {
         self.activate_pane(pane, window, cx);
         self.pane(pane).list_focus.focus(window);
         let sort = &mut self.panes[pane.index()].tab_mut().sort;
-        sort.select_key(key, window.modifiers().shift);
+        sort.extra.manual = false;
+        sort.select_key(
+            key,
+            window.modifiers().shift && key != SortKey::Tags && sort.key != SortKey::Tags,
+        );
         self.store_directory_view(pane, None);
         self.remember(window);
         self.sort_changed(pane, window, cx);
@@ -1564,6 +1590,13 @@ impl Workspace {
         (viewport_width - panes * theme::MIN_PANE).clamp(theme::MIN_SIDEBAR, 300.)
     }
 
+    fn toggle_sidebar_button(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.restore_collection_placement(w, cx);
+        self.refresh_space(cx);
+        self.remember(w);
+        cx.notify();
+    }
     pub fn resize_handle(
         &self,
         drag: ResizeDrag,
@@ -1643,6 +1676,12 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if matches!(drag, ResizeDrag::Sidebar { .. }) && event.click_count == 2 {
+                        this.drag = None;
+                        this.toggle_sidebar_button(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let ResizeDrag::Column { pane, key, .. } = drag
                         && event.click_count == 2
                     {
@@ -1961,6 +2000,18 @@ impl Workspace {
         } else {
             file_list::render(id, self, width, cx)
         };
+        if let Some(filter) = self.instant_bar(id, cx) {
+            return panel.child(content).child(filter);
+        }
+        let task = operations::task_status(self, Some(id), false, cx);
+        let notice = self.footer_notice(Some(id), cx);
+        let busy = task.is_some() || notice.is_some();
+        let loading = tab.footer_loading();
+        let stats = !loading
+            && tab.visible().is_some()
+            && !tab.search.active()
+            && tab.search.error.is_none()
+            && !tab.virtual_location();
         panel.child(content).child(
             div()
                 .flex()
@@ -1975,19 +2026,22 @@ impl Workspace {
                 .text_size(theme::SMALL_TEXT)
                 .text_color(p.muted)
                 .gap(theme::INSET)
-                .child(self.panel_selection(id))
+                .when(stats && (!busy || width>=500.),|d|d.child(self.count_bar(id,if busy {285.} else {width},cx)))
+                .when(!busy,|d|d.child(self.panel_selection(id)))
+                .children(task).children(notice)
+                .when_some(self.metadata.progress(id),|d,text|d.child(div().id(("column-progress",id.index())).text_color(p.accent).child(text).on_click(cx.listener(move|ws,_,_,cx|{ws.metadata.cancel(id);cx.notify()}))))
                 .when_some(
                     tab.display.zoom_percent().filter(|_| !tab.columns_active()),
-                    |d, percent| d.child(self.zoom_indicator(percent)),
+                    |d, percent| d.child(self.zoom_button(id,percent,cx)),
                 )
-                .child(match tab.search.error.as_ref() {
+                .when(!busy,|d|d.child(match tab.search.error.as_ref() {
                     Some(text) => div()
                         .id(("pane-search-error", id.index()))
                         .min_w_0()
                         .truncate()
                         .text_color(p.error)
                         .child(text.clone()),
-                    None if tab.navigation.pending().is_some() => div()
+                    None if loading => div()
                         .id(("pane-loading", id.index()))
                         .min_w_0()
                         .truncate()
@@ -2026,7 +2080,7 @@ impl Workspace {
                         } else {
                             ""
                         };
-                        let summary: gpui::SharedString = xfm_core::i18n::render(
+                        let summary: gpui::SharedString = if stats {format!("{hidden}{warning}{watch_warning}{recovery}")}else{xfm_core::i18n::render(
                             "{}{count} 项 | 已选 {} 项{}{hidden}{warning}{watch_warning}{recovery}",
                             &[
                                 (if tab.search.busy() {
@@ -2049,9 +2103,10 @@ impl Workspace {
                                 watch_warning.to_string(),
                                 recovery.to_string(),
                             ],
-                        )
+                        )}
                         .into();
                         div()
+                            .when(summary.is_empty(),|d|d.hidden())
                             .id(("pane-count", id.index()))
                             .min_w_0()
                             .truncate()
@@ -2060,12 +2115,55 @@ impl Workspace {
                                 gpui_component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
                             })
                     }
-                }),
+                }))
+                .children(self.instant_button(id, cx)),
         )
     }
 }
 
 impl Workspace {
+    fn zoom_button(
+        &self,
+        id: PaneId,
+        percent: u32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        let tab = self.pane(id).tab();
+        let token = tab.id;
+        let path = tab.path().to_owned();
+        let allowed = !tab.search.active() && id != PaneId::Results;
+        Button::new(("zoom-menu", id.index()))
+            .ghost()
+            .xsmall()
+            .compact()
+            .child(self.zoom_indicator(percent))
+            .tooltip(xfm_core::tr("缩放设置"))
+            .dropdown_menu_with_anchor(gpui::Corner::BottomRight, move |mut menu, _, _| {
+                for (save, label) in [(false, "重置缩放"), (true, "永久保存缩放")] {
+                    let view = view.clone();
+                    let path = path.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(xfm_core::tr(label))
+                            .disabled(save && !allowed)
+                            .on_click(move |_, w, cx| {
+                                let _ = view.update(cx, |ws, cx| {
+                                    let t = ws.pane(id).tab();
+                                    if t.id != token || t.path() != path {
+                                        return;
+                                    }
+                                    if save {
+                                        ws.save_zoom(id, w, cx)
+                                    } else {
+                                        ws.reset_zoom(id, w, cx)
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
     fn zoom_indicator(&self, percent: u32) -> Div {
         div()
             .flex_none()
@@ -2086,13 +2184,24 @@ impl Workspace {
                 .text_color(self.palette.error)
                 .child(error.clone());
         }
-        let details = if (tab.navigation.pending().is_none() || tab.preview.is_some())
-            && tab.search.error.is_none()
-        {
-            file_list::selection_summary(self, id).map(gpui::SharedString::from)
-        } else {
-            None
-        };
+        if let Some(text) = self.pane_message(id) {
+            return div()
+                .id(("pane-message", id.index()))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(self.palette.text)
+                .child(text.clone())
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                });
+        }
+        let details =
+            if (!tab.footer_loading() || tab.preview.is_some()) && tab.search.error.is_none() {
+                file_list::selection_summary(self, id).map(gpui::SharedString::from)
+            } else {
+                None
+            };
         div()
             .id(("pane-selection", id.index()))
             .flex_1()
@@ -2178,6 +2287,8 @@ impl Render for Workspace {
         self.sync_mac_caption(window, cx);
         self.load_home_icons(window, cx);
         let drag_action = self.drag_action_label(window);
+        let compact_footer = window.viewport_size().width < px(1120.);
+        let task_status = operations::task_status(self, None, compact_footer, cx);
         let footer_hint = drag_action
             .or(self
                 .session_save_failed
@@ -2368,8 +2479,19 @@ impl Render for Workspace {
             );
         let root = root
             .id("xfm-workspace")
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                if event.keystroke.key == "escape"
+                    && !w.has_active_dialog(cx)
+                    && this.close_queue(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .key_context(
-                if self.file_drag.is_some() || (cfg!(windows) && self.marquee.is_some()) {
+                if self.marks.brush.is_some()
+                    || self.file_drag.is_some()
+                    || (cfg!(windows) && self.marquee.is_some())
+                {
                     "Xfm XfmDraggingFile"
                 } else {
                     "Xfm"
@@ -2495,6 +2617,9 @@ impl Render for Workspace {
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenAbout, w, cx| this.open_about(w, cx)))
+            .on_action(cx.listener(|this, _: &FindTab, w, cx| this.find_tab(this.active, w, cx)))
+            .on_action(cx.listener(|this, _: &AdvancedSearch, w, cx| this.advanced_search(w, cx)))
+            .on_action(cx.listener(|this, _: &FeatureGuide, w, cx| this.feature_guide(w, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, w, cx| this.command_palette(w, cx)))
             .on_action(cx.listener(|this, _: &FileDetails, w, cx| {
                 this.show_inspector(crate::inspector::Tool::FileDetails, None, w, cx)
@@ -2530,11 +2655,7 @@ impl Render for Workspace {
                 this.close_tab(this.active, this.pane(this.active).current, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.sidebar_visible = !this.sidebar_visible;
-                this.restore_collection_placement(window, cx);
-                this.refresh_space(cx);
-                this.remember(window);
-                cx.notify();
+                this.toggle_sidebar_button(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewWorkspace, window, cx| {
                 this.new_workspace(window, cx);
@@ -2615,6 +2736,10 @@ impl Render for Workspace {
                 this.show_filter(this.search_target(), window, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseFilter, window, cx| {
+                if this.marks.brush.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 if this.pane(this.active).editing_address {
                     this.panes[this.active.index()].sync_address(window, cx);
                     this.pane(this.active).list_focus.focus(window);
@@ -2735,8 +2860,6 @@ impl Render for Workspace {
                 main.relative()
                     .children(Root::render_notification_layer(window, cx)),
             )
-            .children(self.queue_panel(window, cx))
-            .children(operations::progress(self, cx))
             .child(
                 div()
                     .flex()
@@ -2750,12 +2873,44 @@ impl Render for Workspace {
                     .border_color(p.border)
                     .text_color(p.muted)
                     .text_size(theme::SMALL_TEXT)
+                    .when(
+                        self.desktop.quick_tools.footer.sidebar != xfm_core::FooterStyle::Hidden,
+                        |d| {
+                            d.child(
+                                Button::new("footer-sidebar")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .selected(self.sidebar_visible)
+                                    .child(
+                                        crate::icons::icon(if self.sidebar_right() {
+                                            "sidebar-right"
+                                        } else {
+                                            "sidebar"
+                                        })
+                                        .size(px(16.)),
+                                    )
+                                    .when(
+                                        self.desktop.quick_tools.footer.sidebar
+                                            == xfm_core::FooterStyle::Labeled,
+                                        |d| d.child(xfm_core::tr("侧边栏")),
+                                    )
+                                    .tooltip(xfm_core::tr("显示 / 隐藏侧边栏"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.toggle_sidebar_button(w, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .children(self.privacy_footer(cx))
                     .children(self.update_notice(cx))
-                    .when(!self.desktop.view.hide_collection, |d| {
-                        d.child(self.collection_button(cx))
-                    })
-                    .child(div().flex_1().min_w_0())
+                    .when(
+                        !self.desktop.view.hide_collection
+                            && self.desktop.quick_tools.footer.collection
+                                != xfm_core::FooterStyle::Hidden,
+                        |d| d.child(self.collection_button(cx)),
+                    )
+                    .child(task_status.unwrap_or_else(|| div().flex_1().min_w_0()))
                     .children(self.pending_transfer(cx))
                     .children(self.history_button(cx))
                     .children(self.recent_file_errors(cx))
@@ -2772,10 +2927,29 @@ impl Render for Workspace {
                                 gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
                             })
                     }))
-                    .children(self.footer_notice(cx)),
+                    .children(self.footer_notice(None, cx))
+                    .when_some(self.marks.brush.clone(), |d, name| {
+                        d.child(
+                            Button::new("end-brush")
+                                .small()
+                                .label(format!("{}  {}  Esc", xfm_core::tr("连续标记"), name))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.marks.brush = None;
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .child(self.footer_buttons(cx)),
             )
+            .children(self.queue_panel(window, cx))
             .children(self.tab_drag_image(window))
             .children(self.file_drag_image(window, cx))
+            .children(
+                self.folder_picker
+                    .clone()
+                    .filter(|_| !self.privacy.active()),
+            )
+            .children(self.tab_finder.clone())
             .children(dialogs)
             .into_any_element()
     }

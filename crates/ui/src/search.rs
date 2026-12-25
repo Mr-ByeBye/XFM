@@ -3,7 +3,9 @@ use crate::{
     window::{PaneId, Workspace},
 };
 use gpui::{Context, UniformListScrollHandle, Window, prelude::*};
+mod advanced;
 mod content;
+mod instant;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -92,6 +94,8 @@ struct CompletedTree {
 
 #[derive(Default)]
 pub(crate) struct Search {
+    quick: Option<instant::Quick>,
+    criteria: Option<xfm_core::SearchCriteria>,
     pub scope: Scope,
     pub regex: bool,
     pub case_sensitive: bool,
@@ -108,6 +112,13 @@ pub(crate) struct Search {
     pub error: Option<String>,
 }
 impl Search {
+    pub(crate) fn active_tags(&self) -> &[String] {
+        self.criteria
+            .as_ref()
+            .filter(|_| !self.query.is_empty())
+            .map_or(&[], |criteria| &criteria.tags)
+    }
+
     pub(crate) fn filter_mode(&self, id: PaneId) -> (Scope, bool) {
         // 独立结果与顶部搜索栏共用范围, 内联 Ctrl+F 仍是当前目录快速筛选
         if id == PaneId::Results {
@@ -120,8 +131,11 @@ impl Search {
     pub fn started(&self) -> bool {
         self.original.is_some()
     }
+    pub(crate) fn instant_open(&self) -> bool {
+        self.quick.is_some()
+    }
     pub fn active(&self) -> bool {
-        !self.query.is_empty()
+        !self.query.is_empty() || self.quick.as_ref().is_some_and(|q| q.enabled())
     }
     pub fn recursive(&self) -> bool {
         self.active() && self.scope != Scope::List
@@ -196,6 +210,7 @@ impl DirectoryTab {
     }
     fn plain_tree(&self) -> bool {
         self.search.scope == Scope::Tree
+            && self.search.criteria.is_none()
             && !self.search.exact
             && !self.search.regex
             && !self.search.query.is_empty()
@@ -223,6 +238,18 @@ impl DirectoryTab {
             .then(|| dir.clone())
     }
 
+    fn search_sort(&self) -> Sort {
+        let mut sort = self.sort;
+        if let Some(c) = self
+            .search
+            .criteria
+            .as_ref()
+            .filter(|_| self.search.active())
+        {
+            sort.show_hidden = c.hidden;
+        }
+        sort
+    }
     fn search_request(&self, detached: bool, mode: SearchRun) -> Request {
         Request {
             tags: None,
@@ -237,7 +264,13 @@ impl DirectoryTab {
                 }
                 Scope::Tree => Source::Tree(self.path().to_owned()),
                 Scope::Local => Source::Local,
-                Scope::List if detached => Source::Folder(self.path().to_owned()),
+                Scope::List
+                    if detached
+                        || self.search.criteria.is_some()
+                            && self.search_sort().show_hidden != self.sort.show_hidden =>
+                {
+                    Source::Folder(self.path().to_owned())
+                }
                 Scope::List => Source::List(
                     self.normal_listing()
                         .map(|l| l.directory.clone())
@@ -246,7 +279,7 @@ impl DirectoryTab {
             },
             regex: self.search.regex,
             text: self.search.query.clone(),
-            hidden: self.sort.show_hidden,
+            hidden: self.search_sort().show_hidden,
         }
     }
     fn take_base(&mut self, request: &Request) -> Option<Arc<CompletedTree>> {
@@ -299,6 +332,7 @@ impl DirectoryTab {
         self.preview = None;
     }
     pub fn restore_listing(&mut self) {
+        self.search.criteria = None;
         self.search.cancel();
         if let Some(old) = self.search.original.take() {
             self.leave_photos();
@@ -309,8 +343,9 @@ impl DirectoryTab {
         self.search.error = None;
     }
 
-    fn reset_query(&mut self, id: PaneId) {
+    pub(crate) fn reset_query(&mut self, id: PaneId) {
         self.restore_listing();
+        self.search.quick = None;
         if id == PaneId::Results {
             // 结果页可反复关闭, 仅结束这次查询, 保留当前窗口搜索栏的选项
             self.search.query.clear();
@@ -515,6 +550,8 @@ impl Workspace {
             self.bind_result_root();
         }
         let tab = self.panes[id.index()].tab_mut();
+        tab.search.criteria = None;
+        tab.search.quick = None;
         value.clone_into(&mut tab.search.query);
         if value.is_empty() {
             tab.restore_listing();
@@ -561,6 +598,9 @@ impl Workspace {
             self.reveal_tools(window);
         }
         self.cancel_inline_rename(cx);
+        if self.pane(id).tab().search.quick.is_some() {
+            self.reset_search(id, window, cx);
+        }
         if scope == Scope::Local {
             self.shell_menu_feedback(xfm_core::tr("当前构建仅支持目录搜索"), cx);
             return;
@@ -569,6 +609,9 @@ impl Workspace {
         pane.reveal_search = self.toolbar_settings.hidden.contains("search-box");
         let s = &mut pane.tab_mut().search;
         let changed = s.scope != scope || s.regex != regex;
+        if changed {
+            s.criteria = None;
+        }
         s.scope = scope;
         s.regex = regex;
         pane.sync_filter(window, cx);
@@ -600,7 +643,7 @@ impl Workspace {
         let Some(list) = tab.search_listing() else {
             return;
         };
-        let sort = tab.sort;
+        let sort = tab.search_sort();
         if list.sort == sort || list.sort.show_hidden != sort.show_hidden {
             return;
         }
@@ -619,7 +662,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                if tab.sort == sort
+                if tab.search_sort() == sort
                     && tab.search.active()
                     && tab
                         .search_listing()
@@ -653,10 +696,19 @@ impl Workspace {
             return;
         }
         let key = tab.id;
-        let sort = tab.sort;
+        let sort = tab.search_sort();
+        let quick = tab.search.quick.as_ref().map(|q| q.rule.clone());
+        let criteria = tab.search.criteria.clone();
         let mut request = tab.search_request(id == PaneId::Results, mode);
-        if !request.exact && !request.regex && request.text.trim().starts_with("tag:") {
-            request.tags = Some(self.marks.tags());
+        if criteria.as_ref().map_or_else(
+            || !request.exact && !request.regex && request.text.trim().starts_with("tag:"),
+            |c| !c.tags.is_empty(),
+        ) {
+            request.tags = Some(if self.desktop.quick_tools.disable_tags {
+                Default::default()
+            } else {
+                self.marks.tags()
+            });
         }
         let mut base = tab.take_base(&request);
         let refining = base.is_some();
@@ -689,10 +741,13 @@ impl Workspace {
             // 普通快速筛选只建立可见索引, 避免克隆整个大目录的路径和元数据
             let advanced =
                 !request.regex && !request.exact && xfm_filesystem::search::special(&request.text);
-            let result = if advanced {
+            let result = if let (Some(rule), Source::List(dir)) = (&quick, &request.source) {
+                Ok(rule.matches(dir.clone(), sort).ranked(&pins))
+            } else if advanced || criteria.is_some() {
                 let hits = std::cell::RefCell::new(crate::tab::Hits::new());
-                xfm_filesystem::search::search_content(
+                xfm_filesystem::search::search_filtered(
                     platform.as_ref(),
+                    criteria.as_ref(),
                     request,
                     &cancel,
                     |rows| {
@@ -819,7 +874,7 @@ impl Workspace {
                     };
                     match result {
                         Ok(listing) => {
-                            let resort = listing.sort != tab.sort;
+                            let resort = listing.sort != tab.search_sort();
                             tab.install(listing, tab.listing.is_some());
                             // 排序发生在扫描期间时, 对后来的批次应用新顺序, 不取消扫描
                             if resort {

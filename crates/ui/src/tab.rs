@@ -12,6 +12,7 @@ pub(crate) type Hits = std::collections::HashMap<PathBuf, (String, String)>;
 pub struct Listing {
     pub directory: Directory,
     pub(crate) has_folders: bool,
+    pub(crate) max_size: u64,
     pub(crate) hits: Option<Arc<Hits>>,
     pub(crate) branches: Option<Arc<crate::tree::Branches>>,
     // 同一根目录在展开/折叠后行号可复用, 文件夹大小结果必须匹配整个列表快照.
@@ -40,6 +41,11 @@ impl Listing {
             .filtered_order(sort, &xfm_core::NameFilter::new(text))
             .into();
         Self {
+            max_size: order
+                .iter()
+                .filter_map(|&i| directory.entries[i].size)
+                .max()
+                .unwrap_or_default(),
             has_folders: order
                 .iter()
                 .any(|i| directory.entries[*i].kind == xfm_core::Kind::Directory),
@@ -336,6 +342,13 @@ impl DirectoryTab {
             })
     }
 
+    // 同目录刷新保留当前统计和选区详情, 新目录才显示加载提示
+    pub(crate) fn footer_loading(&self) -> bool {
+        self.navigation
+            .pending()
+            .is_some_and(|r| self.listing.is_none() || r.path != self.path())
+    }
+
     pub fn visible(&self) -> Option<&Listing> {
         self.preview
             .as_ref()
@@ -611,6 +624,18 @@ mod tests {
             tab.selection.single_path(),
             Some(Path::new("project/file.txt"))
         );
+    }
+
+    #[test]
+    fn footer_keeps_counts_while_refreshing_only_the_same_directory() {
+        let mut tab = listed_tab();
+        let req = tab.navigation.begin(xfm_core::Intent::Refresh).unwrap();
+        assert!(!tab.footer_loading());
+        tab.navigation.complete(req.id, true);
+        tab.navigation
+            .begin(xfm_core::Intent::Open("another".into()))
+            .unwrap();
+        assert!(tab.footer_loading());
     }
 
     #[test]

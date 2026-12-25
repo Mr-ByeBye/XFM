@@ -68,6 +68,11 @@ impl Workspace {
                             || (self.tools.visible && self.tools.collection()),
                     )
                     .child(icon("collection").size(px(16.)))
+                    .when(
+                        self.desktop.quick_tools.footer.collection
+                            == xfm_core::FooterStyle::Labeled,
+                        |b| b.child(xfm_core::tr("文件驿站")),
+                    )
                     .tooltip(xfm_core::i18n::render(
                         "文件驿站 {count} | 拖到这里加入, 点击显示或隐藏",
                         &[format!("{}", count)],

@@ -118,7 +118,10 @@ impl Workspace {
         if !available || !self.tools.visible || self.tools.terminal().is_none() {
             self.consoles.target.set(None);
         }
-        if !available || self.desktop.view.hide_collection {
+        if !available
+            || self.desktop.view.hide_collection
+            || self.desktop.quick_tools.footer.collection == xfm_core::FooterStyle::Hidden
+        {
             self.collection.button.set(None);
         }
         if !available
@@ -844,7 +847,8 @@ impl Workspace {
     }
 
     pub fn cancel_file_drag(&mut self, cx: &mut Context<Self>) {
-        if self.file_drag.take().is_some() {
+        let brush = self.marks.brush.take().is_some();
+        if self.file_drag.take().is_some() || brush {
             cx.notify();
         }
     }
@@ -858,6 +862,26 @@ impl Workspace {
         let Some(drag) = self.file_drag.take() else {
             return;
         };
+        if !drag.right
+            && drag.active.is_some()
+            && let Some(tag) = self.tag_at(cursor)
+        {
+            if self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)
+                && let Some(active) = drag.active
+            {
+                self.mark_paths(&active.into_paths(), &[tag], true, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if !drag.right
+            && let Some(active) = &drag.active
+            && self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)
+            && self.manual_reorder(drag.source.pane, cursor, &active.paths, window, cx)
+        {
+            cx.notify();
+            return;
+        }
         if drag.active.is_none()
             && let Some(alternate) = drag.preview_on_click
         {

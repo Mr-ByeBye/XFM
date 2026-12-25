@@ -70,6 +70,7 @@ impl ListAction {
 }
 
 // 行号是快照内部索引, 与显示顺序分开. 删除后同时重映射手动命名, 排除项和排序
+#[cfg(test)]
 fn remove(paths: &mut Vec<PathBuf>, selection: &mut BatchSelection, rows: &HashSet<usize>) {
     let mut map = vec![None; paths.len()];
     let mut next = 0;
@@ -166,20 +167,17 @@ impl Batch {
         if !self.editable(w, cx) || paths.is_empty() {
             return;
         }
-        let new = unique(&self.paths, paths);
+        let new = unique(&self.tree.roots, paths);
         if new.is_empty() {
             return;
         }
-        let start = self.paths.len();
         self.filter = Filter::All;
-        self.scroll.scroll_to_item(start, ScrollStrategy::Center);
-        self.selection.order.extend(start..start + new.len());
-        self.picks = Picks {
-            rows: (start..start + new.len()).collect(),
-            anchor: Some(start),
-        };
-        Arc::make_mut(&mut self.paths).extend(new);
-        self.location = location(&self.paths);
+        for path in &new {
+            self.tree.removed.retain(|p| !p.starts_with(path));
+        }
+        self.tree.roots.extend(new);
+        self.scroll
+            .scroll_to_item(self.visible.len(), ScrollStrategy::Center);
         self.list_focus.focus(w);
         self.capture(cx);
     }
@@ -199,17 +197,18 @@ impl Batch {
             }
             Clear | Remove => {
                 if cmd == Clear {
-                    self.paths = Arc::default();
-                    self.selection = BatchSelection::default();
+                    self.tree.roots.clear();
                 } else {
-                    if self.picks.rows.is_empty() {
+                    if self.picks.rows.is_empty() || self.snapshot.is_none() {
                         return;
                     }
-                    remove(
-                        Arc::make_mut(&mut self.paths),
-                        &mut self.selection,
-                        &self.picks.rows,
-                    );
+                    let removed = self.tree.indices(&self.selection, &self.picks.rows);
+                    for i in removed {
+                        self.tree.removed.insert(self.paths[i].clone());
+                    }
+                    self.tree
+                        .roots
+                        .retain(|path| !self.tree.removed.contains(path));
                 }
                 self.picks = Picks::default();
                 self.location = location(&self.paths);
@@ -220,17 +219,19 @@ impl Batch {
                 if rows.is_empty() {
                     return;
                 }
+                if self.snapshot.is_none() {
+                    return;
+                }
                 if cmd == Toggle {
-                    let include = rows.iter().any(|i| self.selection.excluded.contains(i));
-                    for i in rows {
-                        if include {
-                            self.selection.excluded.remove(i);
-                        } else {
-                            self.selection.excluded.insert(*i);
-                        }
-                    }
+                    let rows = self.tree.indices(&self.selection, rows);
+                    let include = rows.iter().any(|i| {
+                        !self.tree.nodes[*i].context && self.selection.excluded.contains(i)
+                    });
+                    self.set_checked(rows, include);
                 } else {
-                    move_rows(&mut self.selection.order, rows, cmd == Up);
+                    self.tree.arrange(&mut self.selection.order, |group| {
+                        move_rows(group, rows, cmd == Up)
+                    });
                 }
                 self.refilter();
                 self.schedule(cx);

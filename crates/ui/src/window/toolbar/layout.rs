@@ -168,6 +168,12 @@ impl Layout {
                 excess -= slot.width - compact;
                 slot.width = compact;
             }
+            // Mac 额外的置顶按钮可能让固定行在收完文字后仍放不下, 优先收紧间距
+            #[cfg(target_os = "macos")]
+            if excess > 0. && row.len() > 1 {
+                let shrink = (excess / (row.len() - 1) as f32).ceil();
+                self.gap = self.gap.min((gap - shrink).max(1.));
+            }
         }
     }
 
@@ -286,6 +292,9 @@ mod tests {
             order,
             show_columns: true,
             show_tree: true,
+            pinned_tools: ["sidebar", "command-palette", "file-tags"]
+                .map(String::from)
+                .into(),
             left_labels: true,
             right_labels: true,
             ..Default::default()
@@ -295,6 +304,13 @@ mod tests {
             opts.set_icon_size(size);
             let layout = Layout::new(&opts, true, false, false, 900., |_| 96.);
             assert_fits(&layout, 900.);
+            #[cfg(target_os = "macos")]
+            if size == 32 {
+                assert_eq!(layout.gap, 1.);
+                let wide = Layout::new(&opts, true, false, false, 1120., |_| 96.);
+                assert_eq!(wide.gap, 2.);
+                assert_fits(&wide, 1120.);
+            }
             let [first, second] = layout.rows();
             assert_eq!(first[0].item.id, "refresh");
             assert_eq!(second[0].item.id, "gap");
@@ -326,6 +342,9 @@ mod tests {
                     let opts = ToolbarSettings {
                         show_columns: true,
                         show_tree: true,
+                        pinned_tools: ["sidebar", "command-palette", "file-tags"]
+                            .map(String::from)
+                            .into(),
                         left_labels,
                         right_labels,
                         icon_size: Some(icon),

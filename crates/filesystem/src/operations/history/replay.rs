@@ -119,8 +119,14 @@ impl Undo {
         control: &TaskControl,
     ) -> std::result::Result<(), String> {
         let paths = pending.iter().map(|i| i.path.clone()).collect();
-        let snap =
-            Arc::new(BatchSnapshot::capture(ops, paths, control).map_err(|e| e.to_string())?);
+        let mut snapshot =
+            BatchSnapshot::capture(ops, paths, control).map_err(|e| e.to_string())?;
+        let sources: std::collections::HashSet<_> =
+            pending.iter().map(|i| i.path.as_path()).collect();
+        snapshot.recursive = pending
+            .iter()
+            .any(|i| i.path.ancestors().skip(1).any(|p| sources.contains(p)));
+        let snap = Arc::new(snapshot);
         let mut selection = BatchSelection::default();
         for (idx, i) in pending.iter().enumerate() {
             let name = i

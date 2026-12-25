@@ -12,6 +12,7 @@ impl Settings {
             Category::Visibility => self.sidebar_settings(p, cx),
             Category::Toolbar => div()
                 .child(self.section(Group::TabButtons, p, cx, || self.tab_buttons(main, p, cx)))
+                .child(self.section(Group::Footer, p, cx, || self.footer_settings(main, p, cx)))
                 .child(self.section(Group::Buttons, p, cx, || self.toolbar_editor(t, p, cx)))
                 .child(self.section(Group::Labels, p, cx, || {
                     div()
@@ -64,12 +65,70 @@ impl Settings {
                 div().child(self.section(Group::Results, p, cx, || self.result_settings(t, p, cx)))
             }
             Category::Operations => self.operations(p, cx, main),
+            Category::Headers => self.header_settings(),
             Category::Menu => self.menu(main, p, cx),
             Category::Integration => self.integration_controls(p, cx),
             Category::Keys => self.key_controls(p, cx),
             Category::Backup => self.backup_controls(p, cx),
             Category::About => self.about(p, cx),
         }
+    }
+    fn footer_settings(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
+        use xfm_core::FooterStyle::*;
+        let q = &main.desktop.quick_tools;
+        let footer = q.footer;
+        let mut rows = div();
+        for (i, (name, style, active)) in [
+            ("命令面板", footer.commands, true),
+            ("文件标签", footer.tags, !q.disable_tags),
+            (
+                "文件驿站",
+                footer.collection,
+                !main.desktop.view.hide_collection,
+            ),
+            ("功能指引", footer.guide, true),
+            ("侧边栏", footer.sidebar, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                rows = rows.child(divider(p));
+            }
+            if !active {
+                rows = rows.child(setting_row(
+                    tr(name),
+                    tr("可在侧边栏设置中启用"),
+                    p,
+                    div().text_color(p.muted).child(tr("已关闭")),
+                ));
+                continue;
+            }
+            let styles = [Hidden, Icon, Labeled];
+            rows = rows.child(setting_row(
+                tr(name),
+                "",
+                p,
+                RadioGroup::horizontal(("footer-style", i))
+                    .children([tr("隐藏"), tr("仅图标"), tr("图标和文字")])
+                    .selected_index(styles.iter().position(|v| *v == style))
+                    .on_click(cx.listener(move |this, index, w, cx| {
+                        let Some(&value) = styles.get(*index) else {
+                            return;
+                        };
+                        let mut next = footer;
+                        match i {
+                            0 => next.commands = value,
+                            1 => next.tags = value,
+                            2 => next.collection = value,
+                            3 => next.guide = value,
+                            _ => next.sidebar = value,
+                        }
+                        this.apply(Change::Footer(next), w, cx)
+                    })),
+            ));
+        }
+        rows
     }
     fn appearance(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
         let prefs = &main.desktop;
@@ -793,9 +852,6 @@ impl Settings {
                         ))
                         .child(divider(p))
                     })
-            }))
-            .child(self.section(Group::HeaderMenu, p, cx, || {
-                self.header_menu(&main.desktop.header_menu, p, cx)
             }))
             .map(|d| {
                 #[cfg(windows)]

@@ -99,6 +99,7 @@ mod tests {
 
     fn transfer(files: StagedFiles) -> Transfer {
         Transfer {
+            pane: PaneId::Left,
             id: 1,
             verify_copy: false,
             title: "upload".into(),

@@ -271,7 +271,8 @@ pub fn render(
         && workspace.windows_hide_menu
         && workspace.windows_title_path
         && workspace.windows_title_path_left;
-    let title = if !masked && workspace.windows_title_path {
+    let show_path = !masked && workspace.windows_title_path;
+    let title = if show_path {
         workspace.caption_path()
     } else {
         "XFM".into()
@@ -328,7 +329,11 @@ pub fn render(
                 .when(!path_left, |d| d.justify_center().px(theme::INSET))
                 .when(path_left, |d| d.justify_start().pr(theme::INSET))
                 .text_color(p.muted)
-                .text_size(theme::SMALL_TEXT)
+                .text_size(if show_path {
+                    theme::SMALL_TEXT + px(1.)
+                } else {
+                    theme::SMALL_TEXT
+                })
                 .child(div().min_w_0().truncate().child(title)),
         )
         .child(

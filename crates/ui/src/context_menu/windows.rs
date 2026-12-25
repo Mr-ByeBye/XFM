@@ -66,6 +66,7 @@ enum Action {
     Collect,
     Pin,
     Color,
+    Tags,
     Branch(u32),
     Shell(u32),
     Native,
@@ -687,6 +688,7 @@ impl Workspace {
             }
             Action::Collect => self.collect_paths(p.paths, w, cx),
             Action::Pin => self.toggle_pin(&p.paths, w, cx),
+            Action::Tags => self.edit_tags(std::sync::Arc::new(p.paths), w, cx),
             Action::Color => self.file_color(p.paths, w, cx),
             Action::Terminal(kind) => {
                 let dir = if p.hit.as_ref().is_some_and(|e| e.kind != Kind::Directory) {

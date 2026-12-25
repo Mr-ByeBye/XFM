@@ -1,10 +1,12 @@
 mod presets;
+mod range;
 use super::*;
 use crate::{icons::icon, theme::Palette};
 use gpui::{ClickEvent, FontWeight, Render, uniform_list};
 use gpui_component::{
     Selectable,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    scroll::{Scrollbar, ScrollbarShow},
     tooltip::Tooltip,
 };
 use std::ops::Range;
@@ -124,8 +126,54 @@ impl Batch {
         };
         match self.rule.mode {
             Mode::Numbered => {
-                form = form.child(pair(xfm_core::tr("名称"), Field::Base));
+                form = form.child(
+                    line()
+                        .child(
+                            pair(xfm_core::tr("名称"), Field::Base)
+                                .flex_1()
+                                .min_w_0()
+                                .flex_shrink(),
+                        )
+                        .child(self.check(
+                            xfm_core::tr("加上父目录名"),
+                            |r| &mut r.include_parent,
+                            cx,
+                        )),
+                );
+                let widths = [
+                    xfm_core::tr("括号编号"),
+                    xfm_core::tr("不补零"),
+                    xfm_core::tr("2 位 (01)"),
+                    xfm_core::tr("3 位 (001)"),
+                    xfm_core::tr("4 位 (0001)"),
+                    xfm_core::tr("5 位 (00001)"),
+                    xfm_core::tr("6 位 (000001)"),
+                ];
+                let width = self.rule.number_width as usize;
+                let weak = cx.weak_entity();
+                let digits = button(
+                    "numbered-width",
+                    widths.get(width).copied().unwrap_or(widths[0]),
+                )
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(
+                    gpui::Corner::TopLeft,
+                    move |menu, _, _| {
+                        widths.iter().enumerate().fold(menu, |menu, (i, &label)| {
+                            let weak = weak.clone();
+                            menu.item(PopupMenuItem::new(label).checked(width == i).on_click(
+                                move |_, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.rule.number_width = i as u8;
+                                        this.schedule(cx)
+                                    });
+                                },
+                            ))
+                        })
+                    },
+                );
                 opts = opts
+                    .child(digits)
                     .child(number(xfm_core::tr("起始"), Field::Start))
                     .child(number(xfm_core::tr("步长"), Field::Step));
             }
@@ -352,16 +400,17 @@ impl Batch {
             .px(theme::INSET)
             .child(
                 Checkbox::new("all")
-                    .checked(self.selection.excluded.is_empty())
+                    .checked(
+                        self.tree.eligible() > 0
+                            && self.selection.excluded.len()
+                                == self.paths.len() - self.tree.eligible(),
+                    )
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        if *checked {
-                            this.selection.excluded.clear()
-                        } else {
-                            this.selection.excluded = (0..this.paths.len()).collect()
-                        }
+                        this.set_checked(0..this.paths.len(), *checked);
                         this.schedule(cx)
                     })),
             )
+            .child(div().w(px(62.)).child(xfm_core::tr("序号")))
             .child(cell().child(xfm_core::tr("原文件名")))
             .child(cell().child(xfm_core::tr("新文件名")))
             .child(div().w(px(126.)).child(xfm_core::tr("状态")));
@@ -376,13 +425,13 @@ impl Batch {
                         let original = path.file_name()?.to_string_lossy().into_owned();
                         let row = this.plan.as_ref().and_then(|plan| plan.rows().get(i));
                         let excluded = this.selection.excluded.contains(&i);
-                        let name = if excluded {
+                        let mut name: String = if excluded {
                             "-".into()
                         } else {
                             row.map(|r| r.name.clone()).unwrap_or_default()
                         };
                         let owner = cx.weak_entity();
-                        let (color, status) = if excluded {
+                        let (mut color, status) = if excluded {
                             (p.muted, xfm_core::tr("已跳过"))
                         } else if let Some(r) = row {
                             if let Some(e) = &r.issue {
@@ -397,17 +446,96 @@ impl Batch {
                         } else {
                             (p.muted, "")
                         };
+                        let node = this.tree.nodes[i];
+                        let summary = this.tree.summary[i];
+                        let branch = summary.end > summary.start + 1;
+                        let folded =
+                            branch && this.filter == Filter::All && this.tree.folded.contains(&i);
+                        let mut status = status.to_owned();
+                        if node.context {
+                            status = xfm_core::tr("仅分组").into();
+                            name.clear();
+                        }
+                        let ordinal = if folded && summary.total > 1 {
+                            format!("{}-{}", summary.first, summary.first + summary.total - 1)
+                        } else if !node.context || (folded && summary.total > 0) {
+                            summary.first.to_string()
+                        } else {
+                            String::new()
+                        };
+                        if folded {
+                            if let (Some((a, b)), Some(plan)) = (summary.sample, &this.plan) {
+                                name = if a == b {
+                                    plan.rows()[a].name.clone()
+                                } else {
+                                    format!("{} ... {}", plan.rows()[a].name, plan.rows()[b].name)
+                                };
+                            }
+                            color = if summary.errors > 0 {
+                                p.error
+                            } else {
+                                p.accent
+                            };
+                            status = xfm_core::i18n::render(
+                                "修改 {} / 问题 {}",
+                                &[summary.changed.to_string(), summary.errors.to_string()],
+                            );
+                        }
                         let tooltip = format!("{}\n{}\n{}", path.display(), name, status);
                         let ghost = original.clone();
                         let old = cell()
-                            .when(excluded, |d| d.text_color(p.muted))
-                            .child(original);
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .when(node.depth > 0, |d| {
+                                d.child(div().flex_none().w(px(14. * node.depth.min(9) as f32)))
+                            })
+                            .when(excluded && !node.context, |d| d.text_color(p.muted))
+                            .when(branch, |d| {
+                                d.child(
+                                    div()
+                                        .id(("fold", i))
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| this.fold(i, cx)),
+                                        )
+                                        .child(
+                                            icon(if folded { "chevron" } else { "down" })
+                                                .monochrome(true)
+                                                .text_color(p.muted)
+                                                .size(px(14.)),
+                                        ),
+                                )
+                            })
+                            .when(!branch && this.tree.scope != BatchScope::Selected, |d| {
+                                d.child(div().w(px(14.)))
+                            })
+                            .child(
+                                icon(if node.folder { "folder" } else { "file" })
+                                    .size(px(15.))
+                                    .text_color(if node.folder {
+                                        gpui::rgb(0xe4a327).into()
+                                    } else {
+                                        p.muted
+                                    }),
+                            )
+                            .child(div().min_w_0().truncate().child(original))
+                            .when(branch, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child(format!("{}/{}", summary.checked, summary.total)),
+                                )
+                            });
                         let new = cell()
                             .id(("new", i))
                             .text_color(color)
                             .child(name)
                             .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                                if e.click_count() == 2 && !excluded {
+                                if e.click_count() == 2 && folded {
+                                    this.fold(i, cx)
+                                } else if e.click_count() == 2 && !excluded {
                                     this.prompt(Edit::Name(i), w, cx)
                                 }
                             }));
@@ -445,16 +573,27 @@ impl Batch {
                                         Tooltip::new(tooltip.clone()).build(w, cx)
                                     })
                                 })
-                                .child(Checkbox::new(("check", i)).checked(!excluded).on_click(
-                                    cx.listener(move |this, v: &bool, _, cx| {
-                                        if *v {
-                                            this.selection.excluded.remove(&i);
-                                        } else {
-                                            this.selection.excluded.insert(i);
-                                        }
-                                        this.schedule(cx)
-                                    }),
-                                ))
+                                .child(
+                                    Checkbox::new(("check", i))
+                                        .checked(
+                                            summary.total > 0 && summary.checked == summary.total,
+                                        )
+                                        .disabled(summary.total == 0)
+                                        .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                            let ids = this.selection.order
+                                                [summary.start..summary.end]
+                                                .to_vec();
+                                            this.set_checked(ids, *v);
+                                            this.schedule(cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(62.))
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(ordinal),
+                                )
                                 .child(old)
                                 .child(new)
                                 .child(
@@ -469,15 +608,16 @@ impl Batch {
                                     s.border_t_2().border_color(p.accent)
                                 })
                                 .on_drop(cx.listener(move |this, from: &usize, _, cx| {
-                                    let order = &mut this.selection.order;
-                                    if let (Some(a), Some(b)) = (
-                                        order.iter().position(|n| n == from),
-                                        order.iter().position(|n| *n == i),
-                                    ) {
-                                        let item = order.remove(a);
-                                        order.insert(b, item);
-                                        this.schedule(cx)
-                                    }
+                                    this.tree.arrange(&mut this.selection.order, |order| {
+                                        if let (Some(a), Some(b)) = (
+                                            order.iter().position(|n| n == from),
+                                            order.iter().position(|n| *n == i),
+                                        ) {
+                                            let item = order.remove(a);
+                                            order.insert(b, item);
+                                        }
+                                    });
+                                    this.schedule(cx)
                                 }))
                                 .context_menu(move |menu, w, cx| {
                                     let popup = cx.entity();
@@ -529,12 +669,16 @@ impl Batch {
             .child(
                 div()
                     .id("batch-items")
+                    .relative()
                     .track_focus(&self.list_focus)
                     .flex()
                     .flex_col()
                     .min_h_0()
                     .flex_1()
-                    .child(list),
+                    .child(list)
+                    .child(div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.scroll).scrollbar_show(ScrollbarShow::Always),
+                    )),
             )
     }
 }
@@ -597,10 +741,24 @@ impl Render for Batch {
                 )
                 .child(
                     div()
-                        .id("error-detail")
+                        .relative()
                         .flex_1()
-                        .overflow_y_scroll()
-                        .child(error.clone()),
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("error-detail")
+                                .size_full()
+                                .pr(px(12.))
+                                .track_scroll(&self.error_scroll)
+                                .overflow_y_scroll()
+                                .child(error.clone()),
+                        )
+                        .child(
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.error_scroll)
+                                    .scrollbar_show(ScrollbarShow::Always),
+                            ),
+                        ),
                 )
                 .child(
                     line()
@@ -621,7 +779,7 @@ impl Render for Batch {
                         ),
                 );
         }
-        let total = self.paths.len();
+        let total = self.tree.roots.len();
         let top = line()
             .h(px(36.))
             .px(theme::INSET)
@@ -633,7 +791,7 @@ impl Render for Batch {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(xfm_core::i18n::render(
-                        "已选 {total} 项",
+                        "已加入 {total} 项",
                         &[format!("{}", total)],
                     )),
             )
@@ -673,6 +831,7 @@ impl Render for Batch {
                     .flex_1()
                     .min_w_0()
                     .child(self.editor(p, cx))
+                    .child(self.range_bar(p, cx))
                     .child(self.preview(p, cx)),
             );
         let count = self.plan.as_ref().map_or(0, |p| p.count());
@@ -683,6 +842,7 @@ impl Render for Batch {
             } else if self.snapshot.is_none() {
                 xfm_core::tr("正在读取原项目").into()
             } else if self.rule.mode == Mode::Numbered
+                && !self.rule.include_parent
                 && self.field(Field::Base).read(cx).value().trim().is_empty()
             {
                 xfm_core::tr("输入名称, 按 Enter 执行编号").into()
@@ -690,15 +850,30 @@ impl Render for Batch {
                 xfm_core::tr("正在检查新名称").into()
             } else {
                 xfm_core::i18n::render(
-                    "勾选 {} 项  |  将修改 {count} 项  |  问题 {errors} 项",
+                    "勾选 {} | 修改 {count} | 问题 {errors}",
                     &[
-                        format!("{}", total - self.selection.excluded.len()),
+                        format!("{}", self.paths.len() - self.selection.excluded.len()),
                         format!("{}", count),
                         format!("{}", errors),
                     ],
                 )
             }
         });
+        let status = if self.snapshot.is_some() {
+            format!(
+                "{} | {status}",
+                xfm_core::i18n::render(
+                    "共 {} 项 ({} 文件, {} 文件夹)",
+                    &[
+                        self.tree.eligible().to_string(),
+                        self.tree.files.to_string(),
+                        self.tree.folders.to_string()
+                    ]
+                )
+            )
+        } else {
+            status
+        };
         let footer = line()
             .h(px(50.))
             .bg(p.chrome)
@@ -734,7 +909,7 @@ impl Render for Batch {
             )
             .child(
                 Button::new("apply")
-                    .label(xfm_core::tr("执行重命名"))
+                    .label(format!("{} ({count})", xfm_core::tr("执行重命名")))
                     .primary()
                     .disabled(count == 0 || errors > 0)
                     .on_click(cx.listener(|this, _, w, cx| this.execute(w, cx))),

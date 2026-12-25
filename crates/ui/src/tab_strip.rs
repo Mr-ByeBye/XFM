@@ -1,5 +1,37 @@
 use std::{cell::RefCell, rc::Rc};
 mod customize;
+mod finder;
+pub(crate) use finder::Finder;
+fn tab_symbol(tab: &DirectoryTab) -> &'static str {
+    let root = crate::tab::volume_root(tab.path());
+    if tab.locked_path.is_some() {
+        path_lock_icon(tab.locked)
+    } else if tab.split_pair.is_some() && !tab.locked {
+        "dual"
+    } else if tab.analysis.is_some() {
+        "disk"
+    } else if xfm_core::is_station(tab.path()) {
+        "collection"
+    } else if xfm_core::is_dashboard(tab.path()) {
+        "dashboard"
+    } else if xfm_core::is_network(tab.path()) && !tab.locked {
+        "database"
+    } else if xfm_core::is_bin(tab.path()) {
+        "trash"
+    } else if tab.computer() {
+        #[cfg(windows)]
+        let tablet = tab.device().is_some();
+        #[cfg(not(windows))]
+        let tablet = false;
+        if tablet { "tablet" } else { "desktop" }
+    } else if root {
+        "disk"
+    } else if tab.locked {
+        "lock"
+    } else {
+        "folder"
+    }
+}
 mod detach;
 pub(crate) mod groups;
 mod pair;
@@ -481,33 +513,7 @@ pub(crate) fn render(
         };
         let clouds = &workspace.browser.clouds;
         let root = crate::tab::volume_root(tab.path());
-        let symbol = if tab.locked_path.is_some() {
-            path_lock_icon(tab.locked)
-        } else if tab.split_pair.is_some() && !tab.locked {
-            "dual"
-        } else if tab.analysis.is_some() {
-            "disk"
-        } else if xfm_core::is_station(tab.path()) {
-            "collection"
-        } else if xfm_core::is_dashboard(tab.path()) {
-            "dashboard"
-        } else if xfm_core::is_network(tab.path()) && !tab.locked {
-            "database"
-        } else if xfm_core::is_bin(tab.path()) {
-            "trash"
-        } else if tab.computer() {
-            #[cfg(windows)]
-            let tablet = tab.device().is_some();
-            #[cfg(not(windows))]
-            let tablet = false;
-            if tablet { "tablet" } else { "desktop" }
-        } else if root {
-            "disk"
-        } else if tab.locked {
-            "lock"
-        } else {
-            "folder"
-        };
+        let symbol = tab_symbol(tab);
         let tip = tab.address();
         let tip = match &tab.locked_path {
             Some(path) => format!("{tip}\n{}: {}", xfm_core::tr("锁定路径"), path.display()),
@@ -793,41 +799,15 @@ pub(crate) fn render(
                 cx.notify();
             }
         }));
-    let more = strip_button("tab-list", "tab-list", 14., cx)
-        .xsmall()
-        .w(px(20.))
-        .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu, w, cx| {
-            let Some(entity) = switcher.upgrade() else {
-                return menu;
-            };
-            let main = entity.read(cx);
-            let pane = main.pane(id);
-            menu = menu.scrollable(true);
-            for (index, tab) in pane.tabs.iter().enumerate() {
-                let owner = switcher.clone();
-                let tab_id = tab.id;
-                menu = menu.item(
-                    PopupMenuItem::new(if tab.group.is_empty() {
-                        main.tab_title(tab)
-                    } else {
-                        format!("{} / {}", tab.group, main.tab_title(tab))
-                    })
-                    .checked(pane.current == index)
-                    .on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            if let Some(index) =
-                                this.pane(id).tabs.iter().position(|item| item.id == tab_id)
-                            {
-                                // 手动滚出当前页后, 重新选择同一项也应该能定位.
-                                this.tab_targets[id.index()].borrow_mut().active_tab = None;
-                                this.switch_tab(id, index, w, cx);
-                            }
-                        });
-                    }),
-                );
-            }
-            customize::groups(menu.separator(), id, None, &switcher, w, cx)
-        });
+    let more = div()
+        .child(
+            strip_button("tab-list", "tab-list", 14., cx)
+                .xsmall()
+                .w(px(20.))
+                .tooltip(xfm_core::tr("查找标签页"))
+                .on_click(cx.listener(move |this, _, w, cx| this.find_tab(id, w, cx))),
+        )
+        .context_menu(move |menu, w, cx| customize::groups(menu, id, None, &switcher, w, cx));
     div()
         .id(("tab-strip", id.index()))
         .relative()

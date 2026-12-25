@@ -343,7 +343,7 @@ impl Settings {
     pub(super) fn key_rows(&self, views_only: bool, p: Palette, cx: &Context<Self>) -> Div {
         let entries = shortcuts::catalog();
         let overrides = self.shortcuts(&entries, cx);
-        let (quick, station, summon) = self
+        let (quick, station, tags_disabled, summon) = self
             .owner
             .upgrade()
             .map(|o| {
@@ -352,13 +352,19 @@ impl Settings {
                 let summon = d.view.external.summon.clone();
                 #[cfg(not(windows))]
                 let summon = String::new();
-                (d.quick_preview, !d.view.hide_collection, summon)
+                (
+                    d.quick_preview,
+                    !d.view.hide_collection,
+                    d.quick_tools.disable_tags,
+                    summon,
+                )
             })
             .unwrap_or_default();
         let query = self.nav.key_query(cx);
         let rows = entries
             .into_iter()
             .enumerate()
+            .filter(|(_, spec)| !(tags_disabled && spec.id == "ManageFileTags"))
             .filter(|(_, spec)| !views_only || views::is_view(&spec.id))
             .filter(|(_, spec)| {
                 let value = spec.value(&overrides);

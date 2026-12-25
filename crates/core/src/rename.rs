@@ -41,6 +41,8 @@ pub struct Rule {
     pub start: u32,
     pub step: u32,
     pub prefix: String,
+    pub include_parent: bool,
+    pub number_width: u8,
     pub suffix: String,
     pub cut_start: u32,
     pub cut_end: u32,
@@ -62,6 +64,8 @@ impl Default for Rule {
             start: 1,
             step: 1,
             prefix: String::new(),
+            include_parent: false,
+            number_width: 0,
             suffix: String::new(),
             cut_start: 0,
             cut_end: 0,
@@ -255,7 +259,7 @@ impl Rule {
         let mut lines = vec![];
         match self.mode {
             Mode::Numbered => {
-                if self.prefix.trim().is_empty() {
+                if !self.include_parent && self.prefix.trim().is_empty() {
                     return Err(crate::tr("名称不能为空").into());
                 }
                 if self.prefix.len() > 4096 {
@@ -337,7 +341,24 @@ impl Generator<'_> {
         let mut name = String::new();
         match r.mode {
             // 快速编号的输入是文件名, 花括号和美元符号不参与模板或正则展开
-            Mode::Numbered => name = format!("{} ({})", r.prefix, r.number(index)),
+            Mode::Numbered => {
+                let parent = if r.include_parent {
+                    source.parent.ok_or(crate::tr("无法获取父目录名"))?
+                } else {
+                    ""
+                };
+                let sep = if !parent.is_empty() && !r.prefix.is_empty() {
+                    "_"
+                } else {
+                    ""
+                };
+                name = if r.number_width == 0 {
+                    format!("{parent}{sep}{} ({})", r.prefix, r.number(index))
+                } else {
+                    let width = usize::from(r.number_width.min(12));
+                    format!("{parent}{sep}{}_{:0width$}", r.prefix, r.number(index))
+                }
+            }
             Mode::Replace => {
                 if let Some(re) = &self.pattern {
                     let mut last = 0;
