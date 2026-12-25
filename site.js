@@ -54,6 +54,17 @@ function notes(r){
   const title=i?'<h3>'+esc(noteText(lines.shift()))+'</h3>':'';
   const items=lines.filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(noteText(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1'))).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`/g,'')+'</li>').join('');
   let shot=''
+  if(r.tag_name==='v2026122610'){
+   const image={
+    1:['columns',t('视频文件夹的列头与视图设置','Columns and views for video files')],
+    2:['tags',t('同时管理多个文件标签','Manage multiple file tags')],
+    4:['panes',t('双栏工作区和独立的文件统计','Dual panes with separate file counts')]
+   }[i]
+   if(image){
+    const path='art/xfm-2610-'+image[0]+'.png'
+    shot='<a class="release-shot" href="'+path+'" target="_blank" rel="noopener"><img loading="lazy" src="'+path+'" alt="'+esc(image[1])+'"></a>'
+   }
+  }
   if(r.tag_name==='v2026122315'){
    const k=en?['','network','clouds','home'][i]:['','network','','clouds','home'][i]
    if(k){
