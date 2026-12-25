@@ -76,6 +76,7 @@ impl Listing<'_> {
             .filter(|s| !folder && valid_etag(s))
             .map(str::to_owned);
         self.rows.push(Object {
+            rights: Default::default(),
             key: key.into(),
             name: name.into(),
             owner: self.owner.into(),
@@ -169,6 +170,7 @@ pub(super) fn bucket_page(
         }
         c.at_bucket(name).map_err(|_| invalid())?;
         rows.push(Object {
+            rights: Default::default(),
             name: name.into(),
             folder: true,
             size: 0,

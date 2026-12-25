@@ -783,6 +783,7 @@ fn cancellation_during_body_read_releases_the_partial_copy() {
     )
     .unwrap();
     let item = Object {
+        rights: Default::default(),
         name: "body.bin".into(),
         folder: false,
         size: 16 * 1024 * 1024,
@@ -852,6 +853,7 @@ fn b2_uses_exact_list_and_omits_unsupported_conditions() {
         client.b2 = true;
         client.upload(&src, "demo", &p, None).await?;
         let item = Object {
+            rights: Default::default(),
             owner: c.profile.id.clone(),
             folder: false,
             name: "demo".into(),
@@ -891,6 +893,7 @@ fn b2_changed_object_and_failed_listing_stop_before_mutation() {
         let mut client = transport::Client::new(&c)?;
         client.b2 = true;
         let item = Object {
+            rights: Default::default(),
             owner: c.profile.id.clone(),
             folder: false,
             name: "demo".into(),
@@ -1070,6 +1073,7 @@ fn changes_reject_stale_misplaced_cancelled_or_unsafe_items() {
 
 fn folder(c: &Connection) -> Object {
     Object {
+        rights: Default::default(),
         name: "src".into(),
         folder: true,
         key: "src/".into(),

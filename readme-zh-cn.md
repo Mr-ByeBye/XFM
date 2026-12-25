@@ -6,7 +6,7 @@
 
 [官方网站](https://mr-byebye.github.io/XFM/) · [在线体验](https://mr-byebye.github.io/XFM/#try) · [下载 XFM](https://github.com/Mr-ByeBye/XFM/releases) · [反馈问题](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122509 - 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122509) - 浏览 FTP 和 FTPS 目录, 在文件驿站查看缩略图, 用标签整理文件
+[**v2026122512 - 更新内容**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122512) - 通过 FTP 和 FTPS 上传和管理文件, 批量设置 FTP, FTPS 和 SFTP 文件权限
 
 ![XFM Home](docs/screenshots/xfm-2315-home.png)
 

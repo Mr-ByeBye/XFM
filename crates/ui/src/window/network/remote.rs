@@ -58,7 +58,7 @@ impl Workspace {
             "ftps://" => (
                 tr("连接 FTP / FTPS"),
                 "host[:port]/path",
-                tr("只读, 留空用户名可匿名访问, FTPS 验证服务器证书"),
+                tr("留空用户名可匿名访问, FTPS 验证服务器证书"),
                 tr("请核对 FTP 地址和加密方式, 用户名和密码请单独填写"),
             ),
             "https://" => (
@@ -256,7 +256,7 @@ impl Workspace {
                         })
                         .whitespace_normal()
                         .child(if plain && invalid.get().is_none() {
-                            tr("只读, 不记住明文 FTP 密码")
+                            tr("不记住明文 FTP 密码")
                         } else {
                             hint
                         }),
@@ -294,7 +294,15 @@ impl Workspace {
                     let user = name.read(cx).value();
                     let password = secret.read(cx).value().to_string();
                     let Some(loc) = (if ftp {
-                        Location::ftp(address, user.trim(), password, current)
+                        Location::ftp(
+                            address,
+                            user.trim(),
+                            password,
+                            FtpOptions {
+                                writable: true,
+                                ..current
+                            },
+                        )
                     } else {
                         Location::parse(address, user.trim(), password)
                     })

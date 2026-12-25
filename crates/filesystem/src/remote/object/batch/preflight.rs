@@ -227,6 +227,7 @@ mod tests {
         let mut sheet = Sheet::new().unwrap();
         for key in keys {
             let o = Object {
+                rights: Default::default(),
                 name: key.trim_end_matches('/').rsplit('/').next().unwrap().into(),
                 key: format!("root/{key}"),
                 etag: Some("\"test\"".into()),

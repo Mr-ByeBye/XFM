@@ -52,9 +52,9 @@ fn attrs(b: &mut &[u8]) -> io::Result<(Option<u64>, u32, Option<u32>)> {
             string(b)?;
         }
     }
-    Ok((bytes, mode & 0o170000, modified))
+    Ok((bytes, mode, modified))
 }
-fn names(mut b: &[u8], rows: &mut Vec<Entry>) -> io::Result<()> {
+fn names(mut b: &[u8], rows: &mut Vec<Entry>, strict: bool) -> io::Result<()> {
     let count = u32be(&mut b)? as usize;
     if count == 0 || rows.len() + count > MAX_ITEMS {
         return Err(invalid());
@@ -63,16 +63,23 @@ fn names(mut b: &[u8], rows: &mut Vec<Entry>) -> io::Result<()> {
         let name = string(&mut b)?;
         string(&mut b)?;
         let (bytes, mode, mtime) = attrs(&mut b)?;
-        let Ok(name) = std::str::from_utf8(name) else {
+        if matches!(name, b"." | b"..") || !matches!(mode & 0o170000, 0o040000 | 0o100000) {
             continue;
-        };
-        if component(name) && matches!(mode, 0o040000 | 0o100000) {
+        }
+        // 普通浏览可以略过无法表示的名字, 递归修改不能漏项后仍报告全部成功
+        if let Some(name) = std::str::from_utf8(name).ok().filter(|s| component(s)) {
             rows.push(Entry {
                 name: name.into(),
                 version: mtime.map(|v| format!("\"{v}-{}\"", bytes.unwrap_or(0))),
-                folder: mode == 0o040000,
+                folder: mode & 0o170000 == 0o040000,
+                rights: object::FileRights {
+                    mode: Some((mode & 0o7777) as u16),
+                    ftp: None,
+                },
                 bytes,
             });
+        } else if strict {
+            return Err(invalid());
         }
     }
     if !b.is_empty() {
@@ -120,6 +127,7 @@ impl<W: Write, R: Read> Channel<W, R> {
                 1 if op == 12 => return Ok(None),
                 2 => return Err(io::ErrorKind::NotFound.into()),
                 3 => return Err(io::ErrorKind::PermissionDenied.into()),
+                8 => return Err(io::ErrorKind::Unsupported.into()),
                 _ => return Err(invalid()),
             }
         }
@@ -150,12 +158,12 @@ impl<W: Write, R: Read> Channel<W, R> {
     fn size(&mut self, h: &[u8]) -> io::Result<u64> {
         let data = self.request(8, h, 105)?.ok_or_else(invalid)?;
         let (size, mode, _) = attrs(&mut data.as_slice())?;
-        if mode != 0o100000 {
+        if mode & 0o170000 != 0o100000 {
             return Err(invalid());
         }
         size.ok_or_else(invalid)
     }
-    fn files(&mut self, path: &[u8], p: &Progress) -> io::Result<Vec<Entry>> {
+    fn files(&mut self, path: &[u8], p: &Progress, strict: bool) -> io::Result<Vec<Entry>> {
         let h = self.open(path, true)?;
         let mut rows = Vec::new();
         let mut total = 0;
@@ -165,7 +173,7 @@ impl<W: Write, R: Read> Channel<W, R> {
             if total > LIMIT {
                 return Err(invalid());
             }
-            names(&data, &mut rows)?;
+            names(&data, &mut rows, strict)?;
             p.activity.fetch_add(1, Ordering::Relaxed);
             p.advance(total);
         }
@@ -244,7 +252,7 @@ pub(super) fn list(loc: &Location, p: &Progress) -> io::Result<Vec<Entry>> {
                 output,
                 serial: 0,
             }
-            .files(path.as_bytes(), p)
+            .files(path.as_bytes(), p, false)
         },
     )
 }
@@ -313,12 +321,23 @@ mod tests {
             output: stream.as_slice(),
             serial: 0,
         }
-        .files(b"/", &Default::default())
+        .files(b"/", &Default::default(), false)
         .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].folder);
         assert_eq!(rows[1].name, "合约.txt");
-        assert!(names(&list[0..12], &mut vec![]).is_err());
+        assert!(names(&list[0..12], &mut vec![], false).is_err());
+        let mut strict = vec![];
+        names(&list, &mut strict, true).unwrap();
+        assert_eq!(strict.len(), 2);
+        for bad in [b"\xff".as_slice(), b"a/b"] {
+            let mut packet = 1u32.to_be_bytes().to_vec();
+            packet.extend(field(bad));
+            packet.extend(field(b""));
+            packet.extend(meta(0o100644, 3));
+            assert!(names(&packet, &mut vec![], true).is_err());
+            assert!(names(&packet, &mut vec![], false).is_ok());
+        }
     }
     #[test]
     fn checks_handles_sizes_short_replies_and_order() {

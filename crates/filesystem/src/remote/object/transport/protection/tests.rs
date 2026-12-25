@@ -132,6 +132,7 @@ fn cleanup_keeps_source_for_changed_metadata_tags_or_unreadable_aws_acl() {
         )
         .unwrap();
         let item = |key: &str| Object {
+            rights: Default::default(),
             name: key.into(),
             key: key.into(),
             size: 0,

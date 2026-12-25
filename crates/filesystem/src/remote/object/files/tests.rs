@@ -22,14 +22,23 @@ fn ftp_saved_profiles_bind_tls_and_data_mode_without_persisting_login() {
     )
     .unwrap();
     assert_eq!(restored.profile(), profile);
+    assert!(!restored.is_read_only());
+    assert!(restored.access("").can_write());
+    assert_eq!(target(restored.profile()), target(profile));
     for option in [
+        FtpOptions {
+            writable: true,
+            ..Default::default()
+        },
         FtpOptions {
             security: FtpSecurity::Plain,
             active: false,
+            ..Default::default()
         },
         FtpOptions {
             security: FtpSecurity::ImplicitTls,
             active: false,
+            ..Default::default()
         },
         FtpOptions {
             active: true,
@@ -121,6 +130,7 @@ fn fixture(steps: Vec<(&'static str, u16, String)>) -> (Connection, thread::Join
 }
 fn folder(c: &Connection) -> Object {
     Object {
+        rights: Default::default(),
         name: "d".into(),
         folder: true,
         key: "d/".into(),
@@ -227,6 +237,35 @@ fn dav_upload_optional_head_and_safe_error_details() {
         plan.execute(&m).unwrap().unwrap().dav_failure().as_deref(),
         Some("WebDAV HEAD HTTP 200")
     );
+    w.join().unwrap();
+}
+
+#[test]
+fn dav_upload_surfaces_denial_without_a_test_write() {
+    let _lock = super::super::tests::FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (c, w) = fixture(vec![
+        ("PROPFIND /base/", 207, xml("")),
+        ("PUT /base/.xfm-", 403, String::new()),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("real.txt");
+    std::fs::write(&file, b"abc").unwrap();
+    let meter = Meter::default();
+    assert!(c.access("").can_write());
+    let plan = Plan::prepare(
+        c.clone(),
+        String::new(),
+        vec![Change::Upload(file.clone())],
+        None,
+        &meter,
+    )
+    .unwrap();
+    let failed = plan.execute(&meter).unwrap().unwrap();
+    assert_eq!(failed.first_error(), Some(io::ErrorKind::PermissionDenied));
+    assert_eq!(std::fs::read(file).unwrap(), b"abc");
+    assert!(c.access("another/").can_write());
     w.join().unwrap();
 }
 
@@ -389,26 +428,16 @@ fn dav_rejects_incomplete_listing_and_unexpected_members() {
 }
 
 #[test]
-fn dav_denied_probe_disables_writes_and_address_has_no_credentials() {
-    let _lock = super::super::tests::FIXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (c, w) = fixture(vec![("PUT /base/.xfm-check-", 403, String::new())]);
-    let result = c.check_permissions("").unwrap();
-    assert_eq!(result.access, Access::WriteDenied);
-    assert!(!c.access("child/").can_write());
-    assert!(!c.access("").can_delete());
-    assert!(
-        Plan::prepare(
-            c.clone(),
-            String::new(),
-            vec![Change::Folder("new".into())],
-            None,
-            &Meter::default()
-        )
-        .is_err()
-    );
-    w.join().unwrap();
+fn file_protocols_do_not_probe_writes_and_addresses_have_no_credentials() {
+    for url in ["https://localhost/dav/", "sftp://localhost/"] {
+        let c = Connection::files(Location::parse(url, "", String::new()).unwrap()).unwrap();
+        assert_eq!(
+            c.check_permissions("").err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(c.access("child/").can_write());
+        assert!(c.access("").can_delete());
+    }
     let c = Connection::files(
         Location::parse("https://localhost/dav/", "alice", "secret".into()).unwrap(),
     )
@@ -500,108 +529,92 @@ fn missing_or_weak_versions_do_not_authorize_destructive_file_changes() {
 }
 
 #[test]
-fn dav_probe_direct_read_and_conditional_cleanup() {
-    let _lock = super::super::tests::FIXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for code in [200, 201, 204] {
-        let (c, w) = fixture(vec![
-            ("PUT /base/d/a.txt", code, String::new()),
-            (
-                "GET /base/d/a.txt",
-                200,
-                "ETag: \"v1\"\r\n\n--body--\nabc".into(),
-            ),
-            ("DELETE /base/d/a.txt", 204, String::new()),
-        ]);
-        let mut remaining = None;
-        let mut issue = None;
-        let access = web::Dav::new(c.files.as_ref().unwrap())
-            .unwrap()
-            .probe(
-                "d/a.txt",
-                b"abc",
-                &Progress::default(),
-                &mut remaining,
-                &mut issue,
-            )
-            .unwrap();
-        assert_eq!(access, Access::Verified);
-        assert!(remaining.is_none());
-        w.join().unwrap();
-    }
-}
-
-#[test]
-fn dav_probe_keeps_unverifiable_or_changed_files() {
-    let _lock = super::super::tests::FIXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for (body, follow, expected) in [
-        ("xyz", None, ProbeIssue::Changed),
-        (
-            "abc",
-            Some(("PROPFIND /base/d/", 207, xml(SELF))),
-            ProbeIssue::NoVersion,
-        ),
-        (
-            "ETag: W/\"v1\"\r\n\n--body--\nabc",
-            Some(("PROPFIND /base/d/", 207, xml(SELF))),
-            ProbeIssue::NoVersion,
-        ),
-        (
-            "ETag: \"v1\"\r\n\n--body--\nabc",
-            Some(("DELETE /base/d/a.txt", 412, String::new())),
-            ProbeIssue::Cleanup,
-        ),
-    ] {
-        let mut steps = vec![
-            ("PUT /base/d/a.txt", 201, String::new()),
-            ("GET /base/d/a.txt", 200, body.into()),
-        ];
-        steps.extend(follow);
-        let (c, w) = fixture(steps);
-        let mut remaining = None;
-        let mut issue = None;
-        let result = web::Dav::new(c.files.as_ref().unwrap()).unwrap().probe(
-            "d/a.txt",
-            b"abc",
-            &Progress::default(),
-            &mut remaining,
-            &mut issue,
-        );
-        assert!(result.is_err());
-        assert_eq!(remaining.as_deref(), Some("d/a.txt"));
-        assert_eq!(issue, Some(expected));
-        w.join().unwrap();
-    }
-}
-
-#[test]
-fn dav_probe_fallback_rechecks_version_and_distinguishes_delete_denial() {
+fn dav_delete_denial_does_not_disable_other_directories() {
     let _lock = super::super::tests::FIXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (c, w) = fixture(vec![
-        ("PUT /base/d/a.txt", 201, String::new()),
-        ("GET /base/d/a.txt", 200, "abc".into()),
-        ("PROPFIND /base/d/", 207, xml(&format!("{SELF}{CHILD}"))),
-        ("GET /base/d/a.txt", 200, "abc".into()),
+        ("PROPFIND /base/d/", 207, xml(CHILD)),
         ("DELETE /base/d/a.txt", 403, String::new()),
+        ("MKCOL /base/other/new/", 201, String::new()),
     ]);
-    let mut remaining = None;
-    let result = web::Dav::new(c.files.as_ref().unwrap())
-        .unwrap()
-        .probe(
-            "d/a.txt",
-            b"abc",
-            &Progress::default(),
-            &mut remaining,
-            &mut None,
+    let p = Progress::default();
+    let row = c.list("d/", &p).unwrap().pop().unwrap();
+    c.with_files(&p, |s| {
+        let (key, version) = row.identity();
+        assert_eq!(
+            s.remove(key, version.unwrap(), &p).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        s.mkdir("other/new/", &p)
+    })
+    .unwrap();
+    assert!(c.access("other/").can_write());
+    w.join().unwrap();
+}
+
+#[test]
+fn dav_upload_refusal_keeps_existing_file_and_allows_retry() {
+    let _lock = super::super::tests::FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (c, w) = fixture(vec![
+        ("PUT /base/d/a.txt", 412, String::new()),
+        ("PUT /base/d/b.txt", 201, String::new()),
+        ("HEAD /base/d/b.txt", 405, "no-length".into()),
+        ("GET /base/d/b.txt", 200, "abc".into()),
+    ]);
+    let p = Progress::default();
+    c.with_files(&p, |s| {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abc")?;
+        use std::io::Seek;
+        file.rewind()?;
+        assert_eq!(
+            s.put(
+                Upload {
+                    temp: "d/a.txt",
+                    target: "d/final",
+                    replace: None
+                },
+                file.try_clone()?,
+                3,
+                &p
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        file.rewind()?;
+        s.put(
+            Upload {
+                temp: "d/b.txt",
+                target: "d/final",
+                replace: None,
+            },
+            file,
+            3,
+            &p,
         )
-        .unwrap();
-    assert_eq!(result, Access::DeleteDenied);
-    assert!(remaining.is_some());
+    })
+    .unwrap();
+    w.join().unwrap();
+}
+
+#[test]
+fn dav_rejects_delete_without_a_reliable_version_before_network_io() {
+    let (c, w) = fixture(vec![]);
+    let p = Progress::default();
+    c.with_files(&p, |s| {
+        for tag in ["", "W/\"v1\"", "*", "missing:1"] {
+            assert_eq!(
+                s.remove("d/a.txt", tag, &p).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     w.join().unwrap();
 }
 

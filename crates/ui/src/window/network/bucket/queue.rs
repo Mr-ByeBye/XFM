@@ -6,6 +6,13 @@ use object::{
 };
 use std::time::Instant;
 
+fn operation_failure(kind: Kind, e: &io::Error) -> &'static str {
+    if kind == Kind::Upload && e.kind() == io::ErrorKind::PermissionDenied {
+        tr("上传权限不足, 请检查目标目录的写入权限")
+    } else {
+        failure(e)
+    }
+}
 fn label(kind: Kind) -> &'static str {
     tr(match kind {
         Kind::Upload => "上传",
@@ -23,13 +30,23 @@ struct Download {
     items: Vec<Object>,
     directory: PathBuf,
 }
+#[derive(Clone, Copy)]
+pub(super) enum Activity {
+    Count,
+    Modes,
+    Transfer(Kind),
+    Managed {
+        label: &'static str,
+        size: u64,
+        confirmed: u64,
+    },
+}
 struct Active {
     connection: Connection,
     downloads: bool,
-    managed: Option<(u64, u64)>,
+    activity: Activity,
     meter: Meter,
     started: Instant,
-    caption: &'static str,
     _refresh: gpui::Task<()>,
 }
 #[derive(Default)]
@@ -224,7 +241,15 @@ impl Workspace {
         confirmed: u64,
         cx: &mut Context<Self>,
     ) -> Option<Progress> {
-        let meter = self.start_bucket(c, caption, Some((size, confirmed)), cx)?;
+        let meter = self.begin_bucket(
+            c,
+            Activity::Managed {
+                label: caption,
+                size,
+                confirmed,
+            },
+            cx,
+        )?;
         Some(meter.signal)
     }
 
@@ -240,20 +265,10 @@ impl Workspace {
             && !job.meter.signal.is_cancelled()
     }
 
-    fn begin_bucket(
+    pub(super) fn begin_bucket(
         &mut self,
         connection: &Connection,
-        caption: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Option<Meter> {
-        self.start_bucket(connection, caption, None, cx)
-    }
-
-    fn start_bucket(
-        &mut self,
-        connection: &Connection,
-        caption: &'static str,
-        managed: Option<(u64, u64)>,
+        activity: Activity,
         cx: &mut Context<Self>,
     ) -> Option<Meter> {
         let q = &mut self.browser.network.downloads;
@@ -264,7 +279,7 @@ impl Workspace {
             self.show_file_error(tr("请等待当前操作完成").into(), cx);
             return None;
         }
-        if managed.is_none() && q.retry.len() >= 32 {
+        if !matches!(activity, Activity::Managed { .. }) && q.retry.len() >= 32 {
             self.show_file_error(tr("请先处理未完成的任务").into(), cx);
             return None;
         }
@@ -280,9 +295,8 @@ impl Workspace {
         q.active = Some(Active {
             connection: connection.clone(),
             downloads: false,
-            managed,
+            activity,
             meter: meter.clone(),
-            caption,
             started: Instant::now(),
             _refresh: repaint,
         });
@@ -309,6 +323,10 @@ impl Workspace {
                         tr("以下路径的已知权限不足, 未执行整批操作"),
                         blocked.join(", ")
                     )
+                } else if e.kind() == io::ErrorKind::DirectoryNotEmpty
+                    && job.connection.profile().ftp.is_some()
+                {
+                    tr("FTP 只能删除空文件夹, 请先检查目录内容").into()
                 } else if e.kind() == io::ErrorKind::AlreadyExists && e.get_ref().is_some() {
                     e.to_string()
                 } else {
@@ -348,7 +366,7 @@ impl Workspace {
                 let Some(window) = ws.browser.network.downloads.window else {
                     return;
                 };
-                let Some(m) = ws.begin_bucket(&c, tr("正在统计"), cx) else {
+                let Some(m) = ws.begin_bucket(&c, Activity::Count, cx) else {
                     return;
                 };
                 let task = cx
@@ -387,7 +405,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(m) = self.begin_bucket(&c, tr("正在统计"), cx) else {
+        let Some(m) = self.begin_bucket(&c, Activity::Count, cx) else {
             return;
         };
         if let Some(a) = &mut self.browser.network.downloads.active {
@@ -453,7 +471,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(m) = self.begin_bucket(&c, tr("正在统计"), cx) else {
+        let Some(m) = self.begin_bucket(&c, Activity::Count, cx) else {
             return;
         };
         let task = cx.background_spawn(async move {
@@ -493,14 +511,43 @@ impl Workspace {
         })
         .detach()
     }
+    pub(super) fn refresh_remote_changes(
+        &mut self,
+        profile: &str,
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_matching_buckets(
+            |panel| panel.connection.profile().id == profile && panel.prefix.starts_with(prefix),
+            cx,
+        );
+    }
+
+    pub(super) fn refresh_matching_buckets(
+        &mut self,
+        matches: impl Fn(&Panel) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        for id in [PaneId::Left, PaneId::Right] {
+            for tab in &mut self.panes[id.index()].tabs {
+                if let Some(panel) = tab.network.bucket.as_mut()
+                    && matches(panel)
+                {
+                    panel.dirty = true;
+                }
+            }
+            self.refresh_dirty_bucket(id, cx);
+        }
+    }
     fn execute_plan(&mut self, plan: Plan, cx: &mut Context<Self>) {
         let op = plan.kind();
-        let Some(m) = self.begin_bucket(plan.connection(), label(op), cx) else {
+        let Some(m) = self.begin_bucket(plan.connection(), Activity::Transfer(op), cx) else {
             return;
         };
         if let Some(a) = &mut self.browser.network.downloads.active {
             a.downloads = op == Kind::Download;
         }
+        let ftp_upload = plan.is_ftp_upload();
         let count = plan.count();
         let profile = plan.connection().profile().id.clone();
         let prefix = plan.prefix().to_string();
@@ -513,17 +560,7 @@ impl Workspace {
             let _ = weak.update(cx, |ws, cx| {
                 ws.browser.network.downloads.active = None;
                 if op != Kind::Download {
-                    for id in [PaneId::Left, PaneId::Right] {
-                        for tab in &mut ws.panes[id.index()].tabs {
-                            if let Some(panel) = tab.network.bucket.as_mut()
-                                && panel.connection.profile().id == profile
-                                && panel.prefix.starts_with(&prefix)
-                            {
-                                panel.dirty = true;
-                            }
-                        }
-                        ws.refresh_dirty_bucket(id, cx);
-                    }
+                    ws.refresh_remote_changes(&profile, &prefix, cx)
                 }
                 if let Err(e) = &result
                     && let Some(state) = e
@@ -543,6 +580,17 @@ impl Workspace {
                     return;
                 }
                 match result {
+                    Ok(None) if ftp_upload && stats.0 < count => ws.show_file_message(
+                        format!(
+                            "{} | {} {}, {} {}",
+                            label(op),
+                            tr("已完成"),
+                            stats.2,
+                            tr("已跳过"),
+                            count - stats.0
+                        ),
+                        cx,
+                    ),
                     Ok(None) => ws
                         .show_file_message(format!("{} | {} {count}", label(op), tr("已完成")), cx),
                     Ok(Some(failed)) => {
@@ -555,13 +603,24 @@ impl Workspace {
                                 .dav_failure()
                                 .map(|d| format!("{d} | "))
                                 .unwrap_or_default(),
-                            failure(&failed.first_error().unwrap_or(io::ErrorKind::Other).into()),
+                            operation_failure(
+                                op,
+                                &failed.first_error().unwrap_or(io::ErrorKind::Other).into()
+                            ),
                             tr("失败清单"),
                             failed.sample().first().cloned().unwrap_or_default()
                         );
                         if failed.connection().connected() {
                             ws.browser.network.downloads.retry.push_back(failed);
                         }
+                        let msg = if ftp_upload {
+                            format!(
+                                "{msg} | {}",
+                                tr("请核对远端文件, 可能留下 xfm-*.part 临时文件")
+                            )
+                        } else {
+                            msg
+                        };
                         ws.show_file_error(msg, cx)
                     }
                     Err(e) => ws.show_file_error(
@@ -574,8 +633,12 @@ impl Workspace {
                             object::dav_failure(&e)
                                 .map(|d| format!("{d} | "))
                                 .unwrap_or_default(),
-                            failure(&e),
-                            tr("请刷新核对远端结果, 重命名中断可能保留两个副本")
+                            operation_failure(op, &e),
+                            tr(if ftp_upload {
+                                "请核对远端文件, 可能留下 xfm-*.part 临时文件"
+                            } else {
+                                "请刷新核对远端结果, 重命名中断可能保留两个副本"
+                            })
                         ),
                         cx,
                     ),
@@ -604,7 +667,13 @@ impl Workspace {
         let kind = plan.kind();
         let remove = matches!(kind, Kind::Delete | Kind::Cleanup);
         let caption = label(kind);
+        let ftp = plan.connection().profile().ftp.is_some();
+        let conflicts = plan.ftp_conflicts().count();
+        let replaceable = plan.ftp_conflicts().filter(|(_, allowed)| *allowed).count();
+        let choice = std::rc::Rc::new(std::cell::Cell::new(false));
         let prompt = tr(match kind {
+            Kind::Upload if ftp => "仅上传清单中的项目, 保留本地文件",
+            Kind::Delete if ftp => "将永久删除清单中的远端文件和空文件夹, 不经过回收站",
             Kind::Delete | Kind::Cleanup => {
                 "将直接删除清单中的远端对象, 不经过回收站, 可能无法恢复"
             }
@@ -643,7 +712,9 @@ impl Workspace {
         if kind == Kind::Upload {
             prompt.push_str(&format!(
                 "\n{}",
-                tr(if plan.connection().is_files() {
+                tr(if ftp {
+                    "中断可能留下 xfm-*.part 临时文件, FTP 无法排除并发修改风险"
+                } else if plan.connection().is_files() {
                     "遇到冲突停止, 中断可能留下 .xfm-*.part 临时文件"
                 } else {
                     "大文件中断后可重选原文件续传, 未完成分片由桶的生命周期规则管理"
@@ -651,14 +722,7 @@ impl Workspace {
             ));
         }
         let dest = plan.directory().map_or_else(
-            || {
-                format!(
-                    "{}/{}  |  {}",
-                    plan.connection().profile().bucket,
-                    plan.prefix(),
-                    plan.connection().profile().endpoint
-                )
-            },
+            || operation_target(plan.connection(), plan.prefix()),
             |d| d.display().to_string(),
         );
         let count = plan.count();
@@ -702,6 +766,22 @@ impl Workspace {
                     .map(|s| format!("[{}] {s}", tr("跳过"))),
             );
         }
+        if conflicts > 0 {
+            prompt.push_str(&format!(
+                "\n{} {conflicts}  |  {} {replaceable}",
+                tr("同名项目"),
+                tr("可覆盖文件")
+            ));
+            if replaceable < conflicts {
+                prompt.push_str(&format!("\n{}", tr("其他同名项将跳过, 同名文件夹不合并")));
+            }
+            for (key, can) in plan.ftp_conflicts().take(64) {
+                preview.push(format!(
+                    "[{}] {key}",
+                    tr(if can { "同名文件" } else { "仅跳过" })
+                ));
+            }
+        }
         preview.extend_from_slice(plan.sample());
         let holder = std::rc::Rc::new(std::cell::RefCell::new(Some(plan)));
         let owner = cx.weak_entity();
@@ -720,11 +800,16 @@ impl Workspace {
                 rows = rows.child(div().flex_none().whitespace_normal().child(key.clone()))
             }
             let dest = dest.clone();
+            let overwrite = choice.get();
+            let allow = choice.clone();
             let buttons = DialogButtonProps::default()
-                .ok_text(format!(
-                    "{} ({count})",
-                    if retry { tr("重试") } else { caption }
-                ))
+                .ok_text(if overwrite {
+                    format!("{} ({replaceable})", tr("覆盖同名文件"))
+                } else if conflicts > 0 {
+                    tr("跳过同名项并继续").into()
+                } else {
+                    format!("{} ({count})", if retry { tr("重试") } else { caption })
+                })
                 .cancel_text(tr("取消"));
             let weak = owner.clone();
             let weak2 = owner.clone();
@@ -735,11 +820,12 @@ impl Workspace {
                 w,
                 caption,
                 598.,
-                424. + (prompt.lines().count() - 1) as f32 * 24.,
+                424. + if replaceable > 0 { 36. } else { 0. }
+                    + (prompt.lines().count() - 1) as f32 * 24.,
             )
             .confirm()
             .keyboard(false)
-            .button_props(if remove {
+            .button_props(if remove || overwrite {
                 buttons.ok_variant(gpui_component::button::ButtonVariant::Danger)
             } else {
                 buttons
@@ -764,6 +850,18 @@ impl Workspace {
                             .whitespace_normal()
                             .child(prompt.clone()),
                     )
+                    .when(replaceable > 0, |d| {
+                        let option = choice.clone();
+                        d.child(
+                            gpui_component::radio::RadioGroup::horizontal("ftp-conflicts")
+                                .children([tr("跳过同名项"), tr("覆盖同名文件")])
+                                .selected_index(Some(usize::from(overwrite)))
+                                .on_click(move |index, w, _| {
+                                    option.set(*index == 1);
+                                    w.refresh()
+                                }),
+                        )
+                    })
                     .child(rows),
             )
             .on_cancel(move |_, _, cx| {
@@ -785,6 +883,9 @@ impl Workspace {
                 let _ = weak.update(cx, |ws, cx| {
                     if let Some(mut plan) = plan.borrow_mut().take() {
                         if plan.connection().connected() {
+                            if conflicts > 0 {
+                                plan.choose_ftp_overwrite(allow.get())
+                            }
                             if risk {
                                 plan.confirm_unversioned_folders();
                             }
@@ -800,6 +901,28 @@ impl Workspace {
     }
     // 已经发布的目录不视为本次任务拥有, 重试仅检查未完成项并重新选择目标.
     fn retry_plan(&mut self, mut plan: Plan, w: &mut Window, cx: &mut Context<Self>) {
+        if plan.is_ftp_upload() {
+            let Some(meter) = self.begin_bucket(plan.connection(), Activity::Count, cx) else {
+                if plan.connection().connected() {
+                    self.browser.network.downloads.retry.push_front(plan);
+                }
+                return;
+            };
+            // 重试只处理未完成项, 总是向服务器重新查询冲突, 不复用上次的覆盖授权
+            let task = cx.background_spawn(async move {
+                let r = plan.scan_ftp_conflicts(&meter.signal);
+                (plan, r)
+            });
+            cx.spawn_in(w, async move |weak, cx| {
+                let (plan, result) = task.await;
+                let _ = weak.update_in(cx, |ws, w, cx| {
+                    let active = ws.finish_upload_action(cx);
+                    ws.review_retry(plan, active.then_some(result), w, cx);
+                });
+            })
+            .detach();
+            return;
+        }
         if !plan.retry_directory() {
             return self.confirm_plan(plan, true, w, cx);
         }
@@ -829,21 +952,36 @@ impl Workspace {
                 (plan, None)
             };
             let _ = weak.update_in(cx, |ws, w, cx| {
-                if !plan.connection().connected() {
-                    return;
-                }
-                if let Some(Ok(())) = result {
-                    ws.confirm_plan(plan, true, w, cx)
-                } else {
-                    ws.browser.network.downloads.retry.push_front(plan);
-                    if let Some(Err(e)) = result {
-                        ws.show_file_error(failure(&e).into(), cx);
-                    }
-                    cx.notify();
-                }
+                ws.review_retry(plan, result, w, cx);
             });
         })
         .detach()
+    }
+
+    fn review_retry(
+        &mut self,
+        plan: Plan,
+        result: Option<io::Result<()>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !plan.connection().connected() || self.browser.network.downloads.closing {
+            return;
+        }
+        if let Some(Ok(())) = result
+            && !self.privacy.active()
+            && !w.has_active_dialog(cx)
+        {
+            self.confirm_plan(plan, true, w, cx)
+        } else {
+            self.browser.network.downloads.retry.push_front(plan);
+            if let Some(Err(e)) = result
+                && !self.privacy.active()
+            {
+                self.show_file_error(failure(&e).into(), cx);
+            }
+            cx.notify();
+        }
     }
     fn export_failures(&mut self, cx: &mut Context<Self>) {
         if self.privacy.active() {
@@ -954,7 +1092,10 @@ impl Workspace {
         };
         let (count, size, done, bytes, cleanup) = job.meter.stats();
         let secs = job.started.elapsed().as_secs_f64().max(0.1);
-        let (size, bytes, sent) = if let Some((size, confirmed)) = job.managed {
+        let (size, bytes, sent) = if let Activity::Managed {
+            size, confirmed, ..
+        } = job.activity
+        {
             let at = job.meter.signal.bytes().max(confirmed);
             (size, at, at.saturating_sub(confirmed))
         } else {
@@ -964,10 +1105,17 @@ impl Workspace {
         let name = if cleanup {
             label(Kind::Cleanup)
         } else {
-            job.caption
+            match job.activity {
+                Activity::Modes => tr("设置权限"),
+                Activity::Count => tr("正在统计"),
+                Activity::Transfer(op) => label(op),
+                Activity::Managed { label, .. } => label,
+            }
         };
         let size_text = xfm_core::format_size(size);
-        let mut text = if job.managed.is_some() {
+        let mut text = if matches!(job.activity, Activity::Modes) {
+            format!("{name}  {done}/{count}")
+        } else if matches!(job.activity, Activity::Managed { .. }) {
             if size == 0 {
                 name.to_owned()
             } else {
@@ -978,7 +1126,7 @@ impl Workspace {
                 };
                 format!("{status}  {} / {size_text}", xfm_core::format_size(bytes))
             }
-        } else if name == tr("正在统计") {
+        } else if matches!(job.activity, Activity::Count) {
             format!("{name}  {count}  |  {size_text}")
         } else {
             format!("{name}  {done}/{count}  |  {size_text}")

@@ -2,11 +2,17 @@
 use super::*;
 
 pub(super) fn command(protocols: &str) -> io::Result<Command> {
+    let mut cmd = base(protocols)?;
+    cmd.args(["--config", "-"]);
+    Ok(cmd)
+}
+
+pub(super) fn base(protocols: &str) -> io::Result<Command> {
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("/usr/bin/curl");
     #[cfg(windows)]
     let mut cmd = Command::new(system()?.join("curl.exe"));
-    // 禁用用户启动配置,URL 通配和重定向. 凭据只通过匿名 stdin, 绝不出现在进程参数或 URL
+    // 禁用用户启动配置, URL 通配和重定向. 登录信息不能出现在进程参数或 URL
     cmd.env_remove("SSLKEYLOGFILE").args([
         "-q",
         "--globoff",
@@ -17,8 +23,6 @@ pub(super) fn command(protocols: &str) -> io::Result<Command> {
         "--connect-timeout",
         "10",
         "--no-location",
-        "--config",
-        "-",
         "--write-out",
         "%{response_code}",
     ]);

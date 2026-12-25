@@ -255,6 +255,7 @@ pub struct Location {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
+    rights: object::FileRights,
     pub name: String,
     pub folder: bool,
     pub bytes: Option<u64>,
@@ -479,6 +480,7 @@ mod tests {
         for root in ["https://example.org/目录/", "sftp://example.org/"] {
             let base = Location::parse(root, "test", String::new()).unwrap();
             let mut entry = Entry {
+                rights: Default::default(),
                 name: "test #% 中文".into(),
                 folder: true,
                 version: None,

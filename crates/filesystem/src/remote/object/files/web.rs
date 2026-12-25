@@ -134,93 +134,6 @@ impl<'a> Dav<'a> {
             tokio::select! {r=work=>r,r=stop=>r}
         })
     }
-}
-impl Dav<'_> {
-    pub(in crate::remote::object) fn probe(
-        &mut self,
-        key: &str,
-        data: &[u8],
-        p: &Progress,
-        remaining: &mut Option<String>,
-        issue: &mut Option<ProbeIssue>,
-    ) -> io::Result<Access> {
-        let put = self
-            .request("PUT", key)?
-            .header("If-None-Match", "*")
-            .body(data.to_vec());
-        *remaining = Some(key.to_owned());
-        *issue = Some(ProbeIssue::Write);
-        let response = match self.send(put, &[201, 204, 200], p, |_| Ok(())) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                *remaining = None;
-                return Ok(Access::WriteDenied);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                *remaining = None;
-                return Err(e);
-            }
-            other => other?,
-        };
-        let etag = |r: &Response| {
-            r.headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|h| h.to_str().ok())
-                .and_then(version)
-        };
-        let written = etag(&response);
-        *issue = Some(ProbeIssue::ReadBack);
-        // 部分服务器没有 HEAD, 或列表暂时看不到点文件. 直接核对独立随机内容.
-        let get = conditional(
-            self.request("GET", key)?
-                .header("Cache-Control", "no-cache"),
-            written.as_deref().unwrap_or_default(),
-        );
-        let mut offset = 0;
-        let read = self.send(get, &[200], p, |chunk| {
-            if !data[offset..].starts_with(chunk) {
-                *issue = Some(ProbeIssue::Changed);
-                return Err(invalid());
-            }
-            offset += chunk.len();
-            Ok(())
-        })?;
-        let observed = etag(&read);
-        if offset != data.len() || matches!((&written,&observed),(Some(a),Some(b)) if a!=b) {
-            *issue = Some(ProbeIssue::Changed);
-            return Err(invalid());
-        }
-        let tag = if let Some(t) = observed.or(written) {
-            t
-        } else {
-            // 只有 PROPFIND 返回版本时, 重新条件回读, 避免清理被替换的文件.
-            *issue = Some(ProbeIssue::NoVersion);
-            let (base, name) = key.split_at(key.rfind('/').map_or(0, |i| i + 1));
-            let tag = self
-                .list(base, p)?
-                .into_iter()
-                .find(|e| !e.folder && e.name == name)
-                .and_then(|e| e.version.as_deref().and_then(version))
-                .ok_or_else(invalid)?;
-            *issue = Some(ProbeIssue::ReadBack);
-            let mut check = Vec::new();
-            self.get(key, &tag, data.len() as u64, &mut check, p)?;
-            if check != data {
-                *issue = Some(ProbeIssue::Changed);
-                return Err(invalid());
-            }
-            tag
-        };
-        *issue = Some(ProbeIssue::Cleanup);
-        match self.remove(key, &tag, p) {
-            Ok(()) => {
-                *remaining = None;
-                Ok(Access::Verified)
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(Access::DeleteDenied),
-            Err(e) => Err(e),
-        }
-    }
-
     fn properties(&self, key: &str, p: &Progress) -> io::Result<String> {
         let req=self.request("PROPFIND",key)?.header("Depth","1").header("Content-Type","application/xml; charset=utf-8")
  .body(r#"<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/></prop></propfind>"#);
@@ -315,7 +228,8 @@ impl Session for Dav<'_> {
         )?;
         Ok(())
     }
-    fn put(&mut self, key: &str, file: File, size: u64, p: &Progress) -> io::Result<()> {
+    fn put(&mut self, upload: Upload<'_>, file: File, size: u64, p: &Progress) -> io::Result<()> {
+        let key = upload.temp;
         let small = size <= 65536;
         let body = if small {
             use std::io::Read;

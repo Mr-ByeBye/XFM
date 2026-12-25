@@ -6,7 +6,7 @@ A file manager I built in my spare time for Windows x64 and Apple silicon Macs. 
 
 [Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
 
-[**v2026122509 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122509) - Browse FTP and FTPS folders, identify images in the file tray and organize files with tags
+[**v2026122512 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122512) - Upload over FTP and FTPS and edit permissions over FTP, FTPS and SFTP
 
 ![XFM Home](docs/screenshots/xfm-2315-home.png)
 

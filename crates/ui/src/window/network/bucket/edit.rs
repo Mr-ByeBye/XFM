@@ -125,11 +125,14 @@ impl Workspace {
             !self.privacy.active()
                 && b.ready()
                 && match command {
-                    FileCommand::Create(true) => access.can_write(),
+                    FileCommand::Create(true) => access.can_create(),
                     FileCommand::Paste => access.can_write(),
                     FileCommand::Copy => b.actionable_selection(),
-                    FileCommand::Delete(_) | FileCommand::Rename | FileCommand::BatchRename => {
-                        access.can_delete() && b.actionable_selection()
+                    FileCommand::Delete(_) => {
+                        access.can_delete() && b.actionable_with(|o| o.rights.deletable())
+                    }
+                    FileCommand::Rename | FileCommand::BatchRename => {
+                        access.can_delete() && b.actionable_with(|o| o.rights.renamable())
                     }
                     _ => false,
                 },
@@ -251,9 +254,17 @@ impl Workspace {
             return;
         }
         let tab = self.pane(id).tab();
-        let Some(b) = tab.network.bucket.as_ref().filter(|b| b.writable()) else {
+        let Some(b) = tab.network.bucket.as_ref().filter(|b| b.ready()) else {
             return;
         };
+        let access = b.connection.access(&b.prefix);
+        if !match &edit {
+            Edit::Rename(_) => access.can_delete(),
+            Edit::Folder | Edit::Folders => access.can_create(),
+            Edit::Add(_) => access.can_write(),
+        } {
+            return;
+        }
         let prefix = b.prefix.clone();
         let connection = b.connection.clone();
         let serial = tab.id;
@@ -314,12 +325,7 @@ impl Workspace {
                 || folders && value.lines().nth(64).is_some();
             let plan = edit.generate(&value, &prefix, 64, now);
             let mut body = div().flex().flex_col().gap_2().child({
-                let target = format!(
-                    "{}/{}  |  {}",
-                    connection.profile().bucket,
-                    prefix,
-                    connection.profile().endpoint
-                );
+                let target = operation_target(&connection, &prefix);
                 div()
                     .id("object-destination")
                     .truncate()
@@ -343,6 +349,9 @@ impl Workspace {
                 Edit::Rename(_) if connection.is_files() => "在服务器上重命名, 不覆盖同名项目",
                 Edit::Rename(v) if v.iter().any(|o| o.folder) => "下一步统计目录内容, 确认后执行",
                 Edit::Rename(_) => "验证副本后删除原对象, 兼容服务可能不保留 ACL, 标签或版本历史",
+                Edit::Add(_) if connection.profile().ftp.is_some() => {
+                    "仅上传清单中的项目, 保留本地文件"
+                }
                 Edit::Add(_) => "只上传普通文件, 不覆盖同名对象, 不删除本地文件",
             };
             body = body.child(div().text_color(p.muted).child(tr(hint)));

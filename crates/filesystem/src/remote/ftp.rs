@@ -1,22 +1,58 @@
-//! 只读 FTP, 由系统 curl 管理控制和数据连接, 不执行来自用户输入的 FTP 命令
+//! FTP 和 FTPS, 由系统 curl 管理控制和数据连接, 不执行来自用户输入的 FTP 命令
 use super::*;
-use object::files::{Session, resolve};
+use object::files::{Session, Upload, resolve};
 use xfm_core::FtpSecurity;
 mod listing;
 
-pub(super) struct Reader<'a>(pub(super) &'a Location);
+mod write;
+pub(super) struct Client<'a> {
+    root: &'a Location,
+    current: Option<object::FtpAccess>,
+    staged: Option<(String, String, u64)>,
+}
+impl<'a> Client<'a> {
+    pub(super) fn new(root: &'a Location) -> Self {
+        Self {
+            root,
+            staged: None,
+            current: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Request {
     Facts,
     Legacy,
     File(u64),
+    Upload,
+    Control,
 }
 
 fn command(loc: &Location, request: Request) -> io::Result<Command> {
     let opts = loc.ftp.ok_or_else(invalid)?;
     let implicit = opts.security == FtpSecurity::ImplicitTls;
-    let mut cmd = curl::command(if implicit { "=ftps" } else { "=ftp" })?;
+    let protocols = if implicit { "=ftps" } else { "=ftp" };
+    let mut cmd = if request == Request::Upload {
+        let mut cmd = curl::base(protocols)?;
+        // stdin 只传已打开的文件流. 登录信息仅供本次子进程展开, 不写磁盘或命令行
+        if !loc.auth.user.is_empty() {
+            cmd.env(
+                "XFM_CURL_LOGIN",
+                format!("{}:{}", loc.auth.user, loc.auth.password),
+            )
+            .args([
+                "--variable",
+                "%XFM_CURL_LOGIN",
+                "--expand-user",
+                "{{XFM_CURL_LOGIN}}",
+            ]);
+        }
+        cmd.args(["--upload-file", "-"]);
+        cmd
+    } else {
+        curl::command(protocols)?
+    };
     // 用服务端登录目录作为起点. 显式 TLS 在普通 FTP 端口要求升级, 绝不回退到明文
     let url = loc.url.as_str().replace(';', "%3B");
     let url = if opts.security == FtpSecurity::ExplicitTls {
@@ -38,6 +74,9 @@ fn command(loc: &Location, request: Request) -> io::Result<Command> {
     if request == Request::Facts {
         cmd.args(["--request", "MLSD"]);
     }
+    if request == Request::Control {
+        cmd.arg("--head");
+    }
     cmd.arg("--url").arg(url);
     Ok(cmd)
 }
@@ -58,7 +97,7 @@ fn request(
         drop(input);
         match &curl::stream(&mut output, out, count, max, p)? {
             b"226" | b"250" => Ok(()),
-            b"500" | b"501" | b"502" | b"504" if op == Request::Facts => {
+            b"500" | b"501" | b"502" | b"504" if matches!(op, Request::Facts | Request::Legacy) => {
                 Err(io::ErrorKind::Unsupported.into())
             }
             b"530" | b"532" | b"550" => Err(io::ErrorKind::PermissionDenied.into()),
@@ -69,6 +108,11 @@ fn request(
 }
 
 pub(super) fn list(loc: &Location, p: &Progress) -> io::Result<Vec<Entry>> {
+    let (data, facts) = read_listing(loc, p)?;
+    listing::parse(std::str::from_utf8(&data).map_err(|_| invalid())?, facts, p)
+}
+
+fn read_listing(loc: &Location, p: &Progress) -> io::Result<(Vec<u8>, bool)> {
     let mut data = Vec::new();
     let facts = match request(loc, Request::Facts, &mut data, p) {
         Ok(()) => true,
@@ -79,7 +123,7 @@ pub(super) fn list(loc: &Location, p: &Progress) -> io::Result<Vec<Entry>> {
         }
         Err(e) => return Err(e),
     };
-    listing::parse(std::str::from_utf8(&data).map_err(|_| invalid())?, facts, p)
+    Ok((data, facts))
 }
 
 pub(super) fn fetch(
@@ -111,9 +155,43 @@ pub(super) fn fetch(
     p.check()
 }
 
-impl Session for Reader<'_> {
+pub(super) fn legacy_modes(dir: &Location, p: &Progress) -> io::Result<Vec<Entry>> {
+    let mut data = Vec::new();
+    request(dir, Request::Legacy, &mut data, p)?;
+    listing::parse_entries(
+        std::str::from_utf8(&data).map_err(|_| invalid())?,
+        false,
+        p,
+        true,
+    )
+}
+impl Session for Client<'_> {
+    fn directory_access(&self) -> Option<object::FtpAccess> {
+        self.current
+    }
+    fn mode_children(&mut self, folder: &object::Object, p: &Progress) -> io::Result<Vec<Entry>> {
+        write::check_folder(self.root, folder, p)?;
+        self.list(folder.identity().0, p)
+    }
+    fn chmod(
+        &mut self,
+        o: &object::Object,
+        patch: object::ModePatch,
+        p: &Progress,
+    ) -> io::Result<bool> {
+        write::chmod(self.root, o, patch, p)
+    }
     fn list(&mut self, key: &str, p: &Progress) -> io::Result<Vec<Entry>> {
-        list(&resolve(self.0, key)?, p)
+        let loc = resolve(self.root, key)?;
+        self.current = None;
+        let (data, facts) = read_listing(&loc, p)?;
+        listing::directory(
+            std::str::from_utf8(&data).map_err(|_| invalid())?,
+            facts,
+            p,
+            self.root.ftp.is_some_and(|v| v.writable),
+            &mut self.current,
+        )
     }
     fn get(
         &mut self,
@@ -127,19 +205,36 @@ impl Session for Reader<'_> {
         if !component(name) {
             return Err(invalid());
         }
-        fetch(&resolve(self.0, parent)?, name, version, size, out, p)
+        fetch(&resolve(self.root, parent)?, name, version, size, out, p)
     }
-    fn put(&mut self, _: &str, _: File, _: u64, _: &Progress) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn put(&mut self, upload: Upload<'_>, file: File, size: u64, p: &Progress) -> io::Result<()> {
+        self.staged = None;
+        let tag = write::upload(self.root, upload, file, size, p)?;
+        self.staged = Some((upload.temp.into(), tag, size));
+        Ok(())
     }
-    fn mkdir(&mut self, _: &str, _: &Progress) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn publish(
+        &mut self,
+        from: &str,
+        to: &str,
+        replace: Option<&str>,
+        p: &Progress,
+    ) -> io::Result<()> {
+        let (key, tag, size) = self
+            .staged
+            .take()
+            .filter(|v| v.0 == from)
+            .ok_or_else(invalid)?;
+        write::rename(self.root, &key, to, &tag, Some(size), replace, p)
     }
-    fn rename(&mut self, _: &str, _: &str, _: &str, _: &Progress) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn mkdir(&mut self, key: &str, p: &Progress) -> io::Result<()> {
+        write::mkdir(self.root, key, p)
     }
-    fn remove(&mut self, _: &str, _: &str, _: &Progress) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn rename(&mut self, key: &str, to: &str, version: &str, p: &Progress) -> io::Result<()> {
+        write::rename(self.root, key, to, version, None, None, p)
+    }
+    fn remove(&mut self, key: &str, version: &str, p: &Progress) -> io::Result<()> {
+        write::remove(self.root, key, version, p)
     }
 }
 

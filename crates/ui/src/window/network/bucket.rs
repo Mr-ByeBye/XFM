@@ -15,6 +15,7 @@ mod edit;
 pub(crate) use drag::ObjectDrag;
 mod dialog;
 pub(super) mod home;
+mod modes;
 mod navigation;
 mod permissions;
 mod queue;
@@ -29,7 +30,7 @@ pub(super) struct Panel {
     pub(super) prefix: String,
     pub(super) loading: Option<Progress>,
     rows: Vec<Object>,
-    menu_row: Option<usize>,
+    menu_row: Option<(usize, Arc<()>)>,
     verify_on_list: bool,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -70,10 +71,17 @@ impl Panel {
     }
     // 工具栏每帧只做有界检查, 大选择由后台清单生成器逐项验证后才允许执行.
     fn actionable_selection(&self) -> bool {
+        self.actionable_with(|_| true)
+    }
+    fn actionable_with(&self, permits: impl Fn(&Object) -> bool) -> bool {
         !self.connection.is_bucket_list()
             && !self.selected.is_empty()
             && (self.selected.len() > 256
-                || self.selected.iter().all(|i| self.rows[*i].actionable()))
+                || self.selected.iter().all(|&i| {
+                    self.rows
+                        .get(i)
+                        .is_some_and(|o| o.actionable() && permits(o))
+                }))
     }
     fn select(&mut self, index: usize, control: bool, shift: bool) {
         if index >= self.rows.len() {
@@ -128,6 +136,15 @@ fn listing_failure(c: &Connection, error: &io::Error) -> &'static str {
         return tr("无法列出存储桶, 请检查密钥或填写桶名直接连接");
     }
     failure(error)
+}
+
+fn operation_target(connection: &Connection, prefix: &str) -> String {
+    let profile = connection.profile();
+    if profile.ftp.is_some() {
+        format!("{}/{}", profile.endpoint.trim_end_matches('/'), prefix)
+    } else {
+        format!("{}/{}  |  {}", profile.bucket, prefix, profile.endpoint)
+    }
 }
 
 fn failure(error: &io::Error) -> &'static str {
@@ -202,6 +219,7 @@ impl Workspace {
         if !connection.connected() {
             return;
         }
+        let show_modes = self.toolbar_settings.remote_mode_column;
         let token = sessions::session(&connection.login_profile().id, cx);
         let connection = connection.attach(token);
         if !connection.connected() {
@@ -288,6 +306,9 @@ impl Workspace {
                 }
             })?;
             drop(tx);
+            if show_modes && connection.supports_modes() {
+                connection.supply_modes(&prefix, &mut rows, &job)?;
+            }
             mode.sort(&mut rows);
             let mut keep = BTreeSet::new();
             let mut cursor = None;

@@ -5,6 +5,12 @@ use crate::remote::{Entry, Location, ftp, sftp};
 #[cfg(test)]
 mod tests;
 pub(super) mod web;
+#[derive(Clone, Copy)]
+pub(in crate::remote) struct Upload<'a> {
+    pub temp: &'a str,
+    pub target: &'a str,
+    pub replace: Option<&'a str>,
+}
 pub(in crate::remote) trait Session {
     fn list(&mut self, key: &str, p: &Progress) -> io::Result<Vec<Entry>>;
     fn list_for_delete(
@@ -15,6 +21,20 @@ pub(in crate::remote) trait Session {
     ) -> io::Result<Vec<Entry>> {
         self.list(key, p)
     }
+    fn mode_children(&mut self, _folder: &Object, _p: &Progress) -> io::Result<Vec<Entry>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn chmod(
+        &mut self,
+        _item: &Object,
+        _change: super::ModePatch,
+        _p: &Progress,
+    ) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn directory_access(&self) -> Option<super::FtpAccess> {
+        None
+    }
     fn get(
         &mut self,
         key: &str,
@@ -23,9 +43,21 @@ pub(in crate::remote) trait Session {
         out: &mut (dyn Write + Send),
         p: &Progress,
     ) -> io::Result<()>;
-    fn put(&mut self, key: &str, file: File, size: u64, p: &Progress) -> io::Result<()>;
+    fn put(&mut self, upload: Upload<'_>, file: File, size: u64, p: &Progress) -> io::Result<()>;
     fn check_uploaded(&mut self, _key: &str, _size: Option<u64>, _p: &Progress) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+    fn publish(
+        &mut self,
+        from: &str,
+        to: &str,
+        replace: Option<&str>,
+        p: &Progress,
+    ) -> io::Result<()> {
+        if replace.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.rename(from, to, "", p)
     }
     fn mkdir(&mut self, key: &str, p: &Progress) -> io::Result<()>;
     fn rename(&mut self, key: &str, to: &str, version: &str, p: &Progress) -> io::Result<()>;
@@ -43,6 +75,7 @@ pub(in crate::remote) fn resolve(root: &Location, key: &str) -> io::Result<Locat
     let mut parts = path.split('/').peekable();
     while let Some(name) = parts.next() {
         loc = loc.child(&Entry {
+            rights: Default::default(),
             name: name.into(),
             folder: parts.peek().is_some() || key.ends_with('/'),
             bytes: None,
@@ -72,7 +105,7 @@ impl Connection {
         let profile = BucketProfile {
             file_service: true,
             ftp: root.ftp,
-            read_only: root.ftp.is_some(),
+            read_only: root.ftp.is_some_and(|ftp| !ftp.writable),
             ssh: root.auth.ssh.clone(),
             anonymous: root.auth.user.is_empty(),
             id: hex(&nonce),
@@ -149,6 +182,10 @@ impl Connection {
         if c.profile() != &p {
             return Err(input());
         }
+        // 旧凭据必须先按原配置读取并完整校验. 只把运行中的 FTP 连接切换到服务端授权
+        if let Some(ftp) = c.files.as_mut().and_then(|root| root.ftp.as_mut()) {
+            ftp.writable = true;
+        }
         Ok(c)
     }
     pub fn file_address(&self, item: &Object) -> Option<String> {
@@ -170,7 +207,7 @@ impl Connection {
         let root = self.files.as_ref().ok_or_else(input)?;
         if root.ftp.is_some() {
             // 每条 curl 请求已在 Progress::run 中取得并发许可
-            f(&mut ftp::Reader(root))
+            f(&mut ftp::Client::new(root))
         } else if root.secure_shell() {
             sftp::session(root, p, f)
         } else {
@@ -199,16 +236,32 @@ pub(super) fn list(
     p: &Progress,
     delete_version: Option<&mut Option<String>>,
 ) -> io::Result<Vec<Object>> {
-    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut seen = HashSet::new();
-    let mut rows = Vec::new();
     let entries = if let Some(version) = delete_version {
         s.list_for_delete(prefix, p, version)?
     } else {
         s.list(prefix, p)?
     };
+    let rows = objects(c, prefix, entries)?;
+    if c.profile.ftp.is_some() {
+        p.check()?;
+        c.record_access(prefix, s.directory_access().map(Access::Ftp));
+    }
+    Ok(rows)
+}
+
+pub(super) fn objects(
+    c: &Connection,
+    prefix: &str,
+    entries: Vec<Entry>,
+) -> io::Result<Vec<Object>> {
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut seen = HashSet::new();
+    let mut rows = Vec::with_capacity(entries.len());
     for e in entries {
+        if c.profile.ftp.is_some() && e.version.is_none() {
+            continue;
+        }
         if !component(&e.name) || !seen.insert(e.name.clone()) {
             return Err(invalid());
         }
@@ -227,6 +280,7 @@ pub(super) fn list(
             None
         };
         rows.push(Object {
+            rights: e.rights,
             key,
             owner: c.profile.id.clone(),
             name: e.name,
@@ -308,48 +362,4 @@ pub(super) fn fetch(
     p.check()?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
-}
-pub(super) fn probe(
-    s: &mut dyn Session,
-    key: &str,
-    data: &[u8],
-    p: &Progress,
-    remaining: &mut Option<String>,
-) -> io::Result<Access> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = tempfile::tempfile()?;
-    file.write_all(data)?;
-    file.seek(SeekFrom::Start(0))?;
-    *remaining = Some(key.into());
-    match s.put(key, file, data.len() as u64, p) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            *remaining = None;
-            return Ok(Access::WriteDenied);
-        }
-        other => other?,
-    }
-    let (base, name) = key.split_at(key.rfind('/').map_or(0, |i| i + 1));
-    let entry = s
-        .list(base, p)?
-        .into_iter()
-        .find(|e| e.name == name && !e.folder && e.bytes == Some(data.len() as u64))
-        .ok_or_else(invalid)?;
-    let tag = entry
-        .version
-        .as_deref()
-        .and_then(version)
-        .ok_or_else(invalid)?;
-    let mut check = Vec::new();
-    s.get(key, &tag, data.len() as u64, &mut check, p)?;
-    if check != data {
-        return Err(invalid());
-    }
-    match s.remove(key, &tag, p) {
-        Ok(()) => {
-            *remaining = None;
-            Ok(Access::Verified)
-        }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(Access::DeleteDenied),
-        Err(e) => Err(e),
-    }
 }

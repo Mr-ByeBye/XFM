@@ -39,14 +39,23 @@ fn ftp_never_bypasses_protocol_selection_or_read_only_policy() {
         )
         .is_err()
     );
-    let mut reader = Reader(&root);
+    let mut reader = Client::new(&root);
     let p = Progress::default();
     assert!(reader.remove("sample", "v", &p).is_err());
     assert!(reader.rename("sample", "renamed", "v", &p).is_err());
     assert!(reader.mkdir("d/", &p).is_err());
     assert!(
         reader
-            .put("f", tempfile::tempfile().unwrap(), 0, &p)
+            .put(
+                Upload {
+                    temp: "f",
+                    target: "target",
+                    replace: None
+                },
+                tempfile::tempfile().unwrap(),
+                0,
+                &p
+            )
             .is_err()
     );
     let unencrypted = Location::ftp(
@@ -56,6 +65,7 @@ fn ftp_never_bypasses_protocol_selection_or_read_only_policy() {
         FtpOptions {
             security: FtpSecurity::Plain,
             active: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -65,6 +75,40 @@ fn ftp_never_bypasses_protocol_selection_or_read_only_policy() {
         c.list("", &p).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
+}
+
+#[test]
+fn writes_are_opt_in_and_curl_keeps_login_off_command_line() {
+    let old: FtpOptions =
+        serde_json::from_str(r#"{"security":"ExplicitTls","active":false}"#).unwrap();
+    assert!(!old.writable);
+    let cfg = FtpOptions {
+        writable: true,
+        ..old
+    };
+    let root = Location::ftp("ftps://host/", "user-test", "pass-test".into(), cfg).unwrap();
+    let connection = Connection::files(root.clone()).unwrap();
+    assert!(!connection.profile().read_only && connection.access("").can_write());
+    let cmd = command(&root, Request::Upload).unwrap();
+    let args = cmd
+        .get_args()
+        .map(|s| s.to_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(args.contains(&"--ssl-reqd"));
+    assert!(args.windows(2).any(|w| w == ["--upload-file", "-"]));
+    assert!(
+        !args
+            .iter()
+            .any(|s| s.contains("user-test") || s.contains("pass-test") || *s == "--config")
+    );
+    let p = Progress::default();
+    p.cancel();
+    let mut client = Client::new(&root);
+    assert_eq!(
+        client.mkdir("test/", &p).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(client.publish("missing", "file", Some("tag"), &p).is_err());
 }
 
 #[test]
@@ -79,7 +123,11 @@ fn ftp_system_curl_is_restricted_to_the_chosen_protocol_and_data_mode() {
                 &format!("{scheme}://host:2121/path/"),
                 "test-user",
                 "private-test".into(),
-                FtpOptions { security, active },
+                FtpOptions {
+                    security,
+                    active,
+                    ..Default::default()
+                },
             )
             .unwrap();
             let child = object::files::resolve(&root, "a b/中;type=a").unwrap();
@@ -137,4 +185,26 @@ fn ftp_listing_validates_names_facts_and_versions() {
     assert!(old[0].folder && old[2].folder);
     assert_eq!(old[1].name, "a b.txt");
     assert_eq!(old[3].bytes, Some(11));
+}
+
+#[test]
+fn unix_mode_and_ftp_operations_are_separate() {
+    let mut access = None;
+    let p = Progress::default();
+    let rows=listing::directory("type=cdir;perm=elm; .\ntype=file;size=3;UNIX.mode=0644;perm=r; read\ntype=dir;UNIX.mode=040755;perm=ecdfm; dir\ntype=file;size=3;perm=wd; no_mode",true,&p,true,&mut access).unwrap();
+    let access = object::Access::Ftp(access.unwrap());
+    assert!(!access.can_write() && access.can_create());
+    assert_eq!(rows[0].rights.mode, Some(0o644));
+    assert!(!rows[0].rights.deletable() && !rows[0].rights.renamable());
+    assert_eq!(rows[1].rights.mode, Some(0o755));
+    assert!(rows[1].rights.deletable() && rows[1].rights.renamable());
+    assert_eq!(rows[2].rights.mode, None);
+    let rows = listing::parse(
+        "-rwsr-Sr-t 1 owner g 2 Dec 24 10:00 app\n12-12-26  09:00AM  <DIR> files",
+        false,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(rows[0].rights.mode, Some(0o7745));
+    assert_eq!(rows[1].rights.mode, None);
 }

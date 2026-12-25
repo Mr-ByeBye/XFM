@@ -20,7 +20,9 @@ pub fn dav_failure(error: &io::Error) -> Option<String> {
         .map(ToString::to_string)
 }
 mod permissions;
-pub use permissions::{Access, CheckResult, ProbeIssue};
+mod unix;
+pub use permissions::{Access, CheckResult, FtpAccess};
+pub use unix::{FileRights, ModeChanges, ModePatch, mode_text, parse_mode};
 mod listing;
 mod sign;
 use std::sync::Weak;
@@ -53,6 +55,8 @@ pub struct Connection {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Object {
+    #[serde(default, skip_serializing_if = "FileRights::empty")]
+    pub rights: FileRights,
     pub name: String,
     pub folder: bool,
     pub size: u64,
@@ -231,6 +235,9 @@ fn target(p: &BucketProfile) -> String {
         if let Some(ftp) = p.ftp {
             // 凭据限定到原来的 TLS 类型和数据连接方式, 不能通过编辑配置降级为明文
             h.update(b"ftp-v1\0");
+            if ftp.writable {
+                h.update(b"write\0");
+            }
             h.update([
                 match ftp.security {
                     xfm_core::FtpSecurity::ExplicitTls => 1,

@@ -155,7 +155,11 @@ impl Workspace {
                 .child(bar);
         }
         let cols = layout.cols;
-        let wide = width >= 495.;
+        let modes =
+            detail && self.toolbar_settings.remote_mode_column && panel.connection.supports_modes();
+        let permissions_width = if width >= 580. { 158. } else { 62. };
+        let wide = width >= 495. + if modes { permissions_width } else { 0. };
+        let header_owner = owner.clone();
         let title = |by: Column, label: &'static str| {
             let selected = panel.mode.by == by;
             div()
@@ -189,10 +193,14 @@ impl Workspace {
                 .border_b_1()
                 .border_color(p.line)
                 .child(title(Column::Name, "名称").flex_1().min_w_0())
+                .when(modes, |d| {
+                    d.child(title(Column::Permissions, "权限").w(px(permissions_width)))
+                })
                 .when(wide, |d| {
                     d.child(title(Column::Modified, "修改时间").w(px(159.)))
                 })
-                .child(title(Column::Size, "大小").w(px(94.)).justify_end()),
+                .child(title(Column::Size, "大小").w(px(94.)).justify_end())
+                .context_menu(move |menu, _, cx| column_menu(menu, &header_owner, id, cx)),
         );
         let scroll = panel.scroll.0.borrow().base_handle.clone();
         let bounds = scroll.bounds();
@@ -328,22 +336,6 @@ impl Workspace {
                                     )
                                 },
                             );
-                            let hit = hit.when(can_select, |d| {
-                                d.on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |ws, _, w, cx| {
-                                        ws.activate_pane(id, w, cx);
-                                        ws.pane(id).list_focus.focus(w);
-                                        if let Some(b) = ws.bucket_mut(id).filter(|b| b.ready()) {
-                                            b.menu_row = Some(i);
-                                            if !b.selected.contains(&i) {
-                                                b.select(i, false, false);
-                                            }
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                            });
                             let cell = if grid || tiles {
                                 cell.w(layout.cell)
                                     .when(grid, |d| d.flex_col().justify_center().rounded(px(4.)))
@@ -351,6 +343,22 @@ impl Workspace {
                             } else {
                                 cell.w(layout.cell)
                                     .child(div().flex().min_w_0().flex_1().child(hit))
+                                    .when(modes, |d| {
+                                        let text = match o.rights.mode {
+                                            Some(m) if permissions_width > 100. => {
+                                                format!("{m:04o}  {}", object::mode_text(m))
+                                            }
+                                            Some(m) => format!("{m:04o}"),
+                                            None => "-".into(),
+                                        };
+                                        d.child(
+                                            div()
+                                                .font(theme::numeric_font())
+                                                .w(px(permissions_width))
+                                                .text_color(p.muted)
+                                                .child(text),
+                                        )
+                                    })
                                     .when(detail && wide, |d| {
                                         d.child(
                                             div().w(px(159.)).text_color(p.muted).child(modified),
@@ -366,6 +374,22 @@ impl Workspace {
                                         )
                                     })
                             };
+                            let cell = cell.when(can_select, |d| {
+                                d.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |ws, _, w, cx| {
+                                        ws.activate_pane(id, w, cx);
+                                        ws.pane(id).list_focus.focus(w);
+                                        if let Some(b) = ws.bucket_mut(id).filter(|b| b.ready()) {
+                                            b.menu_row = Some((i, Arc::new(())));
+                                            if !b.selected.contains(&i) {
+                                                b.select(i, false, false);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            });
                             cells = cells.child(
                                 cell.when(
                                     invalid || o.name.len() > if grid { 14 } else { 42 },
@@ -519,6 +543,7 @@ enum MenuAction {
     Preview,
     Download,
     SaveAs,
+    Permissions,
     Command(FileCommand),
 }
 
@@ -540,6 +565,12 @@ fn commands(
     if !b.ready() || b.rows.get(i) != Some(identity) {
         return menu;
     }
+    let Some((_, ticket)) = &b.menu_row else {
+        return menu;
+    };
+    let serial = ws.pane(id).tab().id;
+    // 菜单绑定这一次右击和选择集合. 刷新或排序使旧行号失效, 菜单各命令共享同一份索引
+    let selection: Arc<[usize]> = b.selected.iter().copied().collect();
     let single = b.selected_item().is_some();
     let open = single
         && !identity.requires_mapping()
@@ -571,6 +602,11 @@ fn commands(
             MenuAction::Command(FileCommand::Rename),
         ),
         (
+            "设置权限...",
+            b.connection.supports_modes() && editable,
+            MenuAction::Permissions,
+        ),
+        (
             "删除远端文件",
             editable,
             MenuAction::Command(FileCommand::Delete(None)),
@@ -579,7 +615,8 @@ fn commands(
         if !show {
             continue;
         }
-        let expected = identity.clone();
+        let ticket = ticket.clone();
+        let selection = selection.clone();
         let weak = owner.clone();
         let disabled =
             matches!(cmd,MenuAction::Command(c) if ws.bucket_command_enabled(id,c)!=Some(true));
@@ -589,10 +626,14 @@ fn commands(
                     let Some(b) = &ws.pane(id).tab().network.bucket else {
                         return;
                     };
-                    if !b.ready()
+                    if ws.privacy.active()
+                        || ws.pane(id).tab().id != serial
+                        || !b.ready()
+                        || !b.menu_row.as_ref().is_some_and(|(row, current)| {
+                            *row == i && Arc::ptr_eq(current, &ticket)
+                        })
                         || !b.selected.contains(&i)
-                        || b.rows.get(i) != Some(&expected)
-                        || ws.privacy.active()
+                        || !b.selected.iter().eq(selection.iter())
                     {
                         return;
                     }
@@ -606,15 +647,65 @@ fn commands(
                         MenuAction::SaveAs => {
                             ws.save_object_as(id, cx);
                         }
+                        MenuAction::Permissions => ws.edit_remote_modes(id, w, cx),
                         MenuAction::Command(cmd) => ws.bucket_command(id, cmd, w, cx),
                     }
                 });
             },
         ));
     }
-    menu
+    column_menu(menu, owner, id, cx)
 }
 
+fn column_menu(
+    menu: PopupMenu,
+    owner: &gpui::WeakEntity<Workspace>,
+    id: PaneId,
+    cx: &gpui::App,
+) -> PopupMenu {
+    let Some(view) = owner.upgrade() else {
+        return menu;
+    };
+    let ws = view.read(cx);
+    let tab = ws.pane(id).tab();
+    if ws.privacy.active()
+        || !tab.display.details()
+        || !tab
+            .network
+            .bucket
+            .as_ref()
+            .is_some_and(|p| p.connection.supports_modes())
+    {
+        return menu;
+    }
+    let serial = tab.id;
+    let weak = owner.clone();
+    let on = ws.toolbar_settings.remote_mode_column;
+    menu.item(
+        PopupMenuItem::new(tr("显示权限列"))
+            .checked(on)
+            .on_click(move |_, w, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    if ws.privacy.active() || ws.pane(id).tab().id != serial {
+                        return;
+                    }
+                    ws.toolbar_settings.remote_mode_column = !on;
+                    ws.remember(w);
+                    if !on {
+                        ws.refresh_matching_buckets(
+                            |b| {
+                                b.connection.profile().ftp.is_some()
+                                    && (b.loading.is_some()
+                                        || b.rows.iter().any(|o| o.rights.mode.is_none()))
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify()
+                });
+            }),
+    )
+}
 #[derive(Clone, Copy)]
 enum AreaAction {
     New,
@@ -648,16 +739,17 @@ fn area_menu(
         return menu;
     };
     if use_row
-        && let Some(i) = b.menu_row
+        && let Some(&(i, _)) = b.menu_row.as_ref()
         && let Some(row) = b.rows.get(i)
     {
         return commands(menu, owner, id, i, row, cx);
     }
     let serial = tab.id;
     let writable = b.writable();
+    let create = b.ready() && b.connection.access(&b.prefix).can_create();
     for (label, action, enabled) in [
-        ("新建文件夹", AreaAction::New, writable),
-        ("批量新建文件夹", AreaAction::Batch, writable),
+        ("新建文件夹", AreaAction::New, create),
+        ("批量新建文件夹", AreaAction::Batch, create),
         ("上传文件", AreaAction::Upload(false), writable),
         ("上传文件夹", AreaAction::Upload(true), writable),
         ("未完成上传", AreaAction::Pending, true),
@@ -675,7 +767,7 @@ fn area_menu(
         {
             continue;
         }
-        if matches!(action, AreaAction::Pending) && b.connection.is_files() {
+        if matches!(action, AreaAction::Pending | AreaAction::Check) && b.connection.is_files() {
             continue;
         }
         if matches!(action, AreaAction::Upload(false) | AreaAction::Check) {

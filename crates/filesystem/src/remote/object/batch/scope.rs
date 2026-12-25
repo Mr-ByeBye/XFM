@@ -24,7 +24,7 @@ impl Plan {
         let mut blocked = Vec::new();
         for sheet in std::iter::once(&mut self.sheet).chain(self.verified.iter_mut()) {
             let count = sheet.count;
-            let mut reader = sheet.reader()?;
+            let mut reader = Sheet::open_reader(&mut sheet.file)?;
             for _ in 0..count {
                 signal.check()?;
                 let mut check = |key: &str, kind| {
@@ -33,8 +33,22 @@ impl Plan {
                         blocked.push(key.to_owned());
                     }
                 };
-                match read(&mut reader)? {
+                let step = read(&mut reader)?;
+                if let Step::Put(_, key, ..) | Step::Folder(key) = &step
+                    && sheet.ftp.skip(&self.prefix, key)?
+                {
+                    continue;
+                }
+                match step {
+                    Step::Folder(key) if self.connection.profile.ftp.is_some() => {
+                        check(key.trim_end_matches('/'), Kind::Folder)
+                    }
                     Step::Put(_, key, ..) | Step::Folder(key) => check(&key, Kind::Upload),
+                    Step::Copy(o, _)
+                        if self.kind == Kind::Rename && self.connection.profile.ftp.is_some() =>
+                    {
+                        check(o.key.trim_end_matches('/'), Kind::Rename)
+                    }
                     Step::Remove(o) | Step::Cleanup(o, _) => check(&o.key, Kind::Delete),
                     Step::Copy(o, key) => {
                         check(&key, Kind::Duplicate);

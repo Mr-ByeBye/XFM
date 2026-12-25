@@ -155,6 +155,7 @@ pub(super) fn entries(root: &Url, multi: roxmltree::Node<'_, '_>) -> io::Result<
                 return Err(invalid());
             }
             entries.push(Entry {
+                rights: Default::default(),
                 name: name.into(),
                 version,
                 folder,

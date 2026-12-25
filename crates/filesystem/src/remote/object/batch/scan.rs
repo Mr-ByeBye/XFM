@@ -140,6 +140,9 @@ impl Plan {
         };
         if connection.is_files() {
             plan.prepare_files(changes, m)?;
+            if plan.is_ftp_upload() {
+                plan.scan_ftp_conflicts(&m.signal)?;
+            }
             plan.sheet.file.flush()?;
             plan.validate_scope(&m.signal)?;
             if skip_conflicts {
@@ -354,6 +357,7 @@ impl Plan {
                 let suffix = key.strip_prefix(src).ok_or_else(invalid)?;
                 self.remote(
                     Object {
+                        rights: Default::default(),
                         name: key
                             .trim_end_matches('/')
                             .rsplit('/')

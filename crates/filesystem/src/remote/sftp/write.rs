@@ -1,5 +1,5 @@
 use super::*;
-use crate::remote::object::files::{Session, resolve};
+use crate::remote::object::files::{Session, Upload, resolve};
 
 struct Ssh<'a, W, R> {
     root: &'a Location,
@@ -36,7 +36,7 @@ impl<W: Write, R: Read> Ssh<'_, W, R> {
         // 不能让递归操作穿过被替换为链接的父目录
         for (i, _) in path.match_indices('/').skip(1) {
             p.check()?;
-            if self.stat(&path[..i])?.1 != 0o040000 {
+            if self.stat(&path[..i])?.1 & 0o170000 != 0o040000 {
                 return Err(invalid());
             }
         }
@@ -50,9 +50,12 @@ impl<W: Write, R: Read> Ssh<'_, W, R> {
         attrs(&mut data.as_slice())
     }
     fn verify(&mut self, key: &str, tag: &str, p: &Progress) -> io::Result<String> {
+        self.verified_mode(key, tag, p).map(|(path, _)| path)
+    }
+    fn verified_mode(&mut self, key: &str, tag: &str, p: &Progress) -> io::Result<(String, u16)> {
         let path = self.path(key, p)?;
         let (bytes, mode, mtime) = self.stat(&path)?;
-        if mode
+        if mode & 0o170000
             != if key.is_empty() || key.ends_with('/') {
                 0o040000
             } else {
@@ -64,7 +67,7 @@ impl<W: Write, R: Read> Ssh<'_, W, R> {
         {
             return Err(invalid());
         }
-        Ok(path)
+        Ok((path, (mode & 0o7777) as u16))
     }
     fn absent(&mut self, key: &str, p: &Progress) -> io::Result<String> {
         let path = self.path(key, p)?;
@@ -85,6 +88,7 @@ impl<W: Write, R: Read> Session for Ssh<'_, W, R> {
                 cancelled: p.cancelled.clone(),
                 ..Default::default()
             },
+            false,
         )
     }
     fn get(
@@ -100,12 +104,43 @@ impl<W: Write, R: Read> Session for Ssh<'_, W, R> {
         self.verify(key, tag, p)?;
         Ok(())
     }
+    fn mode_children(&mut self, folder: &object::Object, p: &Progress) -> io::Result<Vec<Entry>> {
+        let (path, tag) = folder.identity();
+        let path = self.verify(path, tag.ok_or_else(invalid)?, p)?;
+        self.c.files(path.as_bytes(), p, true)
+    }
+    fn chmod(
+        &mut self,
+        o: &object::Object,
+        patch: object::ModePatch,
+        p: &Progress,
+    ) -> io::Result<bool> {
+        let (key, tag) = o.identity();
+        let tag = tag.ok_or_else(invalid)?;
+        let (path, old) = self.verified_mode(key, tag, p)?;
+        if o.rights.mode != Some(old) {
+            return Err(invalid());
+        }
+        let new = patch.resolve(Some(old))?;
+        if old != new {
+            p.check()?;
+            // v3 SETSTAT 只写 ATTR_PERMISSIONS, 不能附带长度, 所有者或时间戳
+            let mut packet = field(path.as_bytes());
+            packet.extend(4u32.to_be_bytes());
+            packet.extend(u32::from(new).to_be_bytes());
+            self.c.request(9, &packet, 101)?;
+            if self.verified_mode(key, tag, p)?.1 != new {
+                return Err(invalid());
+            }
+        }
+        Ok(true)
+    }
     fn check_uploaded(&mut self, key: &str, size: Option<u64>, p: &Progress) -> io::Result<()> {
         let path = self.path(key, p)?;
         let (bytes, mode, _) = self.stat(&path)?;
         match size {
-            None if mode == 0o040000 => Ok(()),
-            Some(_) if mode == 0o100000 && bytes == size => Ok(()),
+            None if mode & 0o170000 == 0o040000 => Ok(()),
+            Some(_) if mode & 0o170000 == 0o100000 && bytes == size => Ok(()),
             _ => Err(invalid()),
         }
     }
@@ -127,7 +162,14 @@ impl<W: Write, R: Read> Session for Ssh<'_, W, R> {
             .request(if key.ends_with('/') { 15 } else { 13 }, &b, 101)?;
         Ok(())
     }
-    fn put(&mut self, key: &str, mut file: File, size: u64, p: &Progress) -> io::Result<()> {
+    fn put(
+        &mut self,
+        upload: Upload<'_>,
+        mut file: File,
+        size: u64,
+        p: &Progress,
+    ) -> io::Result<()> {
+        let key = upload.temp;
         let path = self.absent(key, p)?;
         let mut b = field(path.as_bytes());
         // WRITE | CREAT | EXCL, 不允许截断已有文件
@@ -207,6 +249,46 @@ mod tests {
         Location::parse("sftp://localhost/", "", String::new()).unwrap()
     }
     #[test]
+    fn chmod_only_sets_permissions_and_checks_both_snapshots() {
+        let loc = root();
+        let item: object::Object = serde_json::from_value(serde_json::json!({
+            "key": "file", "name": "file", "folder": false, "size": 3, "owner": "fixture",
+            "etag": "\"123-3\"", "rights": {"mode": 0o640}
+        }))
+        .unwrap();
+        let version = |mode| {
+            let (kind, mut data) = stat(mode);
+            data[3] |= 8;
+            data.extend(120u32.to_be_bytes());
+            data.extend(123u32.to_be_bytes());
+            (kind, data)
+        };
+        let patch = object::ModePatch::exact(0o644);
+        let p = Progress::default();
+        let mut s = fixture(&loc, &[version(0o100640), status(0), version(0o100644)]);
+        assert!(s.chmod(&item, patch, &p).unwrap());
+        let mut sent = s.c.input.as_slice();
+        for (id, op) in [(4u32, 7u8), (5, 9), (6, 7)] {
+            let mut data = string(&mut sent).unwrap();
+            assert_eq!(take(&mut data, 1).unwrap(), &[op]);
+            assert_eq!(u32be(&mut data).unwrap(), id);
+            assert_eq!(string(&mut data).unwrap(), b"/file");
+            if op == 9 {
+                assert_eq!(u32be(&mut data).unwrap(), 4);
+                assert_eq!(u32be(&mut data).unwrap(), 0o644);
+            }
+            assert!(data.is_empty());
+        }
+        assert!(sent.is_empty());
+        for mode in [0o100600, 0o120640] {
+            let mut s = fixture(&loc, &[version(mode)]);
+            assert!(s.chmod(&item, patch, &p).is_err());
+            assert_eq!(s.c.serial, 4);
+        }
+        let mut s = fixture(&loc, &[version(0o100640), status(0), version(0o100640)]);
+        assert!(s.chmod(&item, patch, &p).is_err());
+    }
+    #[test]
     fn upload_recheck_only_stats_exact_files_and_folders() {
         let loc = root();
         for (reply, expected, ok) in [
@@ -271,7 +353,18 @@ mod tests {
         f.write_all(b"abc").unwrap();
         f.rewind().unwrap();
         assert_eq!(
-            s.put("temp", f, 3, &p).unwrap_err().kind(),
+            s.put(
+                Upload {
+                    temp: "temp",
+                    target: "target",
+                    replace: None
+                },
+                f,
+                3,
+                &p
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         let mut sent = s.c.input.as_slice();
@@ -309,7 +402,17 @@ mod tests {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(b"abc").unwrap();
         f.rewind().unwrap();
-        s.put("temp", f, 3, &p).unwrap();
+        s.put(
+            Upload {
+                temp: "temp",
+                target: "target",
+                replace: None,
+            },
+            f,
+            3,
+            &p,
+        )
+        .unwrap();
         assert_eq!(p.bytes(), 3);
         s.rename("temp", "new", "", &p).unwrap();
         s.remove("new", "", &p).unwrap();

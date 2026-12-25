@@ -1,4 +1,4 @@
-//! WebDAV / SFTP 使用真实目录, 目录删除在子项之后执行, 重命名使用单次服务端请求
+//! WebDAV / SFTP / FTP 使用真实目录, 目录删除在子项之后执行, 重命名使用单次服务端请求
 use super::*;
 use execute::{Created, ensure_directory};
 use files::Session;
@@ -125,7 +125,16 @@ impl Plan {
                     {
                         return Err(input());
                     }
+                    if self.kind == Kind::Delete
+                        && self.connection.profile.ftp.is_some()
+                        && !o.rights.deletable()
+                    {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
                     if self.kind == Kind::Rename {
+                        if !o.rights.renamable() {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
                         if !o.folder && o.etag.as_deref().is_some_and(|v| v.starts_with("missing:"))
                         {
                             return Err(invalid());
@@ -158,6 +167,9 @@ impl Plan {
                     checked_key(&o.key)?;
                     let version = (self.kind == Kind::Delete).then_some(&mut o.etag);
                     let rows = files::list(&c, s, &o.key, &m.signal, version)?;
+                    if self.kind == Kind::Delete && c.profile.ftp.is_some() && !rows.is_empty() {
+                        return Err(io::ErrorKind::DirectoryNotEmpty.into());
+                    }
                     if self.kind == Kind::Delete {
                         used += o.key.len();
                         stack.push((o, true))
@@ -196,6 +208,8 @@ impl Plan {
         self.append(Step::Fetch(o, mapped), m)
     }
     fn apply_files(&mut self, s: &mut dyn Session, m: &Meter) -> io::Result<Option<Sheet>> {
+        let ftp = self.connection.profile.ftp.is_some();
+        let conflicts = std::mem::take(&mut self.sheet.ftp);
         // 整批开始前只枚举一次当前目录, 避免传输大文件后才发现明确的名称冲突
         if matches!(self.kind, Kind::Upload | Kind::Folder | Kind::Rename) {
             let existing: HashSet<_> = s
@@ -215,7 +229,10 @@ impl Plan {
                     .strip_prefix(&self.prefix)
                     .ok_or_else(input)?
                     .trim_end_matches('/');
-                if !name.contains('/') && existing.contains(name) {
+                if !name.contains('/')
+                    && existing.contains(name)
+                    && conflicts.approved(&key).is_none()
+                {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, key));
                 }
             }
@@ -251,8 +268,15 @@ impl Plan {
                                 return Ok(());
                             }
                             while let Ok((step, guards)) = rx.recv() {
-                                let outcome =
-                                    apply(peer, &step, prefix, base, guards.as_ref(), &m.child());
+                                let outcome = apply(
+                                    peer,
+                                    &step,
+                                    prefix,
+                                    base,
+                                    guards.as_ref(),
+                                    &m.child(),
+                                    None,
+                                );
                                 if reply.send((step, outcome)).is_err() {
                                     break;
                                 }
@@ -289,7 +313,15 @@ impl Plan {
                     };
                     tx.send((other, guards)).map_err(|_| invalid())?;
                 }
-                let first = apply(s, &row, prefix, base, created.as_ref(), &m.child());
+                let first = apply(
+                    s,
+                    &row,
+                    prefix,
+                    base,
+                    created.as_ref(),
+                    &m.child(),
+                    ftp.then_some(&conflicts),
+                );
                 let second = if pair {
                     Some(result.recv().map_err(|_| invalid())?)
                 } else {
@@ -356,6 +388,7 @@ fn apply(
     base: Option<&Path>,
     created: Option<&Created>,
     p: &Progress,
+    ftp: Option<&conflicts::Conflicts>,
 ) -> io::Result<()> {
     match row {
         Step::Folder(key) => s.mkdir(key, p),
@@ -365,7 +398,7 @@ fn apply(
         }
         Step::Remove(o) => s.remove(
             &o.key,
-            if o.folder {
+            if o.folder && ftp.is_none() {
                 ""
             } else {
                 o.etag.as_deref().ok_or_else(input)?
@@ -427,12 +460,19 @@ fn apply(
             SystemRandom::new()
                 .fill(&mut nonce)
                 .map_err(|_| io::ErrorKind::Other)?;
-            let temp = format!("{parent}.xfm-{}.part", hex(&nonce));
-            s.put(&temp, file.try_clone()?, *n, p)?;
+            // 老式 FTP LIST 常隐藏点开头的项目, 临时文件必须能回查
+            let marker = if ftp.is_some() { "" } else { "." };
+            let temp = format!("{parent}{marker}xfm-{}.part", hex(&nonce));
+            let upload = files::Upload {
+                temp: &temp,
+                target: key,
+                replace: ftp.and_then(|v| v.approved(key)),
+            };
+            s.put(upload, file.try_clone()?, *n, p)?;
             check()?;
             p.check()?;
-            s.rename(&temp, key, "", p)
+            s.publish(upload.temp, upload.target, upload.replace, p)
         }
-        Step::Cleanup(..) => Err(input()),
+        Step::Mode(_) | Step::Cleanup(..) => Err(input()),
     }
 }

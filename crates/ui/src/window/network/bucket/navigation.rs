@@ -9,6 +9,7 @@ pub(super) enum Column {
     Name,
     Size,
     Modified,
+    Permissions,
 }
 #[derive(Default, Clone, Copy)]
 pub(super) struct Mode {
@@ -26,6 +27,7 @@ impl Mode {
                 let result = match self.by {
                     Column::Name => names(),
                     Column::Modified => a.modified.cmp(&b.modified).then_with(names),
+                    Column::Permissions => a.rights.mode.cmp(&b.rights.mode).then_with(names),
                     Column::Size => a.size.cmp(&b.size).then_with(names),
                 };
                 if self.reverse {
@@ -68,6 +70,7 @@ impl Workspace {
         let Some(b) = page.bucket.as_mut().filter(|b| b.ready()) else {
             return;
         };
+        b.menu_row = None;
         b.mode.reverse = b.mode.by == by && !b.mode.reverse;
         b.mode.by = by;
         b.tiles.reset(w);

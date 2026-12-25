@@ -153,7 +153,7 @@ async fn transfer(
             p.advance(o.size);
             return Ok(Some(copy));
         }
-        Step::Remove(_) | Step::Cleanup(..) => return Err(invalid()),
+        Step::Mode(_) | Step::Remove(_) | Step::Cleanup(..) => return Err(invalid()),
     }
     Ok(None)
 }

@@ -953,7 +953,7 @@ impl Workspace {
             return;
         }
         if !self.tools.maximized
-            && self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)
+            && self.live_drag_source(&drag).is_some()
             && let Some((to, index)) = self.upload_target(cursor)
             && let Some(active) = drag.active
         {

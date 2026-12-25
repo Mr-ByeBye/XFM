@@ -461,19 +461,7 @@ impl Workspace {
                             ws.show_file_error(tr("未能更新失败清单, 重试前请核对目标").into(), cx);
                         }
                         if resume {
-                            let id = &target.connection.profile().id;
-                            for pane in &mut ws.panes {
-                                for tab in &mut pane.tabs {
-                                    if let Some(b) = &mut tab.network.bucket
-                                        && &b.connection.profile().id == id
-                                    {
-                                        b.dirty = true;
-                                    }
-                                }
-                            }
-                            for id in [PaneId::Left, PaneId::Right] {
-                                ws.refresh_dirty_bucket(id, cx);
-                            }
+                            ws.refresh_remote_changes(&target.connection.profile().id, "", cx);
                         } else if target.current(ws) {
                             ws.pending_uploads(target.id, w, cx);
                         }

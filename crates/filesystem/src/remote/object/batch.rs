@@ -11,7 +11,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
+mod conflicts;
 mod execute;
+mod modes;
 mod native;
 pub use native::SftpUploadCheck;
 mod preflight;
@@ -69,13 +71,14 @@ enum Step {
     ),
     Folder(String),
     Remove(Object),
+    Mode(Object),
     Copy(Object, String),
     Cleanup(Object, Object),
 }
 impl Step {
     fn label(&self) -> String {
         match self {
-            Self::Fetch(o, None) | Self::Remove(o) => o.key.clone(),
+            Self::Mode(o) | Self::Fetch(o, None) | Self::Remove(o) => o.key.clone(),
             Self::Fetch(o, Some(target)) => format!("{} -> {target}", o.key),
             Self::SaveAs(o, target) => format!("{} -> {target}", o.key),
             Self::Folder(k) => k.clone(),
@@ -89,12 +92,13 @@ impl Step {
             Self::Fetch(o, _) | Self::Remove(o) | Self::Copy(o, _) | Self::Cleanup(o, _) => o.size,
             Self::SaveAs(o, _) => o.size,
             Self::Put(_, _, n, ..) => *n,
-            Self::Folder(_) => 0,
+            Self::Folder(_) | Self::Mode(_) => 0,
         }
     }
 }
 
 struct Sheet {
+    ftp: conflicts::Conflicts,
     delete_folders: u64,
     unversioned_folders: u64,
     risk_confirmed: bool,
@@ -114,6 +118,7 @@ struct Sheet {
 impl Sheet {
     fn new() -> io::Result<Self> {
         Ok(Self {
+            ftp: Default::default(),
             delete_folders: 0,
             unversioned_folders: 0,
             risk_confirmed: false,
@@ -168,9 +173,12 @@ impl Sheet {
         Ok(())
     }
     fn reader(&mut self) -> io::Result<BufReader<&File>> {
-        self.file.flush()?;
-        self.file.get_mut().rewind()?;
-        Ok(BufReader::with_capacity(65536, self.file.get_ref()))
+        Self::open_reader(&mut self.file)
+    }
+    fn open_reader(file: &mut BufWriter<File>) -> io::Result<BufReader<&File>> {
+        file.flush()?;
+        file.get_mut().rewind()?;
+        Ok(BufReader::with_capacity(65536, file.get_ref()))
     }
 }
 fn read(r: &mut impl Read) -> io::Result<Step> {
@@ -313,6 +321,7 @@ impl Plan {
         self.connection.allow(&self.prefix, self.kind)?;
         let c = self.connection.clone();
         let mut this = self;
+        this.filter_ftp_conflicts(&m.signal)?;
         this.validate_scope(&m.signal)?;
         m.counters.found.store(this.count(), Ordering::Relaxed);
         m.counters.size.store(this.size(), Ordering::Relaxed);
@@ -340,6 +349,7 @@ impl Plan {
         for i in 0..n {
             sheet.push(
                 &Step::Remove(Object {
+                    rights: Default::default(),
                     name: format!("{i}.webp"),
                     key: format!("photos/sub/{i}.webp"),
                     etag: Some("\"version1\"".into()),

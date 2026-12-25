@@ -321,6 +321,8 @@ pub enum FtpSecurity {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct FtpOptions {
+    #[serde(default)]
+    pub writable: bool,
     pub security: FtpSecurity,
     pub active: bool,
 }
@@ -1473,6 +1475,7 @@ pub enum ToolKind {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct ToolbarSettings {
+    pub remote_mode_column: bool,
     pub show_columns: bool,
     pub show_tree: bool,
     pub order: Vec<String>,
@@ -1517,6 +1520,7 @@ fn deserialize_toolbar_icon_size<'de, D: serde::Deserializer<'de>>(
 impl Default for ToolbarSettings {
     fn default() -> Self {
         Self {
+            remote_mode_column: false,
             show_columns: false,
             show_tree: false,
             order: Vec::new(),
