@@ -1,42 +1,90 @@
-# XFM
+<p align="center">
+  <b>English</b> &nbsp; | &nbsp; <a href="readme-zh-cn.md">简体中文</a> &nbsp; | &nbsp; <a href="readme-zh-tw.md">繁體中文</a>
+</p>
 
-English · [简体中文](readme-zh-cn.md) · [繁體中文](readme-zh-tw.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/showcase/hero-en-dark.png">
+    <img src="docs/showcase/hero-en-light.png" width="100%" alt="XFM - Your files, your way.">
+  </picture>
+</p>
 
-A file manager I built in my spare time for Windows x64 and Apple silicon Macs. Written in Rust with GPUI.
+<p align="center">
+  <strong>A native dual-pane file manager for Windows and macOS.</strong><br>
+  Free to use. No ads or sign-in.
+</p>
 
-[Website](https://mr-byebye.github.io/XFM/) · [Live demo](https://mr-byebye.github.io/XFM/#try) · [Download XFM](https://github.com/Mr-ByeBye/XFM/releases) · [Report a problem](https://github.com/Mr-ByeBye/XFM/issues)
+<p align="center">
+  <a href="https://github.com/Mr-ByeBye/XFM/releases/latest"><img src="docs/showcase/download-en.png" width="136" alt="Download XFM"></a>
+  &nbsp;
+  <a href="https://mr-byebye.github.io/XFM/#try"><img src="docs/showcase/live-en.png" width="136" alt="Try it online"></a>
+</p>
 
-[**v2026122512 - What is new**](https://github.com/Mr-ByeBye/XFM/releases/tag/v2026122512) - Upload over FTP and FTPS and edit permissions over FTP, FTPS and SFTP
+<p align="center">
+  <a href="https://mr-byebye.github.io/XFM/#try">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/showcase/workspace-dark.png">
+    <img src="docs/showcase/workspace-light.png" width="100%" alt="XFM web demo with a project tree on the left, photo thumbnails on the right and two files on the File Shelf">
+  </picture>
+  </a>
+</p>
 
-![XFM Home](docs/screenshots/xfm-2315-home.png)
+[**Try the live demo**](https://mr-byebye.github.io/XFM/#try) - Select a photo on the right and press <kbd>Space</kbd> to preview it. Press <kbd>Space</kbd> again, then drag it into Photography on the left. The demo uses sample files.
 
-- Browse in one pane or split the window horizontally or vertically. Save tabs and layouts as workspaces and switch with a shortcut.
-- Search indexed file names, filter the current folder and preview files or folders with Space.
-- Use File Shelf as a temporary clipboard for files, text and images. Clearing it leaves the originals in place.
-- Queue transfers, rename files in batches, open a terminal and schedule configuration backups.
+## Two folders, one workspace
 
-## Getting started
+### <img src="assets/icons/color/dual.svg" width="20" alt=""> Pick up where you left off
 
-On Windows, extract the ZIP to a writable folder and run `XFM.exe`. On macOS, open the DMG and drag XFM into Applications. The Mac app is locally signed and has not been notarized.
+Save a pair of folders on Home. Open both together, link the panes and compare matching subfolders.
 
-XFM follows your system language by default. Switch instantly between English, Simplified Chinese, Traditional Chinese and Japanese in **Settings > Appearance**.
+### <img src="assets/icons/color/collection.svg" width="20" alt=""> Collect now, sort later
 
-The Windows ZIP includes `XFM.exe`, `LICENSE.txt`, `GPUI-LICENSE.txt` and `ThirdParty.txt` in the `XFM` folder. The text files contain license and attribution information and are not required to run XFM.
+Drop files from different folders onto the File Shelf, then drag the whole batch to its destination. Clearing the shelf leaves the originals in place.
 
-Check for updates in **Settings > About XFM**. XFM verifies the download against GitHub's SHA-256. On Windows, confirm to install at next launch. On Mac, quit XFM and replace the app from the verified DMG.
+### <img src="assets/icons/color/cloud.svg" width="20" alt=""> Work across local and remote storage
 
-![Dark theme with outline icons](docs/screenshots/dark.png)
+Keep a project folder on one side and a server or cloud bucket on the other. Connect via WebDAV, SFTP, FTP, FTPS, Amazon S3 or compatible services such as Cloudflare R2. Available actions depend on the protocol and server permissions.
 
-## Downloads and support
+<details>
+<summary><b>See the desktop app</b></summary>
 
-For the full app, choose the Windows x64 ZIP or macOS ARM64 DMG from [Releases](https://github.com/Mr-ByeBye/XFM/releases)
+![Desktop app with two folders open](docs/screenshots/dual-pane.png)
 
-When [reporting a problem](https://github.com/Mr-ByeBye/XFM/issues/new), include your XFM version, operating system and the steps to reproduce it. Remove personal paths from screenshots.
+![Folder pairs and saved workspaces on Home](docs/screenshots/xfm-2315-home.png)
 
-## Building from source
+</details>
 
-Windows x64 builds use Visual Studio C++ and CMake to build [libjpeg-turbo](vendor/libjpeg-turbo/README.md). For SIMD support, put NASM on PATH or set NASM to its executable path. FTP and FTPS use the system curl.
+<details>
+<summary><b>Install XFM on Windows or macOS</b></summary>
 
-Use `cargo build -p xfm --release --locked` with the pinned Rust toolchain and native build tools for your platform. This source tree supports folder search. The disk-wide search engine and its index are private and included only in the release binaries
+[**Get the latest release**](https://github.com/Mr-ByeBye/XFM/releases/latest)
 
-Previously published source remains under its [MIT license](LICENSE). Third-party components retain their own licenses.
+| Platform | Package | Instructions |
+| --- | --- | --- |
+| Windows x64 | ZIP | Extract the entire archive to a writable folder and run `XFM.exe`. |
+| macOS on Apple silicon | DMG | Open the disk image and drag XFM to Applications. The app is locally signed and has not been notarized by Apple. |
+
+XFM follows your system language. Choose English, Simplified Chinese, Traditional Chinese or Japanese in **Settings > Appearance**. Check for updates in **Settings > About XFM**.
+
+</details>
+
+<details>
+<summary><b>Build from source</b></summary>
+
+XFM uses Rust and GPUI. Install the pinned Rust toolchain and the native build tools for your platform. Windows builds require Visual Studio C++ and CMake for [libjpeg-turbo](vendor/libjpeg-turbo/README.md). For SIMD support, add NASM to `PATH` or set `NASM` to the executable path. FTP and FTPS use the system curl.
+
+```sh
+cargo build -p xfm --release --locked
+```
+
+The public source supports folder search. Release binaries also include the private disk-wide search engine and index.
+
+</details>
+
+---
+
+<p align="center"><a href="https://mr-byebye.github.io/XFM/">Website</a> &nbsp; | &nbsp; <a href="https://mr-byebye.github.io/XFM/#faq">FAQ</a></p>
+
+[Report an issue](https://github.com/Mr-ByeBye/XFM/issues/new) with your XFM version, operating system and steps to reproduce the problem. Hide personal paths in screenshots.
+
+Previously published source remains under the [MIT license](LICENSE). Third-party components retain their own licenses.
