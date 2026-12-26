@@ -186,3 +186,62 @@ fn request_timing() {
         signature.unwrap().as_slice()
     );
 }
+
+#[test]
+fn unknown_local_text_in_window_and_pane_keeps_binary_and_link_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Provider::start(Arc::new(Windows), super::render).unwrap();
+    for name in ["sample.lsp", "Dockerfile", "source.custom"] {
+        let path = dir.path().join(name);
+        let body = "(defun demo () (princ \"示例\"))";
+        fs::write(&path, body).unwrap();
+        for pane in [false, true] {
+            let rx = if pane {
+                provider.request_pane(entry(&path), 512, false)
+            } else {
+                provider.request(entry(&path), 512, None, false)
+            };
+            let Output::Text(slice, _) = rx.recv_blocking().unwrap() else {
+                panic!("expected text for {name}, pane={pane}");
+            };
+            assert_eq!(slice.doc.text(false).body.as_str(), body);
+        }
+        let mut link = entry(&path);
+        link.symlink = true;
+        assert!(matches!(
+            provider.request_pane(link, 512, false).recv_blocking(),
+            Ok(Output::Info(..))
+        ));
+    }
+    let path = dir.path().join("data.unknown");
+    fs::write(&path, b"abc\0def").unwrap();
+    assert!(matches!(
+        provider
+            .request(entry(&path), 512, None, false)
+            .recv_blocking(),
+        Ok(Output::Info(..))
+    ));
+    fs::write(&path, b"caf\xe9").unwrap();
+    let Output::TextOffer(stamp) = provider
+        .request(entry(&path), 512, None, false)
+        .recv_blocking()
+        .unwrap()
+    else {
+        panic!("ambiguous encoding should offer a manual preview");
+    };
+    let Output::Text(slice, _) = provider
+        .request_local_text(entry(&path), stamp)
+        .recv_blocking()
+        .unwrap()
+    else {
+        panic!("manual preview failed");
+    };
+    assert_eq!(slice.doc.text(false).body.as_str(), "café");
+    fs::write(&path, b"changed").unwrap();
+    assert!(matches!(
+        provider
+            .request_local_text(entry(&path), stamp)
+            .recv_blocking(),
+        Ok(Output::Info(..))
+    ));
+}

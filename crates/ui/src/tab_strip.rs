@@ -466,7 +466,7 @@ pub(crate) fn render(
     );
     let outlines = workspace.desktop.view.tab_outlines;
     let active = workspace.active == id;
-    let underline = if active {
+    let indicator = if active {
         p.accent
     } else {
         p.muted.opacity(0.72)
@@ -590,28 +590,19 @@ pub(crate) fn render(
             .cursor_default()
             .when(!selected, |d| d.hover(|h| h.bg(p.hover)))
             .when(selected, |d| {
-                d.bg(if vertical {
-                    if active {
-                        p.selected
-                    } else {
-                        p.inactive_selected
-                    }
-                } else {
-                    p.canvas
-                })
-                .child(
+                d.bg(p.selected_tab_background(vertical, active)).child(
                     div()
                         .absolute()
-                        .bottom_0()
+                        .top_0()
                         .left_0()
                         .map(|line| {
                             if vertical {
-                                line.top_0().w(px(3.))
+                                line.bottom_0().w(px(3.))
                             } else {
                                 line.right_0().h(px(2.))
                             }
                         })
-                        .bg(underline),
+                        .bg(indicator),
                 )
             })
             .child(
@@ -821,9 +812,19 @@ pub(crate) fn render(
         .flex_shrink_0()
         .flex()
         .bg(p.chrome)
-        .border_b_1()
-        .border_color(p.border)
         .overflow_hidden()
+        // 竖排底边由相邻面板或底栏统一绘制, 横排分隔线放在标签后面以连通地址栏
+        .when(!vertical, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(p.border),
+            )
+        })
         .child(row)
         .child(
             canvas(

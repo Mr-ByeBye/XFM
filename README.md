@@ -66,6 +66,8 @@ Keep a project folder on one side and a server or cloud bucket on the other. Con
 
 XFM follows your system language. Choose English, Simplified Chinese, Traditional Chinese or Japanese in **Settings > Appearance**. Check for updates in **Settings > About XFM**.
 
+[Add a language](locales/README.md) | [French example](locales/examples/fr-FR.json)
+
 </details>
 
 <details>
@@ -83,7 +85,7 @@ The public source supports folder search. Release binaries also include the priv
 
 ---
 
-<p align="center"><a href="https://mr-byebye.github.io/XFM/">Website</a> &nbsp; | &nbsp; <a href="https://mr-byebye.github.io/XFM/#faq">FAQ</a></p>
+<p align="center"><a href="https://mr-byebye.github.io/XFM/">Website</a> &nbsp; | &nbsp; <a href="https://mr-byebye.github.io/XFM/#faq">FAQ</a> &nbsp; | &nbsp; <a href="locales/README.md">Add a language</a></p>
 
 [Report an issue](https://github.com/Mr-ByeBye/XFM/issues/new) with your XFM version, operating system and steps to reproduce the problem. Hide personal paths in screenshots.
 

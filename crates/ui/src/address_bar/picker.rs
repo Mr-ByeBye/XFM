@@ -42,7 +42,7 @@ pub(super) fn arrow(
         .items_center()
         .justify_center()
         .rounded(px(3.))
-        .cursor_pointer()
+        .cursor_default()
         .when(active, |d| d.bg(p.selected))
         .hover(move |s| s.bg(p.hover))
         .when(!active, |d| {

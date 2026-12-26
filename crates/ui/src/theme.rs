@@ -115,6 +115,16 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub(crate) fn selected_tab_background(self, vertical: bool, active: bool) -> Hsla {
+        if !vertical {
+            self.canvas
+        } else if active {
+            self.selected
+        } else {
+            self.inactive_selected
+        }
+    }
+
     pub fn tab_color(self, color: xfm_core::TabColor) -> Hsla {
         use xfm_core::TabColor::*;
         let dark = self.canvas.l < 0.5;
@@ -156,5 +166,16 @@ impl Palette {
             code: color(0x326aab, 0x8ebefa),
             error: color(0xa12828, 0xff9d91),
         }
+    }
+}
+
+#[test]
+fn horizontal_tabs_match_the_address_bar_in_both_panes() {
+    for dark in [false, true] {
+        let p = Palette::new(dark);
+        assert_eq!(p.selected_tab_background(false, true), p.canvas);
+        assert_eq!(p.selected_tab_background(false, false), p.canvas);
+        assert_eq!(p.selected_tab_background(true, true), p.selected);
+        assert_eq!(p.selected_tab_background(true, false), p.inactive_selected);
     }
 }

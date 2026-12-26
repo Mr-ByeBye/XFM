@@ -37,6 +37,8 @@ struct Locale {
     options: Vec<(String, String)>,
     bundled: Bundled,
     external: Vec<Strings>,
+    issues: Vec<PackIssue>,
+    directory: Option<std::path::PathBuf>,
 }
 impl Locale {
     fn lookup<'a>(&'a self, index: usize, key: &'a str) -> &'a str {
@@ -54,36 +56,119 @@ impl Locale {
         self.bundled.get(key).map_or(key, |row| row[language - 1])
     }
 }
-fn read_pack(path: &Path) -> Option<Pack> {
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
+#[derive(Debug)]
+pub struct PackIssue {
+    pub file: String,
+    failure: Failure,
+}
+#[derive(Debug)]
+enum Failure {
+    Message(&'static str),
+    Json(usize, usize),
+}
+impl PackIssue {
+    pub fn reason(&self) -> String {
+        match self.failure {
+            Failure::Message(key) => tr(key).into(),
+            Failure::Json(line, column) => render(
+                "JSON 格式错误, 第 {} 行, 第 {} 列",
+                &[line.to_string(), column.to_string()],
+            ),
+        }
+    }
+}
+pub fn pack_directory() -> Option<&'static Path> {
+    LOCALE.get()?.directory.as_deref()
+}
+pub fn pack_issues() -> &'static [PackIssue] {
+    LOCALE.get().map_or(&[], |l| &l.issues)
+}
+const READ_ERROR: Failure = Failure::Message("无法读取文件, 请使用普通文件并检查权限");
+const DIR_ERROR: Failure = Failure::Message("无法读取语言包目录");
+const LARGE: Failure = Failure::Message("文件超过 1 MiB");
+const MAX_BYTES: u64 = 1_048_576;
+
+fn read_pack(path: &Path, id: &str, budget: u64) -> Result<(Pack, u64), Failure> {
+    let meta = path.symlink_metadata().map_err(|_| READ_ERROR)?;
+    if !meta.is_file() {
+        return Err(READ_ERROR);
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(LARGE);
+    }
+    let total = Failure::Message("语言包总大小超过 8 MiB");
+    if meta.len() > budget {
+        return Err(total);
     }
     let mut data = vec![];
     fs::File::open(path)
-        .ok()?
-        .take(1_048_577)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() > 1_048_576 {
-        return None;
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut data))
+        .map_err(|_| READ_ERROR)?;
+    let bytes = data.len() as u64;
+    if bytes > MAX_BYTES {
+        return Err(LARGE);
     }
-    let pack = match serde_json::from_slice::<Pack>(&data) {
-        Ok(pack) => pack,
-        Err(_) => Pack {
-            name: path.file_stem()?.to_str()?.to_owned(),
-            strings: serde_json::from_slice(&data).ok()?,
+    if bytes > budget {
+        return Err(total);
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Format {
+        Named(Pack),
+        Flat(Strings),
+    }
+    let pack = match serde_json::from_slice(&data) {
+        Ok(Format::Named(pack)) => pack,
+        Ok(Format::Flat(strings)) => Pack {
+            name: id.to_owned(),
+            strings,
         },
+        Err(e) if e.is_data() => {
+            return Err(Failure::Message(
+                "请使用字符串词典或包含 name 和 strings 的对象",
+            ));
+        }
+        Err(e) => return Err(Failure::Json(e.line(), e.column())),
     };
-    if pack.strings.is_empty() {
-        return None;
-    }
     if pack.name.trim().is_empty()
         || pack.name.chars().count() > 30
         || pack.name.chars().any(char::is_control)
     {
-        return None;
+        return Err(Failure::Message(
+            "语言名称需为 1 到 30 个字符, 不能含控制字符",
+        ));
     }
-    Some(pack)
+    Ok((pack, bytes))
+}
+fn pack_files(dir: &Path, issues: &mut Vec<PackIssue>) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut warn = |failure| {
+        issues.push(PackIssue {
+            file: "lang".into(),
+            failure,
+        })
+    };
+    let entries = match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return files,
+        Ok(m) if m.is_dir() => fs::read_dir(dir).ok(),
+        _ => None,
+    };
+    let Some(entries) = entries else {
+        warn(DIR_ERROR);
+        return files;
+    };
+    for (i, entry) in entries.enumerate() {
+        if i == 64 {
+            warn(Failure::Message("仅检查前 64 个目录项"));
+            break;
+        }
+        match entry {
+            Ok(e) => files.push(e.path()),
+            Err(_) => warn(DIR_ERROR),
+        }
+    }
+    files.sort();
+    files
 }
 fn resolve(request: &str, system: &str, options: &[(String, String)]) -> usize {
     let lookup = |s: &str| {
@@ -120,38 +205,44 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
         .collect();
     let bundled = bundled();
     let mut external = Vec::new();
-    if let Some(dir) = root
-        .map(|p| p.join("lang"))
-        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-        && let Ok(entries) = fs::read_dir(dir)
-    {
-        let mut files = entries
-            .flatten()
-            .take(64)
-            .map(|e| e.path())
-            .collect::<Vec<_>>();
-        files.sort();
-        let mut budget = 8 * 1024 * 1024;
-        for path in files {
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
+    let mut issues = Vec::new();
+    if let Some(root) = root {
+        let mut budget = 8 * MAX_BYTES;
+        for path in pack_files(&root.join("lang"), &mut issues) {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut reject = |failure| {
+                issues.push(PackIssue {
+                    file: file.replace(char::is_control, " "),
+                    failure,
+                })
             };
-            if path.extension().is_none_or(|e| e != "json")
-                || id.is_empty()
+            let lower = file.to_ascii_lowercase();
+            if !file.ends_with(".json") {
+                if lower.ends_with(".json") || lower.ends_with(".json.txt") {
+                    reject(Failure::Message("扩展名请使用小写 .json"));
+                }
+                continue;
+            }
+            let id = &file[..file.len() - 5];
+            if id.is_empty()
                 || id.len() > 32
                 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                || options.iter().any(|(k, _)| k.eq_ignore_ascii_case(id))
             {
+                reject(Failure::Message(
+                    "文件名仅支持 1 到 32 个英文字母, 数字或连字符",
+                ));
                 continue;
             }
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if meta.len() > budget {
+            if options.iter().any(|(k, _)| k.eq_ignore_ascii_case(id)) {
+                reject(Failure::Message("语言 ID 与内置或已加载的语言重复"));
                 continue;
             }
-            let Some(mut pack) = read_pack(&path) else {
-                continue;
+            let (mut pack, bytes) = match read_pack(&path, id, budget) {
+                Ok(result) => result,
+                Err(e) => {
+                    reject(e);
+                    continue;
+                }
             };
             pack.strings.retain(|k, v| {
                 bundled.contains_key(k.as_str())
@@ -160,9 +251,10 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
                     && !v.contains('\0')
             });
             if pack.strings.is_empty() {
+                reject(Failure::Message("没有有效译文, 请核对中文键和译文"));
                 continue;
             }
-            budget -= meta.len();
+            budget -= bytes;
             options.push((id.to_owned(), pack.name));
             external.push(pack.strings);
         }
@@ -172,20 +264,27 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
         options,
         bundled,
         external,
+        directory: root.map(|p| p.join("lang")),
+        issues,
         automatic,
         active: AtomicUsize::new(automatic),
     }
 }
 pub fn init(code: &str, root: Option<&Path>, writable: bool, system: &str) -> &'static str {
     LOCALE.get_or_init(|| {
-        if writable
-            && let Some(root) = root
-            && let Err(error) = fs::create_dir(root.join("lang"))
-            && error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            eprintln!("XFM lang: {error}");
+        let failed = writable
+            && root.is_some_and(|p| {
+                fs::create_dir(p.join("lang"))
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists)
+            });
+        let mut locale = load(root, system);
+        if failed && locale.issues.is_empty() {
+            locale.issues.push(PackIssue {
+                file: "lang".into(),
+                failure: DIR_ERROR,
+            });
         }
-        load(root, system)
+        locale
     });
     select(code)
 }
@@ -306,6 +405,12 @@ mod tests {
             ),
             ("de.json", r#"{"删除":"Löschen"}"#),
             ("en-US.json", r#"{"删除":"ignored"}"#),
+            ("es.json", "{\n  x}"),
+            ("empty.json", r#"{"unknown":"x"}"#),
+            ("bad name.json", "{}"),
+            ("bad.json", r#"{"name":" ","strings":{}}"#),
+            ("de.json.txt", "{}"),
+            ("shape.json", r#"{"strings":{"删除":"Löschen"}}"#),
         ];
         for (name, data) in files {
             fs::write(dir.join(name), data).unwrap();
@@ -317,6 +422,19 @@ mod tests {
         fs::remove_dir(dir).unwrap();
         fs::remove_dir(root).unwrap();
         assert_eq!(locale.options.len(), BUILTIN.len() + 2);
+        assert_eq!(locale.issues.len(), 7);
+        let issue = |name: &str| locale.issues.iter().find(|i| i.file == name).unwrap();
+        assert!(matches!(issue("es.json").failure, Failure::Json(2, 3)));
+        for (file, part) in [
+            ("en-US.json", "重复"),
+            ("empty.json", "有效译文"),
+            ("bad name.json", "文件名"),
+            ("bad.json", "语言名称"),
+            ("de.json.txt", "小写"),
+            ("shape.json", "strings"),
+        ] {
+            assert!(matches!(issue(file).failure,Failure::Message(s) if s.contains(part)));
+        }
         assert_eq!(locale.lookup(ENGLISH, "删除"), "Delete");
         assert_eq!(locale.lookup(locale.automatic, "删除"), "Supprimer");
         assert_eq!(locale.lookup(locale.automatic, "新建文件夹"), "New folder");

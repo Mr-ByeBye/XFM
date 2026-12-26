@@ -66,6 +66,8 @@
 
 界面默认跟随系统语言. 在 **设置 > 外观与主题** 中可切换简体中文, 繁体中文, 英语和日语. 在 **设置 > 关于 XFM** 中可检查更新
 
+[添加语言包](locales/README.zh-CN.md) | [法语示例](locales/examples/fr-FR.json)
+
 </details>
 
 <details>
@@ -83,7 +85,7 @@ cargo build -p xfm --release --locked
 
 ---
 
-<p align="center"><a href="https://mr-byebye.github.io/XFM/">官网</a> &nbsp; | &nbsp; <a href="https://mr-byebye.github.io/XFM/#faq">常见问题</a></p>
+<p align="center"><a href="https://mr-byebye.github.io/XFM/">官网</a> &nbsp; | &nbsp; <a href="https://mr-byebye.github.io/XFM/#faq">常见问题</a> &nbsp; | &nbsp; <a href="locales/README.zh-CN.md">添加语言包</a></p>
 
 [反馈问题](https://github.com/Mr-ByeBye/XFM/issues/new)时请注明 XFM 版本, 操作系统和复现步骤. 请遮挡截图中的个人路径
 

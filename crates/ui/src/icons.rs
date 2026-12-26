@@ -82,6 +82,7 @@ color_assets!(
     "menu-color",
     "menu-cut",
     "menu-more",
+    "menu-share",
     "menu-warning",
     "menu-windows",
     "moon",
@@ -167,6 +168,7 @@ const ICONS: &[(&str, &str)] = &[
         "M9 6.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M9 17.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M8 9l13 11M8 15L21 4",
     ),
     ("menu-color", "M3 20l4-1L20 6l-3-3L4 16zM14 6l3 3M12 21h9"),
+    ("menu-share", "M12 15V3m-4 4 4-4 4 4M7 10H4v11h16V10h-3"),
     ("menu-more", "M3 12h2m6 0h2m6 0h2"),
     ("menu-windows", "M3 4l18-2v20L3 20zM11 3v18M3 12h18"),
     (

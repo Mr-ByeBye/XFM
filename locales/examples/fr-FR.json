@@ -1,0 +1,22 @@
+{
+  "name": "Français",
+  "strings": {
+    "文件": "Fichier",
+    "操作": "Actions",
+    "视图": "Affichage",
+    "导航": "Navigation",
+    "收藏夹": "Favoris",
+    "常用目录": "Emplacements",
+    "文件标签": "Étiquettes",
+    "文件驿站 {count}": "Panier {count}",
+    "名称": "Nom",
+    "大小": "Taille",
+    "类型": "Type",
+    "修改时间": "Modifié le",
+    "已选 {count} 项": "{count} éléments sélectionnés",
+    "已选 {} 个标签": "Étiquettes sélectionnées : {}",
+    "打开": "Ouvrir",
+    "复制": "Copier",
+    "取消": "Annuler"
+  }
+}

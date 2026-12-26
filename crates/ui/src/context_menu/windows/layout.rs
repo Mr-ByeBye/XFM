@@ -1,42 +1,7 @@
+use super::super::builtin::DEFAULT;
 use super::*;
 use crate::commands::shortcuts;
 use xfm_platform::{BackgroundAction as Bg, menu_label_key as key};
-
-// 顺序保存稳定的内置标识. ext: 保存的是固定项名称, 从不把名字当作可执行的命令.
-const DEFAULT: &[(&str, &str, &str, &str)] = &[
-    ("open", "打开", "folder", "OpenSelection"),
-    ("tab", "在新标签页打开", "plus", ""),
-    ("other", "在另一面板打开", "dual", ""),
-    ("reveal", "打开所在文件夹并选中", "folder", ""),
-    ("sort", "排序方式", "list", ""),
-    ("view", "查看", "view-details", ""),
-    ("refresh", "刷新当前目录", "refresh", "RefreshDirectory"),
-    ("folder", "新建文件夹", "folder-new", "CreateFolder"),
-    ("create", "新建空文件", "file", "CreateFile"),
-    ("|", "", "", ""),
-    ("cut", "剪切", "menu-cut", "CutItems"),
-    ("copy", "复制", "copy", "CopyItems"),
-    ("paste", "粘贴", "paste", "PasteItems"),
-    ("rename", "重命名", "rename", "RenameItem"),
-    ("batch", "批量重命名...", "batch-rename", "BatchRename"),
-    ("delete", "删除...", "trash", "DeleteSelected"),
-    ("transfer", "双栏操作", "dual", ""),
-    ("|", "", "", ""),
-    ("path", "复制完整路径", "link", ""),
-    ("name", "复制名称", "text", ""),
-    ("favorite", "添加到收藏夹", "star", ""),
-    ("collect", "加入文件驿站", "collection", "AddToCollection"),
-    ("pin", "置顶", "pushpin", ""),
-    ("tags", "文件标签...", "tag", "ManageFileTags"),
-    ("color", "设置名称颜色...", "menu-color", ""),
-    ("terminal", "在此处打开终端", "terminal", ""),
-    ("|", "", "", ""),
-    ("more", "更多选项", "menu-more", ""),
-    ("native", "完整 Windows 菜单...", "menu-windows", ""),
-    ("analyze-space", "空间分析", "disk", "AnalyzeSpace"),
-    ("file-checksum", "文件校验值", "check", "FileChecksum"),
-    ("properties", "属性", "info", "FileDetails"),
-];
 
 pub(crate) fn order(saved: &[String]) -> Vec<String> {
     if saved.is_empty() {

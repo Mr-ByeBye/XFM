@@ -179,6 +179,58 @@ fn read_at(file: &mut (impl Read + Seek), at: u64, n: usize) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Probe {
+    Text,
+    Ambiguous,
+    Binary,
+}
+
+// 未知格式仅探测文件头. 不能把任意字节都能解码的单字节编码当作文本证据
+pub(crate) fn probe(file: &mut (impl Read + Seek), len: u64) -> Result<Probe> {
+    let sample = read_at(file, 0, len.min(8192) as usize)?;
+    let more = len > sample.len() as u64;
+    if sample.is_empty()
+        || [
+            b"%PDF-".as_slice(),
+            b"PK\x03\x04",
+            b"GIF87a",
+            b"GIF89a",
+            b"\x89PNG",
+            b"\xff\xd8\xff",
+            b"\x7fELF",
+            b"SQLite format 3",
+            b"\xd0\xcf\x11\xe0",
+            b"\xff\xfe\x00\x00",
+            b"\x00\x00\xfe\xff",
+        ]
+        .iter()
+        .any(|sig| sample.starts_with(sig))
+    {
+        return Ok(Probe::Binary);
+    }
+    let (codec, skip) = detect(&sample, more, None);
+    let data = &sample[skip..];
+    let end = if more {
+        boundary(data, codec)
+    } else {
+        data.len()
+    };
+    let Some(text) = codec.decode_without_bom_handling_and_without_replacement(&data[..end]) else {
+        return Ok(Probe::Binary);
+    };
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}' | '\u{1b}'))
+    {
+        return Ok(Probe::Binary);
+    }
+    if codec == WINDOWS_1252 || (codec == GB18030 && text.chars().nth(1).is_none()) {
+        return Ok(Probe::Ambiguous);
+    }
+    Ok(Probe::Text)
+}
+
 impl Index {
     fn new(file: &mut (impl Read + Seek), len: u64, manual: Option<Codec>) -> Result<Self> {
         let sample = read_at(file, 0, len.min(BLOCK as u64) as usize)?;

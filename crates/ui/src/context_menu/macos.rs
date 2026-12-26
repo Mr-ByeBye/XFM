@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::display::Display;
-use gpui::{AppContext, ClipboardItem, Context, Pixels, Point, Window};
+use gpui::{AppContext, Context, Pixels, Point, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use xfm_core::{Entry, Kind};
 use xfm_platform::{BackgroundAction as Background, MacMenuItem};
@@ -520,27 +520,7 @@ impl Workspace {
                 self.path_command(pane, command, paths[0].clone(), window, cx)
             }
             Command::File(command) => self.file_command(pane, command, entry, window, cx),
-            Command::CopyText { names } => {
-                let lines = paths
-                    .iter()
-                    .map(|path| {
-                        let path = path.as_path();
-                        if names {
-                            path.file_name().unwrap_or(path.as_os_str()).to_str()
-                        } else {
-                            path.to_str()
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(lines) = lines {
-                    cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
-                } else {
-                    self.shell_menu_feedback(
-                        xfm_core::tr("路径或名称含有无法复制为文本的字符"),
-                        cx,
-                    );
-                }
-            }
+            Command::CopyText { names } => self.copy_menu_text(&paths, names, cx),
             Command::System(command) => {
                 let platform = self.browser.platform.clone();
                 let target_directory = entry

@@ -382,9 +382,12 @@ impl Layout {
         let flush = !self.overflow
             && (self.cells.iter().map(|(_, w)| *w).sum::<f32>() - self.viewport).abs() < 1.;
         for (index, &(key, width)) in self.cells.iter().enumerate() {
-            // 末列贴边时由面板统一画线, 列宽手柄内移, 不与双栏拖动区抢事件
+            // 末列贴边时由面板统一画线, 列宽手柄内移, 避开双栏和右侧标签的拖动区
             let at_edge = flush && index + 1 == self.cells.len();
-            let inset = if at_edge && workspace.dual && !workspace.stacked && id == PaneId::Left {
+            let inset = if at_edge
+                && (workspace.tabs_on_right(id)
+                    || (workspace.dual && !workspace.stacked && id == PaneId::Left))
+            {
                 theme::DIVIDER * 0.5
             } else {
                 px(0.)

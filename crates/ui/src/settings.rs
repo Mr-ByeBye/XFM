@@ -247,6 +247,8 @@ pub struct Settings {
     choosing_home: bool,
     home_error: bool,
     thumbnail_notice: Option<&'static str>,
+    language_guide: bool,
+    language_open_failed: bool,
     hidden_menu_input: Entity<InputState>,
     #[cfg(windows)]
     menu_group_input: Entity<InputState>,
@@ -406,6 +408,8 @@ impl Workspace {
                         choosing_home: false,
                         home_error: false,
                         thumbnail_notice: None,
+                        language_guide: false,
+                        language_open_failed: false,
                         toolbar_selection: None,
                         toolbar_visible_scroll: Default::default(),
                         catalog: Default::default(),
@@ -564,12 +568,72 @@ impl Settings {
                 }
                 menu
             });
-        setting_row(
-            xfm_core::tr("界面语言"),
-            xfm_core::tr("切换立即生效, 新增或修改语言包后请重启 XFM"),
+        use xfm_core::{i18n, tr};
+        let row = setting_row(
+            tr("界面语言"),
+            tr("切换立即生效, 新增或修改语言包后请重启 XFM"),
             p,
             button,
-        )
+        );
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(theme::GAP)
+            .child(
+                Button::new("open-lang")
+                    .small()
+                    .outline()
+                    .label(tr("打开语言包目录"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Some(owner) = this.owner.upgrade() else {
+                            return;
+                        };
+                        let platform = owner.read(cx).browser.platform.clone();
+                        let task = cx.background_spawn(async move {
+                            i18n::pack_directory().is_some_and(|path| {
+                                path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                                    && platform.open(path).is_ok()
+                            })
+                        });
+                        cx.spawn(async move |weak, cx| {
+                            let failed = !task.await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.language_open_failed = failed;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            )
+            .child(
+                Button::new("lang-guide")
+                    .small()
+                    .outline()
+                    .label(if self.language_guide {
+                        tr("收起教程")
+                    } else {
+                        tr("制作语言包教程")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.language_guide = !this.language_guide;
+                        cx.notify();
+                    })),
+            );
+        let details = div().px(theme::INSET).pb(theme::GAP).flex().flex_col().gap(theme::GAP)
+            .text_size(theme::SMALL_TEXT).whitespace_normal().child(actions)
+            .when(self.language_open_failed,|d|d.child(div().text_color(p.error).child(tr("无法打开语言包目录"))))
+            .when(self.language_guide,|d|d.child(
+                div().border_l_2().border_color(p.accent).pl(theme::INSET).flex().flex_col().gap(theme::GAP)
+                .child(Link::new("lang-template").href("https://raw.githubusercontent.com/Mr-ByeBye/XFM/main/locales/en-US.json").text_color(p.accent).underline().child(tr("下载英文模板")))
+                .child(tr("1. 将 en-US.json 另存为新语言 ID, 如 fr-FR.json"))
+                .child(tr("2. 保留左侧中文键, 只翻译右侧英文, 保持占位符和顺序不变"))
+                .child(div().text_color(p.muted).child(r#""名称": "Name"  ->  "名称": "Nom""#))
+                .child(tr("3. 以 UTF-8 无 BOM 保存到语言包目录, 重启 XFM 后选择新语言"))))
+            .when(!i18n::pack_issues().is_empty(), |d|d.child(
+                div().flex().flex_col().gap(px(3.)).text_color(p.error)
+                .child(tr("语言包加载失败"))
+                .children(i18n::pack_issues().iter().map(|issue|div().child(format!("{} - {}",issue.file,issue.reason()))))));
+        div().child(row).child(details)
     }
     fn show_category(&mut self, category: Category, cx: &mut Context<Self>) {
         self.category = category;

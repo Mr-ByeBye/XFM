@@ -547,9 +547,8 @@ impl Workspace {
                     p.border,
                     cx,
                 )
-                .absolute()
-                .top_0()
-                .left(edge - theme::DIVIDER * 0.5),
+                .map(|handle| crate::window::split::anchor(handle, false))
+                .left(edge),
             );
         }
         row = row.child(handles.w(edge.max(px(width))));

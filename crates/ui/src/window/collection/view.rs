@@ -546,7 +546,12 @@ impl Workspace {
             })
             .child(bar)
             .when(expanded, |d| d.child(self.collection_view(width, cx)))
-            .child(track(self.collection.panel.clone()));
+            .child(track(self.collection.panel.clone()))
+            .child(
+                self.resize_handle(ResizeDrag::Station, "station-divider", p.border, cx)
+                    .map(|handle| split::anchor(handle, true))
+                    .top_0(),
+            );
         #[cfg(target_os = "macos")]
         let station = station.on_drop(cx.listener(Self::station_drop));
         station

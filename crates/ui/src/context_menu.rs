@@ -6,7 +6,9 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{PopupMenu, PopupMenuItem},
 };
-use xfm_core::{Entry, Kind};
+use xfm_core::Entry;
+#[cfg(windows)]
+use xfm_core::Kind;
 
 use crate::{
     operations::FileCommand,
@@ -14,6 +16,8 @@ use crate::{
     window::{PaneId, Workspace},
 };
 
+mod builtin;
+pub(crate) use builtin::file_menu;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(windows)]
@@ -126,284 +130,8 @@ enum PathCommand {
     OpenTab,
     Reveal,
     OpenOther,
-    CopyPath,
-    CopyName,
     AddFavorite { file: bool },
     Refresh,
-}
-
-pub fn file_menu(
-    mut menu: PopupMenu,
-    pane: PaneId,
-    current: &Path,
-    entry: Option<Entry>,
-    view: gpui::WeakEntity<Workspace>,
-    cx: &gpui::App,
-) -> PopupMenu {
-    let path = entry
-        .as_ref()
-        .map_or(current, |entry| entry.path.as_path())
-        .to_owned();
-    let directory = entry
-        .as_ref()
-        .is_none_or(|entry| entry.kind == Kind::Directory);
-    let blank = entry.is_none();
-    if let Some(entry) = entry.clone() {
-        let view = view.clone();
-        let enabled =
-            directory || matches!(entry.kind, Kind::File | Kind::Application) || entry.symlink;
-        menu = menu.item(
-            PopupMenuItem::new(xfm_core::tr("打开"))
-                .disabled(!enabled)
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |workspace, cx| {
-                        workspace.open_item(pane, entry.clone(), window, cx)
-                    });
-                }),
-        );
-    }
-    if let Some(hit) = entry.clone()
-        && view
-            .upgrade()
-            .is_some_and(|v| !v.read(cx).desktop.view.hide_collection)
-    {
-        let view = view.clone();
-        menu = menu.item(PopupMenuItem::new(xfm_core::tr("加入文件驿站")).on_click(
-            move |_, w, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.collect_paths(this.menu_paths(pane, Some(&hit)), w, cx);
-                });
-            },
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use crate::inspector::Tool;
-        for (label, tool) in [
-            ("属性", Tool::FileDetails),
-            if directory {
-                ("空间分析", Tool::AnalyzeSpace)
-            } else {
-                ("文件校验值", Tool::FileChecksum)
-            },
-        ] {
-            let target = entry.clone();
-            let view = view.clone();
-            menu = menu.item(
-                PopupMenuItem::new(xfm_core::tr(label)).on_click(move |_, w, cx| {
-                    let _ = view.update(cx, |ws, cx| {
-                        let paths = ws.menu_paths(pane, target.as_ref());
-                        ws.show_inspector(tool, Some(paths), w, cx)
-                    });
-                }),
-            );
-        }
-    }
-    if pane == PaneId::Results && !blank {
-        let view = view.clone();
-        let path = path.clone();
-        menu = menu.item(
-            PopupMenuItem::new(xfm_core::tr("打开所在文件夹并选中")).on_click(
-                move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.path_command(pane, PathCommand::Reveal, path.clone(), window, cx)
-                    });
-                },
-            ),
-        );
-    }
-    for (label, command, enabled) in [
-        (
-            xfm_core::tr("在新标签页打开"),
-            PathCommand::OpenTab,
-            directory,
-        ),
-        (
-            xfm_core::tr("在另一面板打开"),
-            PathCommand::OpenOther,
-            directory,
-        ),
-        (
-            if blank {
-                xfm_core::tr("复制当前目录路径")
-            } else {
-                xfm_core::tr("复制完整路径")
-            },
-            PathCommand::CopyPath,
-            path.to_str().is_some(),
-        ),
-        (
-            xfm_core::tr("复制名称"),
-            PathCommand::CopyName,
-            path.file_name().is_some_and(|name| name.to_str().is_some()),
-        ),
-        (
-            if blank {
-                xfm_core::tr("收藏当前目录")
-            } else {
-                xfm_core::tr("添加到收藏夹")
-            },
-            PathCommand::AddFavorite { file: !directory },
-            entry.as_ref().is_none_or(|entry| {
-                matches!(entry.kind, Kind::Directory | Kind::File | Kind::Application)
-            }),
-        ),
-        (
-            if pane == PaneId::Results {
-                xfm_core::tr("刷新搜索结果")
-            } else {
-                xfm_core::tr("刷新当前目录")
-            },
-            PathCommand::Refresh,
-            true,
-        ),
-    ] {
-        if pane == PaneId::Results && blank && !matches!(command, PathCommand::Refresh) {
-            continue;
-        }
-        if blank && matches!(command, PathCommand::CopyName) {
-            continue;
-        }
-        let view = view.clone();
-        let path = path.clone();
-        menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
-            move |_, window, cx| {
-                let _ = view.update(cx, |workspace, cx| {
-                    workspace.path_command(pane, command, path.clone(), window, cx)
-                });
-            },
-        ));
-    }
-    if let Some(hit) = entry.as_ref()
-        && let Some(entity) = view.upgrade()
-    {
-        let main = entity.read(cx);
-        let paths = main.menu_paths(pane, Some(hit));
-        let label = if main.marks.all_pinned(&paths) {
-            xfm_core::tr("取消置顶")
-        } else {
-            xfm_core::tr("置顶")
-        };
-        #[cfg(target_os = "macos")]
-        {
-            let owner = view.clone();
-            let targets = paths.clone();
-            menu = menu.item(PopupMenuItem::new(xfm_core::tr("分享...")).on_click(
-                move |_, w, cx| {
-                    let _ = owner.update(cx, |ws, cx| ws.share_files(&targets, w, cx));
-                },
-            ));
-            let owner = view.clone();
-            let targets = paths.clone();
-            menu = menu.item(
-                PopupMenuItem::new(xfm_core::tr("在 Finder 中显示")).on_click(move |_, w, cx| {
-                    let _ = owner.update(cx, |ws, cx| ws.reveal_in_finder(targets.clone(), w, cx));
-                }),
-            );
-        }
-        let pins = paths.clone();
-        let pin_view = view.clone();
-        if view
-            .upgrade()
-            .is_some_and(|v| !v.read(cx).desktop.quick_tools.disable_tags)
-        {
-            let tag_view = view.clone();
-            let tag_paths = std::sync::Arc::new(paths.clone());
-            menu = menu.item(PopupMenuItem::new(xfm_core::tr("文件标签...")).on_click(
-                move |_, w, cx| {
-                    let _ =
-                        tag_view.update(cx, |this, cx| this.edit_tags(tag_paths.clone(), w, cx));
-                },
-            ));
-        }
-        let color_view = view.clone();
-        menu = menu
-            .item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                let _ = pin_view.update(cx, |this, cx| this.toggle_pin(&pins, w, cx));
-            }))
-            .item(
-                PopupMenuItem::new(xfm_core::tr("设置名称颜色...")).on_click(move |_, w, cx| {
-                    let _ = color_view.update(cx, |this, cx| this.file_color(paths.clone(), w, cx));
-                }),
-            );
-    }
-    menu = menu.separator();
-    let tree_paste = !blank
-        && view
-            .upgrade()
-            .is_some_and(|v| v.read(cx).pane(pane).tab().tree_active());
-    let paste_label = if tree_paste || (cfg!(windows) && !blank && directory) {
-        if directory {
-            xfm_core::tr("粘贴到此文件夹")
-        } else {
-            xfm_core::tr("粘贴到所在文件夹")
-        }
-    } else {
-        xfm_core::tr("粘贴到当前目录")
-    };
-    for (label, command, show) in [
-        (xfm_core::tr("新建文件夹"), FileCommand::Create(true), blank),
-        (
-            xfm_core::tr("新建空文件"),
-            FileCommand::Create(false),
-            blank,
-        ),
-        (
-            xfm_core::tr(crate::operations::COPY_FILES_LABEL),
-            FileCommand::Copy,
-            !blank,
-        ),
-        (xfm_core::tr("剪切"), FileCommand::Cut, !blank),
-        (
-            xfm_core::tr("移动到另一面板"),
-            FileCommand::MoveOther,
-            !blank,
-        ),
-        (paste_label, FileCommand::Paste, true),
-        (xfm_core::tr("重命名"), FileCommand::Rename, !blank),
-        (
-            xfm_core::tr("批量重命名..."),
-            FileCommand::BatchRename,
-            !blank,
-        ),
-        (xfm_core::tr("删除..."), FileCommand::Delete(None), !blank),
-        (
-            if pane == PaneId::Results {
-                xfm_core::tr("复制到活动面板")
-            } else {
-                xfm_core::tr("复制到另一面板")
-            },
-            FileCommand::CopyOther,
-            !blank,
-        ),
-    ] {
-        if pane == PaneId::Results && matches!(command, FileCommand::Create(_) | FileCommand::Paste)
-        {
-            continue;
-        }
-        if show {
-            let hit = entry.clone();
-            let enabled = view
-                .upgrade()
-                .is_some_and(|view| view.read(cx).can_file_command(pane, command, hit.as_ref()));
-            let view = view.clone();
-            menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
-                move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        if matches!(command, FileCommand::Paste)
-                            && hit.is_some()
-                            && tree_paste != this.pane(pane).tab().tree_active()
-                        {
-                            this.shell_menu_feedback(xfm_core::tr("目标目录已改变"), cx);
-                            return;
-                        }
-                        this.file_command(pane, command, hit.clone(), window, cx)
-                    });
-                },
-            ));
-        }
-    }
-    menu
 }
 
 #[derive(Clone, Copy)]
@@ -445,6 +173,25 @@ pub fn favorite_menu(
 }
 
 impl Workspace {
+    fn copy_menu_text(&mut self, paths: &[PathBuf], names: bool, cx: &mut Context<Self>) {
+        let lines = paths
+            .iter()
+            .map(|path| {
+                if names {
+                    path.file_name().unwrap_or(path.as_os_str()).to_str()
+                } else {
+                    path.to_str()
+                }
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(lines) = lines {
+            let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+            cx.write_to_clipboard(ClipboardItem::new_string(lines.join(newline)));
+        } else {
+            self.shell_menu_feedback(xfm_core::tr("路径或名称含有无法复制为文本的字符"), cx);
+        }
+    }
+
     fn path_command(
         &mut self,
         pane: PaneId,
@@ -475,16 +222,6 @@ impl Workspace {
                 self.navigate(dest.other(), path, window, cx);
                 self.pane(dest.other()).list_focus.focus(window);
                 self.remember(window);
-            }
-            PathCommand::CopyPath => {
-                if let Some(text) = path.to_str() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                }
-            }
-            PathCommand::CopyName => {
-                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.to_owned()));
-                }
             }
             PathCommand::AddFavorite { file } => self.add_favorite_target(path, file, window, cx),
             PathCommand::Refresh => self.refresh_directory(pane, window, cx),

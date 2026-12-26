@@ -688,6 +688,7 @@ pub(crate) struct Preview {
     draft: Option<Arc<RenderImage>>,
     source: Option<(u32, u32)>,
     reason: &'static str,
+    text_offer: Option<xfm_platform::FileStamp>,
     zoom: Option<f32>,
     offset: Point<Pixels>,
     grab: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -779,6 +780,7 @@ impl Preview {
             draft: None,
             source: None,
             reason: xfm_core::tr("正在加载"),
+            text_offer: None,
             zoom: None,
             offset: Point::default(),
             grab: None,
@@ -980,6 +982,7 @@ impl Preview {
             self.media_info.reset();
         }
         self.network.offer = false;
+        self.text_offer = None;
         self.network.held = false;
         self.task = None;
         self.serial = self.serial.wrapping_add(1);
@@ -1026,7 +1029,6 @@ impl Preview {
         self.load_provider(high, window, cx);
     }
     fn load_provider(&mut self, high: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let serial = self.serial;
         #[cfg(target_os = "macos")]
         let quick_look::MacRequest {
             native_view,
@@ -1175,6 +1177,18 @@ impl Preview {
         } else {
             provider.request(self.entry.clone(), self.edge, station, show_hidden)
         };
+        self.receive_content(rx, high, show_hidden, window, cx);
+    }
+
+    fn receive_content(
+        &mut self,
+        rx: async_channel::Receiver<Output<Arc<RenderImage>>>,
+        high: bool,
+        show_hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let serial = self.serial;
         let deadline = cx.background_executor().timer(loading::FIRST_CONTENT_LIMIT);
         self.task = Some(cx.spawn_in(window, async move |weak, cx| {
             let mut responses = loading::Responses::new(rx, deadline);
@@ -1390,6 +1404,11 @@ impl Preview {
                             this.network.remote = true;
                             this.network.offer = true;
                             this.reason = reason;
+                            std::time::Duration::ZERO
+                        }
+                        Output::TextOffer(stamp) => {
+                            this.text_offer = Some(stamp);
+                            this.reason = xfm_core::tr("文件信息");
                             std::time::Duration::ZERO
                         }
                         Output::Info(icon, reason) => {
@@ -1848,6 +1867,26 @@ impl Render for Preview {
                         .and_then(modified_text)
                         .unwrap_or_default(),
                 );
+        }
+        if let Some(stamp) = self.text_offer {
+            use gpui_component::{Sizable, button::Button};
+            let serial = self.serial;
+            stage = stage.child(
+                Button::new("preview-as-text")
+                    .small()
+                    .label(xfm_core::tr("以文本方式预览"))
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        if this.serial != serial || this.text_offer != Some(stamp) {
+                            return;
+                        }
+                        let Some(provider) = &this.provider else {
+                            return;
+                        };
+                        let rx = provider.request_local_text(this.displayed_entry().clone(), stamp);
+                        this.reset_content(win);
+                        this.receive_content(rx, false, false, win, cx);
+                    })),
+            );
         }
         if (!embedded || self.album_single())
             && self.source.is_none()

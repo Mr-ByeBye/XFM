@@ -301,3 +301,33 @@ fn returning_to_table_picks_up_appends_without_reparsing_during_follow() {
     };
     assert_eq!(slice.table.unwrap().cells[&(3, 1)].text, "3");
 }
+
+#[test]
+fn unknown_format_probe_is_bounded_and_respects_character_boundaries() {
+    for (bytes, expected) in [
+        (b"(defun c:demo () (princ))".as_slice(), Probe::Text),
+        ("中文\r\n测试".as_bytes(), Probe::Text),
+        (b"\xd6\xd0\xce\xc4", Probe::Text),
+        (b"\xff\xfeA\0B\0", Probe::Text),
+        (b"\xfe\xff\0A\0B", Probe::Text),
+        (b"a\0b\0c\0", Probe::Text),
+        (b"caf\xe9", Probe::Ambiguous),
+        (b"x\0z", Probe::Binary),
+        (b"GIF89a12345", Probe::Binary),
+        (b"%PDF-1.5\n", Probe::Binary),
+        (b"\x7fELF", Probe::Binary),
+        (b"PK\x03\x04", Probe::Binary),
+        (b"\x00\x01\x02\x03", Probe::Binary),
+        (b"", Probe::Binary),
+    ] {
+        assert_eq!(
+            probe(&mut Cursor::new(bytes), bytes.len() as u64).unwrap(),
+            expected,
+            "{bytes:?}"
+        );
+    }
+    let bytes = format!("{}中文", "a".repeat(8191));
+    let mut file = Cursor::new(bytes.as_bytes());
+    assert_eq!(probe(&mut file, bytes.len() as u64).unwrap(), Probe::Text);
+    assert_eq!(file.position(), 8192);
+}

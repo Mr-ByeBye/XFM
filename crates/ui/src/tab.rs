@@ -12,6 +12,8 @@ pub(crate) type Hits = std::collections::HashMap<PathBuf, (String, String)>;
 pub struct Listing {
     pub directory: Directory,
     pub(crate) has_folders: bool,
+    // 地址栏只遵循隐藏项设置, 不受列表的名称和类型筛选影响
+    address_has_folders: bool,
     pub(crate) max_size: u64,
     pub(crate) hits: Option<Arc<Hits>>,
     pub(crate) branches: Option<Arc<crate::tree::Branches>>,
@@ -40,15 +42,22 @@ impl Listing {
         let order: Arc<[usize]> = directory
             .filtered_order(sort, &xfm_core::NameFilter::new(text))
             .into();
+        let has_folders = order
+            .iter()
+            .any(|i| directory.entries[*i].kind == xfm_core::Kind::Directory);
+        let address_has_folders = has_folders
+            || (!text.is_empty()
+                && directory.entries.iter().any(|e| {
+                    e.kind == xfm_core::Kind::Directory && (sort.show_hidden || !e.hidden)
+                }));
         Self {
             max_size: order
                 .iter()
                 .filter_map(|&i| directory.entries[i].size)
                 .max()
                 .unwrap_or_default(),
-            has_folders: order
-                .iter()
-                .any(|i| directory.entries[*i].kind == xfm_core::Kind::Directory),
+            has_folders,
+            address_has_folders,
             directory,
             hits: None,
             branches: None,
@@ -215,6 +224,11 @@ impl DirectoryTab {
 
     pub fn path(&self) -> &Path {
         self.navigation.path()
+    }
+
+    pub(crate) fn show_child_arrow(&self) -> bool {
+        self.normal_listing()
+            .is_some_and(|list| list.address_has_folders)
     }
 
     pub(crate) fn virtual_location(&self) -> bool {
@@ -558,6 +572,33 @@ mod tests {
             },
             Sort::default(),
         )
+    }
+
+    #[test]
+    fn child_arrow_follows_the_directory_even_when_the_list_is_filtered() {
+        let mut tab = DirectoryTab::new(0, "next".into());
+        tab.sort.show_hidden = false;
+        assert!(!tab.show_child_arrow());
+        tab.finish_read(pending_list(&[]), false);
+        assert!(!tab.show_child_arrow());
+        let files = pending_list(&["file.txt"]);
+        tab.finish_read(files.clone(), true);
+        assert!(!tab.show_child_arrow());
+
+        let mut dir = pending_list(&["file.txt", "folder"]).directory;
+        Arc::make_mut(&mut dir.entries)[1].kind = xfm_core::Kind::Directory;
+        let filtered = Listing::filtered(dir.clone(), tab.sort, "file.txt");
+        assert!(!filtered.has_folders);
+        tab.finish_read(filtered, true);
+        assert!(tab.show_child_arrow());
+        Arc::make_mut(&mut dir.entries)[1].hidden = true;
+        tab.finish_read(Listing::new(dir.clone(), tab.sort), true);
+        assert!(!tab.show_child_arrow());
+        tab.sort.show_hidden = true;
+        tab.finish_read(Listing::new(dir, tab.sort), true);
+        assert!(tab.show_child_arrow());
+        tab.finish_read(files, true);
+        assert!(!tab.show_child_arrow());
     }
 
     #[cfg(windows)]

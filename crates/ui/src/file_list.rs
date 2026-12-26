@@ -407,7 +407,6 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
     let native_right = workspace.macos_settings.native_menu && id != PaneId::Results;
     #[cfg(windows)]
     let native_right = true;
-    let current = tab.path().to_owned();
     let editing = workspace.operations.inline_rename(id, tab.id).is_some();
     let list_bounds = workspace.list_bounds[id.index()].clone();
     #[cfg(target_os = "macos")]
@@ -690,14 +689,7 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                     if native {
                         return menu;
                     }
-                    crate::context_menu::file_menu(
-                        menu,
-                        id,
-                        &current,
-                        _target,
-                        menu_view.clone(),
-                        cx,
-                    )
+                    crate::context_menu::file_menu(menu, id, _target, menu_view.clone(), window, cx)
                 })
                 .into_any_element()
             }
@@ -1639,46 +1631,25 @@ pub fn selection_summary(workspace: &Workspace, id: PaneId) -> Option<String> {
         return None;
     }
     if count > 1 {
-        if let Some(slot) = slot {
-            return Some(xfm_core::i18n::render(
-                "合计 {}",
-                &[folder_text(slot.total(tab))],
-            ));
-        }
-        // 没有启用目录统计时只展示选中名称, 避免在每帧扫描整个列表.
-        let mut names = selection
-            .paths()
-            .take(3)
-            .map(|p| p.file_name().unwrap_or_default().to_string_lossy())
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        let mut names = names.join(", ");
-        if count > 3 {
-            names.push_str("...")
-        }
-        return Some(names);
+        return slot.map(|slot| xfm_core::i18n::render("合计 {}", &[folder_text(slot.total(tab))]));
     }
     let listing = tab.visible()?;
     let row = listing.row_for(selection.single_path()?)?;
     let entry = listing.entry(row)?;
+    Some(selection_details(entry, size_text(entry, row, tab, slot)))
+}
 
-    let name = if tab.search.recursive() || tab.tree_active() {
-        entry.path.to_string_lossy()
-    } else {
-        entry.name.to_string_lossy()
-    }
-    .into_owned();
-    let size = size_text(entry, row, tab, slot);
+fn selection_details(entry: &Entry, size: String) -> String {
     if size == "-" {
-        Some(xfm_core::i18n::render(
-            "{}  |  {}  |  修改于 {}",
-            &[name, kind_text(entry), modification_text(entry)],
-        ))
+        xfm_core::i18n::render(
+            "{}  |  修改于 {}",
+            &[kind_text(entry), modification_text(entry)],
+        )
     } else {
-        Some(xfm_core::i18n::render(
-            "{}  |  {}  |  大小 {}  |  修改于 {}",
-            &[name, kind_text(entry), size, modification_text(entry)],
-        ))
+        xfm_core::i18n::render(
+            "{}  |  大小 {}  |  修改于 {}",
+            &[kind_text(entry), size, modification_text(entry)],
+        )
     }
 }
 
@@ -1760,6 +1731,29 @@ pub(crate) use xfm_core::format_size;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_details_do_not_repeat_the_filename_or_path() {
+        let mut entry = Entry {
+            path: "parent123/sample456.epub".into(),
+            name: "sample456.epub".into(),
+            extension: Some("epub".into()),
+            kind: Kind::File,
+            symlink: false,
+            hidden: false,
+            size: Some(512),
+            modified: Some(UNIX_EPOCH),
+            details: Default::default(),
+        };
+        let text = selection_details(&entry, "512 B".into());
+        assert!(text.contains("512 B") && text.contains(&kind_text(&entry)));
+        assert!(text.contains(&modification_text(&entry)));
+        assert!(!text.contains("sample456") && !text.contains("parent123"));
+        entry.kind = Kind::Directory;
+        let text = selection_details(&entry, "-".into());
+        assert!(text.contains(&kind_text(&entry)) && text.contains(&modification_text(&entry)));
+        assert!(!text.contains("sample456") && !text.contains("parent123"));
+    }
 
     #[test]
     fn rename_requires_a_plain_single_click_within_the_name() {

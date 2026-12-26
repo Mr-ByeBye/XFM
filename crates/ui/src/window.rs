@@ -16,7 +16,7 @@ pub(crate) mod privacy;
 #[cfg(feature = "perf-probe")]
 mod probe;
 mod quick;
-mod split;
+pub(crate) mod split;
 mod terminal;
 pub(crate) mod toolbar;
 mod tools;
@@ -1609,6 +1609,8 @@ impl Workspace {
             ResizeDrag::Panes { .. }
                 | ResizeDrag::Stacked { .. }
                 | ResizeDrag::Sidebar { .. }
+                | ResizeDrag::Tabs { .. }
+                | ResizeDrag::Station
                 | ResizeDrag::BrowserColumn { .. }
                 | ResizeDrag::Preview { .. }
                 | ResizeDrag::Tools { .. }
@@ -1858,14 +1860,20 @@ impl Workspace {
     }
 
     fn tab_widths(&self, id: PaneId, width: f32) -> (f32, f32, f32) {
-        let max = (width - 210. - f32::from(theme::DIVIDER)).clamp(100., 320.);
-        let extent = f32::from(self.desktop.view.tab_widths[id.index()]).clamp(100., max);
-        let inner = if self.desktop.view.vertical_tabs {
-            (width - extent - f32::from(theme::DIVIDER)).max(1.)
-        } else {
-            width
-        };
-        (extent, max, inner)
+        let view = &self.desktop.view;
+        split::tab_widths(width, view.tab_widths[id.index()], view.vertical_tabs)
+    }
+
+    pub(crate) fn tabs_on_right(&self, id: PaneId) -> bool {
+        let view = &self.desktop.view;
+        view.vertical_tabs
+            && match view.tab_sides.get(id.index()) {
+                Some(xfm_core::TabSide::Auto) => {
+                    self.dual_visible() && !self.stacked && id == PaneId::Right
+                }
+                Some(xfm_core::TabSide::Right) => true,
+                _ => false,
+            }
     }
 
     fn panel(
@@ -1875,13 +1883,6 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let view = &self.desktop.view;
-        let vertical = view.vertical_tabs;
-        let right = match view.tab_sides[id.index()] {
-            xfm_core::TabSide::Auto => self.dual_visible() && !self.stacked && id == PaneId::Right,
-            xfm_core::TabSide::Left => false,
-            xfm_core::TabSide::Right => true,
-        };
         let (extent, max, inner) = self.tab_widths(id, width);
         let tabs = crate::tab_strip::render(id, self, cx);
         let body = self.panel_body(id, inner, window, cx);
@@ -1893,9 +1894,10 @@ impl Workspace {
             .flex()
             .flex_none();
         let wrap = Self::mouse_history(Some(id), wrap, cx);
-        if !vertical {
+        if !self.desktop.view.vertical_tabs {
             return wrap.flex_col().child(tabs).child(body.flex_1().min_h_0());
         }
+        let right = self.tabs_on_right(id);
         let rail = div()
             .w(px(extent))
             .flex_none()
@@ -1913,11 +1915,12 @@ impl Workspace {
             self.palette.border,
             cx,
         );
-        if right {
-            wrap.child(body).child(handle).child(rail)
+        let (wrap, side) = if right {
+            (wrap.child(body).child(rail), xfm_core::ToolPosition::Right)
         } else {
-            wrap.child(rail).child(handle).child(body)
-        }
+            (wrap.child(rail).child(body), xfm_core::ToolPosition::Left)
+        };
+        wrap.relative().child(split::dock(handle, side, extent))
     }
 
     fn panel_body(
@@ -1940,8 +1943,12 @@ impl Workspace {
             .flex_col()
             .bg(p.canvas)
             .border_t_2()
-            // 活动标识只保留在当前标签和选中行, 不再给整栏重复画强调线
-            .border_color(p.chrome)
+            // 保留顶部间距, 切换标签布局时地址栏上方也保持同色
+            .border_color(if tab.analysis.is_some() {
+                p.chrome
+            } else {
+                p.canvas
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -2411,10 +2418,8 @@ impl Render for Workspace {
                             p.border,
                             cx,
                         )
-                        .absolute()
-                        .left_0()
-                        .top(gpui::relative(self.stacked_split))
-                        .mt(-theme::DIVIDER * 0.5),
+                        .map(|handle| split::anchor(handle, true))
+                        .top(gpui::relative(self.stacked_split)),
                     ),
             );
         } else if dual {
@@ -2432,9 +2437,8 @@ impl Render for Workspace {
                         p.border,
                         cx,
                     )
-                    .absolute()
-                    .top_0()
-                    .left(px(left) - theme::DIVIDER * 0.5),
+                    .map(|handle| split::anchor(handle, false))
+                    .left(px(left)),
                 );
         } else {
             files = files.child(self.panel(self.active, left, window, cx));

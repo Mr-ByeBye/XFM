@@ -119,6 +119,7 @@ pub enum Output<I> {
     Network(&'static str),
     /// 文件来源已确认为网络位置, 还没有实际内容, 不能解除首帧超时.
     NetworkSource,
+    TextOffer(xfm_platform::FileStamp),
     Info(Option<I>, &'static str),
 }
 
@@ -137,6 +138,7 @@ pub struct PaneOptions {
 }
 
 enum Target {
+    LocalText(xfm_platform::FileStamp),
     Window(Option<StationSource>),
     Jpeg(Box<dyn Fn((u32, u32)) -> u32 + Send + Sync>),
     Pane(PaneOptions),
@@ -336,6 +338,14 @@ impl<I: Clone + Send + 'static> Provider<I> {
         self.enqueue(file, edge, Target::Window(Some(source)), size, false)
     }
 
+    pub fn request_local_text(
+        &self,
+        file: Entry,
+        stamp: xfm_platform::FileStamp,
+    ) -> Receiver<Output<I>> {
+        self.enqueue(file, 0, Target::LocalText(stamp), 0, false)
+    }
+
     fn enqueue(
         &self,
         file: Entry,
@@ -461,18 +471,38 @@ impl<I: Clone + Send + 'static> Request<I> {
         }
         Some(())
     }
-    fn text_session(&self, platform: &dyn Platform, ext: &str) -> Result<(), &'static str> {
+    fn text_session(&self, platform: &dyn Platform, ext: Option<&str>) -> Result<(), &'static str> {
         use document::stream::{Action, Session, Update};
         use futures_lite::future::{block_on, or};
         let open = || {
             xfm_filesystem::preview::local_text(platform, &self.file.path).map_err(|_| READ_ERROR)
         };
         let (mut file, stamp) = open()?;
+        if let Target::LocalText(expected) = self.target {
+            if stamp != expected {
+                return Err("文件已变化, 请重新加载");
+            }
+        } else if ext.is_none() {
+            use document::stream::{Probe, probe};
+            match probe(&mut file, stamp.bytes)? {
+                Probe::Binary => return Err("文件信息"),
+                Probe::Ambiguous => {
+                    let _ = self.out.send_blocking(Output::TextOffer(stamp));
+                    return Ok(());
+                }
+                Probe::Text => {}
+            }
+        }
+        if self.out.is_closed() {
+            return Ok(());
+        }
+        let verify = ext.is_none() || matches!(ext, Some("csv" | "tsv"));
+        let ext = ext.unwrap_or("txt");
         let mut state = Session::start(&mut file, stamp, None)?;
         let head = state.request(&mut file, stamp, ext, Action::Around(0), || {
             self.out.is_closed()
         })?;
-        if matches!(ext, "csv" | "tsv")
+        if verify
             && platform
                 .file_ops()
                 .and_then(|ops| ops.inspect_open_file(&file).ok())
@@ -538,6 +568,14 @@ impl<I: Clone + Send + 'static> Request<I> {
         let mut child_id = None;
 
         let (station, options) = match &self.target {
+            Target::LocalText(_) => {
+                if let Err(reason) = self.text_session(platform, None) {
+                    let _ = self
+                        .out
+                        .send_blocking(Output::Info(None, xfm_core::tr(reason)));
+                }
+                return;
+            }
             Target::Window(source) => (source.as_ref(), None),
             Target::Jpeg(_) => (None, None),
             Target::Pane(opts) => (opts.station.as_ref(), Some(opts)),
@@ -835,7 +873,7 @@ impl<I: Clone + Send + 'static> Request<I> {
             && (!matches!(ext.as_str(), "md" | "markdown" | "mdown")
                 || entry.size.is_some_and(|n| n > 128 * 1024))
         {
-            if let Err(reason) = self.text_session(platform, &ext)
+            if let Err(reason) = self.text_session(platform, Some(&ext))
                 && !self.out.is_closed()
             {
                 let _ = self
@@ -895,6 +933,18 @@ impl<I: Clone + Send + 'static> Request<I> {
         {
             xfm_core::tr("暂不支持此压缩格式, 可预览 7Z, RAR, ZIP, JAR, APK, EPUB 和 CBZ")
         } else if entry.kind != Kind::File || !supported(&ext) {
+            if local
+                && entry.kind == Kind::File
+                && !entry.symlink
+                && expected.is_none()
+                && !entry
+                    .details
+                    .attributes
+                    .is_some_and(|a| a.offline || a.link)
+                && self.text_session(platform, None).is_ok()
+            {
+                return;
+            }
             xfm_core::tr("文件信息")
         } else {
             // 原文件或高清帧超过缓存预算时直接从同一只读句柄缩放

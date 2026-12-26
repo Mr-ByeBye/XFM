@@ -302,7 +302,7 @@ pub fn render(
                     }
                 })),
         );
-        if expandable {
+        if expandable && (!current || pane.tab().show_child_arrow()) {
             row = row.child(picker::arrow(
                 workspace,
                 id,

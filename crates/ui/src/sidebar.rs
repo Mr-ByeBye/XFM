@@ -14,7 +14,7 @@ use crate::{
     icons::icon,
     tab::path_title,
     theme::{self, Palette},
-    window::{ResizeDrag, Workspace, tool},
+    window::{Workspace, tool},
 };
 
 impl Workspace {
@@ -410,8 +410,8 @@ const MIN_NAV: gpui::Pixels = px(38.);
 pub(crate) const MIN_STATION: gpui::Pixels = px(148.);
 
 pub(super) fn resized_station_height(total: gpui::Pixels, from_bottom: gpui::Pixels) -> u16 {
-    let max = (total - MIN_NAV - theme::DIVIDER).max(MIN_STATION);
-    f32::from(from_bottom - theme::DIVIDER * 0.5)
+    let max = (total - MIN_NAV).max(MIN_STATION);
+    f32::from(from_bottom)
         .clamp(MIN_STATION.into(), max.into())
         .round() as u16
 }
@@ -964,9 +964,6 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 })
                 .children(groups),
         )
-        .when(station, |d| {
-            d.child(workspace.resize_handle(ResizeDrag::Station, "station-divider", p.border, cx))
-        })
         .when(station, |d| d.child(workspace.station_sidebar(width, cx)))
 }
 
@@ -1090,10 +1087,10 @@ mod tests {
     #[test]
     fn station_divider_leaves_room_for_navigation_and_station_controls() {
         let height = |bottom| resized_station_height(px(640.), px(bottom));
-        assert_eq!(height(203.), 200);
-        assert_eq!(height(363.), 360);
+        assert_eq!(height(203.), 203);
+        assert_eq!(height(363.), 363);
         assert_eq!(height(-10.), 148);
-        assert_eq!(height(700.), 596);
+        assert_eq!(height(700.), 602);
         assert_eq!(resized_station_height(px(110.), px(20.)), 148);
     }
 
