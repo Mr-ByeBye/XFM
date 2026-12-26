@@ -54,6 +54,11 @@ function notes(r){
   const title=i?'<h3>'+esc(noteText(lines.shift()))+'</h3>':'';
   const items=lines.filter(x=>x.startsWith('- ')).map(x=>'<li>'+esc(noteText(x.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g,'$1'))).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`/g,'')+'</li>').join('');
   let shot=''
+  if(r.tag_name==='v2026122617' && i===1){
+   const path='art/xfm-2617-language.png'
+   const guide=repo+'/blob/v2026122617/locales/'+t('README.zh-CN.md','README.md')
+   shot='<p><a href="'+guide+'">'+t('查看语言包制作教程','Read the translation guide')+'</a></p><a class="release-shot" href="'+path+'" target="_blank" rel="noopener"><img loading="lazy" src="'+path+'" alt="'+t('Windows 版语言包制作教程','Language pack guide on Windows')+'"></a>'
+  }
   if(r.tag_name==='v2026122610'){
    const image={
     1:['columns',t('视频文件夹的列头与视图设置','Columns and views for video files')],
