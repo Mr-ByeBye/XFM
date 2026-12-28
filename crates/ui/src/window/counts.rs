@@ -1,5 +1,5 @@
 use super::*;
-use crate::tab::Listing;
+use crate::{list_input::MarqueeArea, tab::Listing};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -20,6 +20,14 @@ impl Count {
             ..Self::default()
         }
     }
+    fn merge(&mut self, other: Count) {
+        self.folders += other.folders;
+        self.files += other.files;
+        self.bytes = self
+            .bytes
+            .zip(other.bytes)
+            .and_then(|(a, b)| a.checked_add(b));
+    }
     fn add(&mut self, e: &Entry) {
         if e.kind == Kind::Directory {
             self.folders += 1;
@@ -34,19 +42,76 @@ struct Counts {
     selected: Count,
     total: Count,
 }
-fn count(list: &Listing, selected: &HashSet<PathBuf>) -> Counts {
-    let mut result = Counts {
+const BLOCK: usize = 256;
+struct Block {
+    all: Count,
+    unselected: Count,
+}
+struct Snapshot {
+    counts: Counts,
+    blocks: Vec<Block>,
+}
+fn count(list: &Listing, selected: &HashSet<PathBuf>) -> Snapshot {
+    let mut counts = Counts {
         selected: Count::empty(),
         total: Count::empty(),
     };
-    for &index in list.order.iter() {
-        let entry = list.by_index(index);
-        result.total.add(entry);
-        if !selected.is_empty() && selected.contains(&entry.path) {
-            result.selected.add(entry);
+    let mut blocks = Vec::with_capacity(list.order.len().div_ceil(BLOCK));
+    for chunk in list.order.chunks(BLOCK) {
+        let mut block = Block {
+            all: Count::empty(),
+            unselected: Count::empty(),
+        };
+        for &index in chunk {
+            let entry = list.by_index(index);
+            block.all.add(entry);
+            if !selected.is_empty() && selected.contains(&entry.path) {
+                counts.selected.add(entry);
+            } else {
+                block.unselected.add(entry);
+            }
+        }
+        counts.total.merge(block.all);
+        blocks.push(block);
+    }
+    Snapshot { counts, blocks }
+}
+
+impl Snapshot {
+    // 跨屏框选时整段复用统计, 边缘和非连续网格沿用列表的命中判定
+    fn preview(&self, list: &Listing, selected: &HashSet<PathBuf>, area: &MarqueeArea) -> Counts {
+        let additive = area.additive();
+        let mut result = if additive {
+            self.counts.selected
+        } else {
+            Count::empty()
+        };
+        let range = area.candidates(list.order.len());
+        let mut i = range.start;
+        while i < range.end {
+            if area.full_rows() && i.is_multiple_of(BLOCK) && range.end - i >= BLOCK {
+                let block = &self.blocks[i / BLOCK];
+                result.merge(if additive {
+                    block.unselected
+                } else {
+                    block.all
+                });
+                i += BLOCK;
+            } else {
+                if area.contains(i) {
+                    let entry = list.by_index(list.order[i]);
+                    if !additive || !selected.contains(&entry.path) {
+                        result.add(entry);
+                    }
+                }
+                i += 1;
+            }
+        }
+        Counts {
+            selected: result,
+            ..self.counts
         }
     }
-    result
 }
 
 // 弱引用只用于识别列表和选择快照, 切换目录后不持有旧条目
@@ -76,7 +141,7 @@ impl Key {
 pub(super) struct Cache {
     key: Option<Key>,
     owner: Option<(usize, PathBuf)>,
-    value: Option<Counts>,
+    value: Option<Snapshot>,
     task: Option<gpui::Task<()>>,
 }
 impl Workspace {
@@ -87,7 +152,17 @@ impl Workspace {
         let key = Key::new(list, &selected);
         let mut cache = self.counts[id.index()].borrow_mut();
         if cache.key.as_ref().is_some_and(|old| old.same(&key)) {
-            return cache.value;
+            let snapshot = cache.value.as_ref()?;
+            if cache.task.is_none()
+                && tab.preview.is_none()
+                && let Some(drag) = self.marquee.as_ref()
+            {
+                let scroll = tab.scroll.0.borrow().base_handle.clone();
+                if let Some(area) = drag.file_area(id, tab, scroll.bounds(), scroll.offset().y) {
+                    return Some(snapshot.preview(list, &selected, &area));
+                }
+            }
+            return Some(snapshot.counts);
         }
         cache.task = None;
         if !cache
@@ -111,12 +186,21 @@ impl Workspace {
                     let mut cache = this.counts[id.index()].borrow_mut();
                     if cache.key.as_ref().is_some_and(|k| k.same(&key)) {
                         cache.value = Some(result);
+                        cache.task = None;
                         cx.notify();
                     }
                 });
             }));
         }
-        cache.value
+        cache.value.as_ref().map(|s| s.counts)
+    }
+    pub(super) fn selection_count_for_bar(&self, id: PaneId, cx: &mut Context<Self>) -> usize {
+        if self.marquee.is_some()
+            && let Some(stats) = self.counts(id, cx)
+        {
+            return stats.selected.files + stats.selected.folders;
+        }
+        self.pane(id).tab().selection_count()
     }
     pub(super) fn count_bar(
         &self,
@@ -214,6 +298,59 @@ mod tests {
         }
     }
     #[test]
+    fn marquee_counts_track_highlights_without_mutating_selection() {
+        let entries = (0..600)
+            .map(|i| {
+                entry(
+                    &i.to_string(),
+                    if i % 5 == 0 {
+                        Kind::Directory
+                    } else {
+                        Kind::File
+                    },
+                    (i != 361).then_some(2),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut list = Listing::new(
+            xfm_core::Directory {
+                entries: entries.into(),
+                skipped: 0,
+            },
+            Default::default(),
+        );
+        list.order = (0..600).rev().collect::<Vec<_>>().into();
+        let selected = HashSet::from(["12".into(), "400".into(), "23".into()]);
+        let snapshot = count(&list, &selected);
+        for additive in [false, true] {
+            for area in [
+                MarqueeArea::test_range(0..900, 1, 0..=0, additive),
+                MarqueeArea::test_range(10..517, 1, 0..=0, additive),
+                MarqueeArea::test_range(31..59, 1, 0..=0, additive),
+                MarqueeArea::test_range(3..560, 3, 1..=2, additive),
+                MarqueeArea::test_range(0..0, 4, 0..=3, additive),
+            ] {
+                let expected = list
+                    .order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &index)| {
+                        let path = &list.by_index(index).path;
+                        area.selected(i, selected.contains(path))
+                            .then(|| path.clone())
+                    })
+                    .collect();
+                assert_eq!(
+                    snapshot.preview(&list, &selected, &area),
+                    count(&list, &expected).counts
+                );
+            }
+        }
+        assert_eq!(snapshot.counts.selected.files, 2);
+        assert_eq!(snapshot.counts.selected.folders, 1);
+    }
+
+    #[test]
     fn visible_rows_only_and_folder_sizes_are_not_added() {
         let mut list = Listing::new(
             xfm_core::Directory {
@@ -230,10 +367,10 @@ mod tests {
         );
         let mut selected = Arc::new(HashSet::from(["one".into(), "dir".into()]));
         let key = Key::new(&list, &selected);
-        assert_eq!(count(&list, &selected).total.bytes, None);
+        assert_eq!(count(&list, &selected).counts.total.bytes, None);
         list.order = Arc::from([0, 1, 2]);
         assert!(!key.same(&Key::new(&list, &selected)));
-        let result = count(&list, &selected);
+        let result = count(&list, &selected).counts;
         assert_eq!(
             result.total,
             Count {
@@ -253,6 +390,6 @@ mod tests {
         let key = Key::new(&list, &selected);
         Arc::make_mut(&mut selected).clear();
         assert!(!key.same(&Key::new(&list, &selected)));
-        assert_eq!(count(&list, &selected).selected, Count::empty());
+        assert_eq!(count(&list, &selected).counts.selected, Count::empty());
     }
 }

@@ -3,51 +3,93 @@ use super::*;
 use crate::commands::shortcuts;
 use xfm_platform::{BackgroundAction as Bg, menu_label_key as key};
 
-pub(crate) fn order(saved: &[String]) -> Vec<String> {
-    if saved.is_empty() {
-        return DEFAULT.iter().map(|r| r.0.to_owned()).collect();
-    }
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    for id in saved.iter().take(128) {
-        if id == "|"
-            || (id.len() <= 512
-                && (id.starts_with("ext:") || DEFAULT.iter().any(|d| d.0 == id))
-                && seen.insert(id.clone()))
-        {
-            result.push(id.clone())
-        }
-    }
-    for &(id, ..) in DEFAULT {
-        if id != "|" && seen.insert(id.into()) {
-            result.push(id.into())
-        }
-    }
-    result
-}
+pub(crate) use super::super::layout::*;
 
-pub(crate) fn title(id: &str) -> String {
-    if let Some(v) = id.strip_prefix("ext:") {
-        return v.to_owned();
-    }
-    if id == "|" {
-        return tr("分隔线").into();
-    }
-    DEFAULT
-        .iter()
-        .find(|r| r.0 == id)
-        .map_or("", |r| tr(r.1))
-        .into()
+// 旧版直接保存了采样文件名. 首次加载时同步迁移顺序, 组名和隐藏项,
+// 同一格式保留最早的固定位置. 不将两个历史条目绑定到同一条命令.
+pub(crate) fn migrate_archive_items(
+    order: &mut Vec<String>,
+    groups: &mut std::collections::BTreeMap<String, String>,
+    hidden: &mut Vec<String>,
+) {
+    let mut seen = HashSet::new();
+    let mut moved = Vec::new();
+    order.retain_mut(|id| {
+        let Some(name) = id
+            .strip_prefix("ext:")
+            .and_then(xfm_platform::archive_template)
+        else {
+            return true;
+        };
+        let group = groups.remove(id);
+        let canonical = extension_id(name);
+        if !seen.insert(name) {
+            return false;
+        }
+        if let Some(group) = group {
+            moved.push((canonical.clone(), group));
+        }
+        *id = canonical;
+        true
+    });
+    groups.extend(moved);
+    seen.clear();
+    hidden.retain_mut(|label| {
+        if let Some(name) = xfm_platform::archive_template(label) {
+            *label = name.to_owned();
+            seen.insert(name)
+        } else {
+            true
+        }
+    });
 }
 pub(crate) fn builtin(name: &str) -> bool {
-    DEFAULT
-        .iter()
-        .any(|d| d.0 != "|" && key(tr(d.1)) == key(name))
+    let name = key(name);
+    builtin_keys().any(|k| k == name)
 }
 
-pub(crate) fn group_name(value: &str) -> Option<&str> {
-    let s = value.trim();
-    (!s.is_empty() && s.chars().count() <= 32 && !s.chars().any(char::is_control)).then_some(s)
+#[derive(Clone, Copy)]
+pub(super) enum PinScope {
+    Selection,
+    Background,
+    Drive,
+}
+impl PinScope {
+    pub(super) fn new(drive: bool, blank: bool) -> Self {
+        if drive {
+            Self::Drive
+        } else if blank {
+            Self::Background
+        } else {
+            Self::Selection
+        }
+    }
+
+    // 和接收 Shell 结果时使用同一套保留名称. 避免为注定不会显示的固定项启动宿主
+    fn reserved(self) -> impl Iterator<Item = String> {
+        DEFAULT
+            .iter()
+            .filter(move |row| match row.0 {
+                "|" => false,
+                "copy" => !matches!(self, Self::Drive),
+                "properties" => matches!(self, Self::Selection),
+                _ => true,
+            })
+            .map(|row| key(tr(row.1)))
+    }
+
+    pub(super) fn action(self, id: &str) -> Option<Action> {
+        let name = key(extension_name(id)?);
+        // 空白处和磁盘固定的是系统属性. 点击时才为本次目标打开属性页
+        if !matches!(self, Self::Selection) && id.starts_with("ext:") && name == key(tr("属性")) {
+            return Some(Action::SystemProperties);
+        }
+        (!self.reserved().any(|k| k == name)).then_some(Action::Waiting)
+    }
+}
+
+pub(crate) fn reserved_keys(drive: bool, blank: bool) -> HashSet<String> {
+    PinScope::new(drive, blank).reserved().collect()
 }
 
 pub(super) fn clip(mut rows: Vec<Row>) -> Vec<Row> {
@@ -67,22 +109,20 @@ fn allowed(hidden: &HashSet<String>, label: &str) -> bool {
     !hidden.contains(&key(label)) && !hidden.contains(&key(&format!("XFM - {label}")))
 }
 
-fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row>, partial: bool) {
-    // 常规菜单只有属性, 不必构建名称表. 有固定项时只规范化每个名称一次.
-    // 同名命令保持在更多选项中, 绝不凭出现先后猜测对应关系.
+fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row>) {
+    // 有固定项时才构建名称表. 同名命令保留在原位置, 不凭出现先后猜测对应关系.
     let mut names: Option<HashMap<String, Option<usize>>> = None;
     let mut taken = Vec::new();
     for pin in pins {
         let Some(id) = pin.binding.as_deref() else {
             continue;
         };
-        if partial && matches!(pin.action,Action::Branch(id)|Action::Shell(id) if is_quick(id)) {
+        if id.starts_with("branch:") || matches!(pin.action, Action::SystemProperties) {
             continue;
         }
-        if !partial {
-            pin.action = Action::Waiting;
-            pin.enabled = false;
-        }
+        pin.action = Action::Waiting;
+        pin.enabled = false;
+        pin.checked = false;
         let index = if id == "properties" {
             let mut candidates = rows
                 .iter()
@@ -102,7 +142,10 @@ fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row
                 }
                 map
             });
-            lookup.get(&key(&pin.label)).copied().flatten()
+            lookup
+                .get(&key(id.strip_prefix("ext:").unwrap_or(&pin.label)))
+                .copied()
+                .flatten()
         };
         if let Some(i) = index {
             if taken.is_empty() {
@@ -110,7 +153,15 @@ fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row
             }
             if !std::mem::replace(&mut taken[i], true) {
                 pin.enabled = rows[i].enabled;
+                pin.checked = rows[i].checked;
                 pin.action = rows[i].action;
+                if id.starts_with("ext:") {
+                    pin.icon = rows[i].icon;
+                }
+                // 扩展提供本次文件名和省略号等提示, 设置中的模板只用于匹配.
+                if id.starts_with("ext:") && pin.label != rows[i].label {
+                    pin.label.clone_from(&rows[i].label);
+                }
             }
         }
     }
@@ -120,19 +171,34 @@ fn bind_commands<'a>(pins: impl Iterator<Item = &'a mut Row>, rows: &mut Vec<Row
     }
 }
 
-fn drive_rows(hidden: &HashSet<String>, filtered: bool) -> Vec<Row> {
+fn drive_rows(hidden: &HashSet<String>, filtered: bool, saved: &[String]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (id, action, icon) in [
-        ("open", Action::Open, "folder"),
-        ("tab", Action::Path(PathCommand::OpenTab), "plus"),
-        ("other", Action::Path(PathCommand::OpenOther), "dual"),
-        ("analyze-space", Action::AnalyzeSpace, "disk"),
-    ] {
-        let label = title(id);
-        if allowed(hidden, &label) {
+    for id in order(saved) {
+        let (action, icon) = match id.as_str() {
+            "open" => (Action::Open, "folder"),
+            "tab" => (Action::Path(PathCommand::OpenTab), "plus"),
+            "other" => (Action::Path(PathCommand::OpenOther), "dual"),
+            "analyze-space" => (Action::AnalyzeSpace, "disk"),
+            "more" | "win:inline" => (Action::Branch(0), "menu-windows"),
+            "native" => (Action::Native, glyph("native")),
+            "|" => {
+                rows.push(Row::separator());
+                continue;
+            }
+            s => match PinScope::Drive.action(s) {
+                Some(action) => (action, glyph(s)),
+                None => continue,
+            },
+        };
+        let label = title(&id);
+        if allowed(hidden, &label) && allowed(hidden, id.strip_prefix("ext:").unwrap_or(&label)) {
             let mut row = Row::new(label, action);
             row.icon = icon;
-            row.access = access::builtin(id);
+            row.access = access::builtin(&id);
+            if matches!(action, Action::Waiting | Action::SystemProperties) {
+                row.enabled = matches!(action, Action::SystemProperties);
+                row.binding = Some(id);
+            }
             rows.push(row);
         }
     }
@@ -142,21 +208,70 @@ fn drive_rows(hidden: &HashSet<String>, filtered: bool) -> Vec<Row> {
         rows.push(row);
     }
     access::assign(&mut rows, &[]);
-    if !rows.is_empty() {
-        rows.push(Row::separator());
-    }
-    rows
+    clip(rows)
 }
 
-fn drive_shell_command(verb: &str) -> bool {
-    // 系统提供复制, 属性和磁盘专用命令. 不把磁盘根当作普通文件执行修改操作
-    !matches!(
-        verb,
-        "open" | "opennewtab" | "cut" | "delete" | "permanentdelete" | "rename"
-    )
+fn match_submenu(label: &str, rows: &[Row]) -> Option<(usize, u32)> {
+    let name = key(label);
+    let mut candidates = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.line() && key(&r.label) == name);
+    let (at, row) = candidates.next()?;
+    if candidates.next().is_some() || !row.enabled {
+        return None;
+    }
+    let Action::Branch(child) = row.action else {
+        return None;
+    };
+    Some((at, child))
+}
+
+fn merge_root(mut root: Vec<Row>, shell: &[Row]) -> Vec<Row> {
+    if let Some(at) = root
+        .iter()
+        .position(|r| matches!(r.action, Action::Branch(0)))
+    {
+        root.splice(at..=at, shell.iter().cloned());
+    }
+    clip(root)
 }
 
 impl Popup {
+    pub(super) fn present(&mut self, w: &Window) {
+        if self.presented.is_some() || self.waiting(ROOT) {
+            return;
+        }
+        self.hide_unavailable();
+        if self.inline {
+            self.root = merge_root(std::mem::take(&mut self.root), self.rows(0));
+        }
+        if self.root.is_empty() {
+            let mut row = Row::new(tr("完整 Windows 菜单..."), Action::Native);
+            row.icon = glyph("native");
+            self.root.push(row);
+        }
+        self.resize(w);
+        self.presented = Some(w.viewport_size());
+        if self.keyboard && self.levels[0].selected.is_none() {
+            self.step(0, "home", w)
+        }
+    }
+
+    fn add_configured(&mut self, rows: &mut Vec<Row>, ws: &Workspace, row: Row) {
+        if let Some(name) = row
+            .binding
+            .as_ref()
+            .filter(|id| !id.starts_with("branch:"))
+            .and_then(|id| ws.menu_groups.get(id))
+            .and_then(|s| group_name(s))
+        {
+            self.add_grouped(rows, name, row);
+        } else {
+            rows.push(row);
+        }
+    }
+
     pub(super) fn prepare(&mut self, ws: &Workspace) {
         let hit = self.hit.as_ref();
         let dir = hit.is_some_and(|e| e.kind == Kind::Directory);
@@ -173,11 +288,21 @@ impl Popup {
         } else {
             ws.hidden_native_menu_items.iter().map(|s| key(s)).collect()
         };
+        self.inline = ws
+            .menu_order
+            .iter()
+            .find(|s| matches!(s.as_str(), "win:inline" | "more"))
+            .is_some_and(|id| id == "win:inline");
         if self.drive {
-            self.root = drive_rows(
+            let drive = drive_rows(
                 &hidden,
                 !ws.menu_health.drive_filters(self.extended).is_empty(),
+                &ws.menu_order,
             );
+            for row in drive {
+                self.add_configured(&mut rows, ws, row);
+            }
+            self.root = clip(rows);
             let root = &self.paths[0];
             let info = ws
                 .browser
@@ -213,9 +338,6 @@ impl Popup {
                     Row::new(tr("安全弹出 USB 设备"), Action::EjectDrive),
                 );
             }
-            self.inline_start = Some(self.root.len());
-            self.root
-                .push(Row::disabled(tr("正在读取 Windows 菜单...")));
             return;
         }
         let catalog = shortcuts::catalog();
@@ -277,7 +399,20 @@ impl Popup {
                 "terminal" if ws.windows_shell_terminals && (single || blank) => {
                     Action::Branch(TERMINAL)
                 }
-                "more" if !self.extended => Action::Branch(0),
+                "more" | "win:inline" => Action::Branch(0),
+                s if s.starts_with("source:")
+                    && !blank
+                    && self.paths.len() <= 64
+                    && self
+                        .paths
+                        .iter()
+                        .all(|path| path.parent() == self.paths[0].parent()) =>
+                {
+                    let Some(route) = source_handler(s).and_then(priority::slot) else {
+                        continue;
+                    };
+                    Action::Branch(route)
+                }
                 "native" => Action::Native,
                 "analyze-space"
                     if (single && folder) || (blank && !result && !tab.search.active()) =>
@@ -292,10 +427,16 @@ impl Popup {
                     Action::Checksums
                 }
                 "properties" if !blank => Action::Properties,
-                other if other.starts_with("ext:") => Action::Waiting,
-                _ => continue,
+                other => match PinScope::new(false, blank).action(other) {
+                    Some(action) => action,
+                    None => continue,
+                },
             };
-            if !allowed(&hidden, &label) || !allowed(&hidden, &title(&id)) {
+            if !id.starts_with("source:")
+                && !hidden.is_empty()
+                && (!allowed(&hidden, &label)
+                    || !allowed(&hidden, extension_name(&id).unwrap_or(&title(&id))))
+            {
                 continue;
             }
             if let Action::File(cmd) = action {
@@ -303,6 +444,7 @@ impl Popup {
             }
             let mut r = Row::new(label, action);
             r.access = access::builtin(&id);
+            r.icon = glyph(&id);
             r.enabled = enabled && !matches!(action, Action::Waiting);
             if let Some(&(_, _, icon, binding)) = DEFAULT.iter().find(|d| d.0 == id) {
                 r.icon = icon;
@@ -319,31 +461,13 @@ impl Popup {
             if id == "open" && !dir {
                 r.icon = "file"
             }
-            if matches!(action, Action::Waiting) {
+            if matches!(action, Action::Waiting | Action::SystemProperties) {
                 r.binding = Some(id)
             }
-            if let Some(name) = r
-                .binding
-                .as_ref()
-                .filter(|id| id.starts_with("ext:"))
-                .and_then(|id| ws.menu_groups.get(id))
-                .and_then(|s| group_name(s))
-            {
-                self.add_grouped(&mut rows, name, r);
-            } else {
-                rows.push(r);
-            }
+            self.add_configured(&mut rows, ws, r);
         }
         self.root = clip(rows);
         access::assign(&mut self.root, &[]);
-        if self.extended {
-            if !self.root.is_empty() {
-                self.root.push(Row::separator());
-            }
-            self.inline_start = Some(self.root.len());
-            self.root
-                .push(Row::disabled(tr("正在读取 Windows 菜单...")));
-        }
         let mut terminals = vec![];
         for (name, kind) in [
             ("在此处打开 CMD", TerminalKind::Cmd),
@@ -383,6 +507,7 @@ impl Popup {
             ("显示侧边栏", Bg::Sidebar, ws.sidebar_visible),
         ] {
             let mut r = Row::new(tr(label), Action::Background(action));
+            r.checked = on;
             if on {
                 r.icon = "check"
             }
@@ -400,6 +525,27 @@ impl Popup {
 
     pub(super) fn receive(&mut self, parent: u32, items: Vec<xfm_platform::ShellRow>) {
         let mut rows = vec![];
+        let primary = priority::base(parent) == parent;
+        let reserved = if primary {
+            let mut reserved = reserved_keys(self.drive, self.paths.is_empty());
+            if (self.drive || self.paths.is_empty())
+                && self
+                    .root
+                    .iter()
+                    .chain(
+                        self.branches
+                            .iter()
+                            .filter(|(id, _)| is_group(**id))
+                            .flat_map(|(_, rows)| rows),
+                    )
+                    .any(|r| matches!(r.action, Action::SystemProperties))
+            {
+                reserved.insert(key(tr("属性")));
+            }
+            reserved
+        } else {
+            HashSet::new()
+        };
         for i in items {
             if i.label.is_empty() {
                 rows.push(Row::separator());
@@ -414,82 +560,109 @@ impl Popup {
                     Action::Shell(i.id)
                 },
             );
-            if i.checked {
-                row.icon = "check"
-            }
+            row.icon = if i.checked { "check" } else { "menu-windows" };
+            row.checked = i.checked;
             row.access = access::native(&i.label);
             row.enabled = i.enabled;
             row.verb = i.verb;
-            if self.drive {
-                if parent != 0
-                    || (drive_shell_command(&row.verb)
-                        && !(self.eject_token.is_some() && row.verb == "eject"))
-                {
-                    row.icon = match row.verb.as_str() {
-                        "copy" => "copy",
-                        "copyaspath" => "link",
-                        "properties" => "info",
-                        _ => row.icon,
-                    };
-                    rows.push(row);
+            if primary {
+                if !reserved.is_empty() && reserved.contains(&key(&row.label)) {
+                    continue;
                 }
-                continue;
-            }
-            if parent == 0
-                && matches!(
-                    row.verb.as_str(),
-                    "copy"
-                        | "cut"
-                        | "paste"
-                        | "delete"
-                        | "permanentdelete"
-                        | "rename"
-                        | "refresh"
-                        | "copyaspath"
-                )
-            {
-                continue;
-            }
-            if parent == 0 && self.paths.len() == 1 && row.verb == "open" {
-                continue;
+                if !xfm_platform::show_shell_command(&row.verb, self.drive, self.paths.len())
+                    || (self.eject_token.is_some() && row.verb == "eject")
+                {
+                    continue;
+                }
             }
             rows.push(row);
         }
-        let partial = parent == xfm_platform::EARLY_PINS;
-        if parent == 0 || partial {
-            if !partial {
-                self.complete = true;
-                if !self.levels.iter().any(|l| is_quick(l.id)) {
-                    self.quick = None;
-                }
-            }
-            if self
+        // 只有同时放入整组和具体命令时才需保留两种视图, 二者使用同一份真实命令表
+        let whole = (primary
+            && is_quick(parent)
+            && self
                 .root
                 .iter()
-                .any(|r| matches!(r.action, Action::Properties))
-            {
-                rows.retain(|r| r.verb != "properties");
+                .any(|r| matches!(r.action,Action::Branch(id) if id==parent))
+            && self.routes.values().any(|base| *base == parent))
+        .then(|| rows.clone());
+        if primary {
+            // 首层一旦可见, 后续回包只能进入对应子菜单
+            if self.routes.get(&ROOT) == Some(&parent) && self.presented.is_none() {
+                self.routes.remove(&ROOT);
+                bind_commands(self.root.iter_mut(), &mut rows);
             }
-            bind_commands(self.pins_mut(), &mut rows, partial);
+            for group in pins::GROUP..pins::GROUP + self.group_count {
+                if self.routes.get(&group) != Some(&parent) {
+                    continue;
+                }
+                self.routes.remove(&group);
+                if let Some(items) = self.branches.get_mut(&group) {
+                    bind_commands(items.iter_mut(), &mut rows);
+                    pins::compact(items, &mut None);
+                    if items.is_empty() {
+                        items.push(Row::disabled(tr("没有可用的扩展命令")));
+                    }
+                    access::assign(items, &[]);
+                }
+            }
+            // 设置页只保存该项是子菜单. 展开时仍向本次选区核对唯一标题和实际类型
+            for row in &self.root {
+                let Action::Branch(branch) = row.action else {
+                    continue;
+                };
+                if branch < pins::CASCADE || self.routes.get(&branch) != Some(&parent) {
+                    continue;
+                }
+                let Some(label) = row
+                    .binding
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("branch:"))
+                else {
+                    continue;
+                };
+                self.routes.remove(&branch);
+                if let Some((index, child)) = match_submenu(label, &rows) {
+                    self.redirects.insert(branch, child);
+                    rows.remove(index);
+                } else {
+                    self.branches
+                        .insert(branch, vec![Row::disabled(tr("没有可用的扩展命令"))]);
+                }
+            }
+            // 其他 Windows 操作中不重复展示已由定向会话绑定的固定项
+            if parent == 0 && !self.inline {
+                let bound: HashSet<_> = self
+                    .root
+                    .iter()
+                    .chain(
+                        self.branches
+                            .iter()
+                            .filter(|(id, _)| is_group(**id))
+                            .flat_map(|(_, rows)| rows.iter()),
+                    )
+                    .filter(|r| r.binding.is_some() && r.enabled && matches!(r.action,Action::Branch(id)|Action::Shell(id) if is_quick(id)))
+                    .map(|r| key(&r.label))
+                    .collect();
+                if !bound.is_empty() {
+                    rows.retain(|r| r.line() || !bound.contains(&key(&r.label)));
+                }
+            }
         }
-        if parent == 0 || partial {
-            self.refresh_groups();
+        let mut rows = clip(whole.unwrap_or(rows));
+        if rows.is_empty() && (parent != 0 || !self.inline) {
+            rows.push(Row::disabled(tr("没有可用的扩展命令")));
         }
-        if partial {
-            return;
-        }
-        let mut rows = clip(rows);
-        if rows.is_empty() {
-            rows.push(Row::disabled(tr("没有可用的扩展命令")))
-        }
-        if parent == 0
-            && let Some(start) = self.inline_start
+        access::assign(&mut rows, if parent == 0 { &self.root } else { &[] });
+        // 软件只提供一个同名级联菜单时, 展开整组直接进入其实际子菜单
+        if primary
+            && is_quick(parent)
+            && let [only] = rows.as_slice()
+            && let Action::Branch(child) = only.action
+            && only.enabled
+            && xfm_platform::PinnedHandler::for_label(&only.label) == priority::source(parent)
         {
-            self.root.truncate(start);
-            access::assign(&mut rows, &self.root);
-            self.root.extend(rows.iter().cloned());
-        } else {
-            access::assign(&mut rows, &[]);
+            self.redirects.insert(parent, child);
         }
         self.branches.insert(parent, rows);
     }
@@ -499,20 +672,211 @@ impl Popup {
 mod tests {
     use super::*;
     #[test]
+    fn properties_pin_is_local_only_on_background_and_drive() {
+        let label = title("properties");
+        let id = extension_id(&label);
+        assert!(PinScope::Selection.action(&id).is_none());
+        for scope in [PinScope::Background, PinScope::Drive] {
+            let action = scope.action(&id).unwrap();
+            assert!(matches!(action, Action::SystemProperties));
+            let mut pin = Row::new(&label, action);
+            pin.binding = Some(id.clone());
+            let mut rows = vec![Row::new(&label, Action::Shell(123))];
+            bind_commands(std::iter::once(&mut pin), &mut rows);
+            assert!(matches!(pin.action, Action::SystemProperties));
+            assert!(pin.enabled);
+            assert!(matches!(
+                scope.action(&format!("branch:{label}")),
+                Some(Action::Waiting)
+            ));
+        }
+        assert!(matches!(
+            PinScope::Selection.action("ext:Tool settings"),
+            Some(Action::Waiting)
+        ));
+    }
+
+    #[test]
+    fn sampled_submenu_must_still_be_a_unique_enabled_branch() {
+        let mut rows = vec![Row::new("Example", Action::Branch(0x10003))];
+        assert_eq!(match_submenu("Example", &rows), Some((0, 0x10003)));
+        rows[0].enabled = false;
+        assert_eq!(match_submenu("Example", &rows), None);
+        rows[0].enabled = true;
+        rows.push(Row::new("Example", Action::Shell(1)));
+        assert_eq!(match_submenu("Example", &rows), None);
+        assert_eq!(match_submenu("Example", &rows[1..]), None);
+        let order = order(&["branch:Example".into(), "ext:Example".into()]);
+        assert_eq!(order[0], "branch:Example");
+        assert!(!order.iter().any(|id| id == "ext:Example"));
+    }
+    #[test]
+    fn regular_menu_merges_only_once_and_preserves_the_anchor() {
+        let root = vec![
+            Row::new("Open", Action::Open),
+            Row::separator(),
+            Row::new("Extensions", Action::Branch(0)),
+            Row::separator(),
+            Row::new("Details", Action::Properties),
+        ];
+        let rows = vec![
+            Row::new("Test", Action::Shell(42)),
+            Row::new("Nested", Action::Branch(0x10007)),
+        ];
+        let merged = merge_root(root.clone(), &rows);
+        assert!(matches!(merged[2].action, Action::Shell(42)));
+        assert!(matches!(merged[3].action, Action::Branch(0x10007)));
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merge_root(merged, &rows).len(), 6);
+        let empty = merge_root(root, &[]);
+        assert_eq!(empty.len(), 3);
+        assert!(empty[1].line());
+    }
+
+    #[test]
+    fn late_results_cannot_push_another_command_under_the_pointer() {
+        let mut root = [
+            Row::new("Open", Action::Open),
+            Row::new("Windows", Action::Branch(0)),
+            Row::new("Details", Action::Properties),
+        ];
+        let before = root.iter().map(|r| r.label.clone()).collect::<Vec<_>>();
+        let mut rows = vec![
+            Row::new("First", Action::Shell(1)),
+            Row::new("Second", Action::Shell(2)),
+        ];
+        bind_commands(root.iter_mut(), &mut rows);
+        assert_eq!(
+            root.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
+            before
+        );
+        assert!(matches!(root[2].action, Action::Properties));
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn inline_and_lazy_windows_slots_never_duplicate_on_restore() {
+        for (first, other) in [("more", "win:inline"), ("win:inline", "more")] {
+            let saved = [
+                first,
+                "source:7zip",
+                "source:unknown",
+                other,
+                "source:7zip",
+                "source:winrar",
+            ]
+            .map(str::to_owned);
+            let items = order(&saved);
+            assert_eq!(items[0], first);
+            assert_eq!(items.iter().filter(|s| s.starts_with("source:")).count(), 2);
+            assert!(!items.iter().any(|s| s == other));
+            assert_eq!(order(&items), items);
+        }
+    }
+    #[test]
+    fn archive_pins_keep_only_templates_and_rebind_the_actual_caption_and_id() {
+        let mut pins = [
+            "压缩为\"sample.zip\"",
+            "压缩为\"sample.7z\"",
+            "新建压缩包 (Bandizip)",
+        ]
+        .map(|label| {
+            let mut row = Row::disabled(label);
+            row.binding = Some(extension_id(label));
+            assert!(!row.binding.as_deref().unwrap().contains("sample"));
+            row
+        });
+        let zip = "压缩为\u{201c}Another (2).zip\u{201d}";
+        let mut early = vec![Row::new(zip, Action::Shell(8))];
+        bind_commands(pins.iter_mut(), &mut early);
+        assert_eq!(pins[0].label, zip);
+        assert!(matches!(pins[0].action, Action::Shell(8)));
+        let mut rows = vec![
+            Row::new("压缩为\"Another.zip\"并删除", Action::Shell(2)),
+            Row::new("压缩为独立的\"name.zip\"", Action::Shell(3)),
+            Row::new("压缩为\"Another.7z\"", Action::Shell(4)),
+            Row::new("新建压缩包 (Bandizip)...", Action::Shell(5)),
+            Row::new(zip, Action::Shell(6)),
+        ];
+        bind_commands(pins.iter_mut(), &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(pins[0].action, Action::Shell(6)));
+        assert!(matches!(pins[1].action, Action::Shell(4)));
+        assert!(matches!(pins[2].action, Action::Shell(5)));
+        assert_eq!(pins[2].label, "新建压缩包 (Bandizip)...");
+        assert_eq!(pins[1].label, "压缩为\"Another.7z\"");
+        let mut ambiguous = vec![
+            Row::new(zip, Action::Shell(7)),
+            Row::new("压缩为\"Other.zip\"", Action::Shell(9)),
+        ];
+        bind_commands(pins.iter_mut(), &mut ambiguous);
+        assert_eq!(ambiguous.len(), 2);
+        assert!(
+            pins.iter()
+                .all(|r| !r.enabled && matches!(r.action, Action::Waiting))
+        );
+    }
+
+    #[test]
+    fn old_archive_pin_order_visibility_and_first_group_survive_reload() {
+        let mut list = [
+            "open",
+            "ext:压缩为\"old.zip\"",
+            "|",
+            "ext:压缩为\"文件名.zip\"",
+            "ext:压缩为\"folder.7z\"",
+            "more",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let mut groups = std::collections::BTreeMap::from([
+            (list[1].clone(), "First".into()),
+            (list[3].clone(), "Later".into()),
+            (list[4].clone(), "Other".into()),
+        ]);
+        let mut hidden = vec![
+            "压缩为\"old.zip\"".into(),
+            "压缩为\"two.zip\"".into(),
+            "Custom".into(),
+        ];
+        for _ in 0..2 {
+            migrate_archive_items(&mut list, &mut groups, &mut hidden);
+            assert_eq!(
+                list,
+                [
+                    "open",
+                    "ext:压缩为\"文件名.zip\"",
+                    "|",
+                    "ext:压缩为\"文件名.7z\"",
+                    "more"
+                ]
+            );
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[&list[1]], "First");
+            assert_eq!(groups[&list[3]], "Other");
+            assert_eq!(hidden, ["压缩为\"文件名.zip\"", "Custom"]);
+        }
+    }
+    #[test]
     fn drives_keep_shell_commands_and_never_use_file_background_actions() {
-        let rows = drive_rows(&HashSet::new(), true);
+        let rows = drive_rows(&HashSet::new(), true, &[]);
         assert!(matches!(rows[0].action, Action::Open));
+        assert_eq!(glyph("ext:Example"), "menu-windows");
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r.action, Action::Native) && r.icon == "menu-complete")
+        );
         assert!(
             rows.iter()
                 .any(|r| matches!(r.action, Action::DriveHealth) && r.icon == "menu-warning")
         );
         assert!(
-            !drive_rows(&HashSet::new(), false)
+            !drive_rows(&HashSet::new(), false, &[])
                 .iter()
                 .any(|r| matches!(r.action, Action::DriveHealth))
         );
         for verb in ["copy", "properties", "copyaspath", "format", "eject", ""] {
-            assert!(drive_shell_command(verb));
+            assert!(xfm_platform::show_shell_command(verb, true, 1));
         }
         for verb in [
             "open",
@@ -522,7 +886,7 @@ mod tests {
             "permanentdelete",
             "rename",
         ] {
-            assert!(!drive_shell_command(verb));
+            assert!(!xfm_platform::show_shell_command(verb, true, 1));
         }
     }
 
@@ -538,23 +902,39 @@ mod tests {
             Row::new("Bandizip...", Action::Branch(42)),
             Row::new("Extract", Action::Shell(11)),
         ];
-        bind_commands(pins.iter_mut(), &mut rows, false);
+        rows[1].icon = "menu-windows";
+        bind_commands(pins.iter_mut(), &mut rows);
+        assert_eq!(pins[0].icon, "menu-windows");
         assert!(matches!(pins[0].action, Action::Branch(42)));
         assert!(!pins[1].enabled);
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0].action, Action::Shell(10)));
         assert!(matches!(rows[1].action, Action::Shell(11)));
-        bind_commands(pins.iter_mut(), &mut rows, false);
+        bind_commands(pins.iter_mut(), &mut rows);
         assert!(!pins[0].enabled);
     }
     #[test]
-    fn complete_menu_supersedes_early_extension_without_replaying_its_id() {
+    fn checked_state_is_not_a_command_icon_and_follows_the_current_binding() {
+        let mut command = Row::new(title("file-checksum"), Action::Checksums);
+        command.icon = glyph("file-checksum");
+        assert_eq!(command.icon, "check");
+        assert!(!command.checked);
+        let mut pinned = Row::disabled("Option");
+        pinned.binding = Some("ext:Option".into());
+        for checked in [true, false] {
+            let mut option = Row::new("Option", Action::Shell(9));
+            option.checked = checked;
+            bind_commands(std::iter::once(&mut pinned), &mut vec![option]);
+            assert_eq!(pinned.checked, checked);
+        }
+    }
+
+    #[test]
+    fn fresh_binding_never_reuses_a_previous_session_id() {
         let mut pin = Row::new("Send", Action::Branch(QUICK + 1));
         pin.binding = Some("ext:Send".into());
         let mut rows = vec![Row::new("Send", Action::Branch(22))];
-        bind_commands(std::iter::once(&mut pin), &mut rows, true);
-        assert!(matches!(pin.action,Action::Branch(id) if id==QUICK+1));
-        bind_commands(std::iter::once(&mut pin), &mut rows, false);
+        bind_commands(std::iter::once(&mut pin), &mut rows);
         assert!(matches!(pin.action, Action::Branch(22)));
         assert!(rows.is_empty());
     }

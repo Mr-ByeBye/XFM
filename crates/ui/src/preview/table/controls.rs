@@ -206,6 +206,8 @@ impl Table {
         }
         if let Some(prompt) = &self.prompt {
             let jump = prompt.jump;
+            let multi = !jump && self.book.as_ref().is_some_and(|b| b.names().len() > 1);
+            let partial = prompt.matches.as_ref().is_some_and(|m| m.partial);
             let prev = button("table-prev", "上一个匹配项", p)
                 .child("↑")
                 .on_click(cx.listener(|this, _, w, cx| this.table_submit(true, w, cx)));
@@ -214,6 +216,23 @@ impl Table {
                 .on_click(cx.listener(|this, _, w, cx| this.table_submit(false, w, cx)));
             view = view.child(
                 row(p)
+                    .when(multi, |d| {
+                        let label = if prompt.workbook {
+                            "工作簿"
+                        } else {
+                            "当前表"
+                        };
+                        d.child(
+                            button(
+                                "sheet-find-scope",
+                                "切换查找范围, 仅查找可见单元格, 按当前表计数",
+                                p,
+                            )
+                            .when(prompt.workbook, |b| b.bg(p.selected).text_color(p.accent))
+                            .child(tr(label))
+                            .on_click(cx.listener(|this, _, w, cx| this.table_scope(w, cx))),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -227,8 +246,21 @@ impl Table {
                             .child(Input::new(&prompt.field).small()),
                     )
                     .when(!jump, |d| {
-                        d.child(div().text_color(p.muted).child(prompt.count()))
-                            .child(prev)
+                        d.child(
+                            div()
+                                .id("sheet-find-count")
+                                .text_color(if partial { p.error } else { p.muted })
+                                .child(prompt.count())
+                                .tooltip(move |win, cx| {
+                                    Tooltip::new(tr(if partial {
+                                        "当前表匹配数, 部分内容无法读取或超出预览范围"
+                                    } else {
+                                        "当前表匹配数"
+                                    }))
+                                    .build(win, cx)
+                                }),
+                        )
+                        .child(prev)
                     })
                     .child(next)
                     .child(button("cell-dismiss", "关闭", p).child("×").on_click(

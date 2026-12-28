@@ -96,6 +96,24 @@ impl Default for TaskControl {
     }
 }
 
+#[cfg(windows)]
+fn ordinary_disk_path(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return None;
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    let mut result = PathBuf::from(format!("{}:\\", char::from(drive)));
+    result.push(parts.as_path());
+    Some(result)
+}
+
 impl TaskControl {
     pub fn enable_copy_verification(&self) {
         self.update(|p| p.verify_copy = true);
@@ -156,17 +174,36 @@ impl TaskControl {
             return;
         };
         use std::ops::Bound::*;
-        if watch
-            .watched
-            .range::<Path, _>((Included(from), Unbounded))
-            .next()
-            .is_some_and(|p| p.starts_with(from))
-        {
+        let tracked = |path: &Path| {
             watch
-                .changes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(from.to_owned(), destination());
+                .watched
+                .range::<Path, _>((Included(path), Unbounded))
+                .next()
+                .is_some_and(|p| p.starts_with(path))
+        };
+        let exact = tracked(from);
+        #[cfg(windows)]
+        // 只为标签和最近文件补齐普通盘符路径, 不修改实际操作路径或撤销凭据
+        let alias = ordinary_disk_path(from).filter(|path| tracked(path));
+        #[cfg(not(windows))]
+        let alias: Option<PathBuf> = None;
+        if !exact && alias.is_none() {
+            return;
+        }
+        let to = destination();
+        let mut changes = watch
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(windows)]
+        if let Some(path) = alias {
+            let target = to
+                .as_ref()
+                .map(|dest| ordinary_disk_path(dest).unwrap_or_else(|| dest.clone()));
+            changes.insert(path, target);
+        }
+        if exact {
+            changes.insert(from.to_owned(), to);
         }
     }
     pub fn take_changes(&self) -> PathChanges {

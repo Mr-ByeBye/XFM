@@ -23,6 +23,7 @@ pub const FIELDS: &[(SortKey, &str, &str, &str)] = &[
     (Accessed, "常规", "访问时间", ""),
     (Attributes, "常规", "属性", ""),
     (Tags, "常规", "文件标签", ""),
+    (GitStatus, "常规", "Git 状态", ""),
     (LinkTarget, "常规", "快捷方式目标", ""),
     (Owner, "常规", "所有者", "System.FileOwner"),
     (Links, "常规", "硬链接数", ""),
@@ -277,6 +278,7 @@ impl SortKey {
             Accessed => "访问时间",
             Attributes => "属性",
             Tags => "文件标签",
+            GitStatus => "Git 状态",
             LinkTarget => "快捷方式目标",
             Owner => "所有者",
             Rating => "星级",
@@ -455,7 +457,13 @@ impl SortKey {
         self.derived()
             && !matches!(
                 self,
-                ModifiedDay | ModifiedClock | CreatedDay | CreatedClock | AccessDay | AccessClock
+                GitStatus
+                    | ModifiedDay
+                    | ModifiedClock
+                    | CreatedDay
+                    | CreatedClock
+                    | AccessDay
+                    | AccessClock
             )
             && !self.digest()
             && !self.count()

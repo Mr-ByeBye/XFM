@@ -168,7 +168,15 @@ impl Workspace {
         {
             return;
         }
+        if self.protect_tool_writes(cx) {
+            self.shell_menu_feedback(
+                xfm_core::tr("正在写入文件属性, 请等待任务完成后再锁定或修改密码"),
+                cx,
+            );
+            return;
+        }
         self.privacy.notice = None;
+        self.close_tools(cx);
         self.close_settings(cx);
         if !self.mask_zip(true, cx) {
             self.close_preview(cx);

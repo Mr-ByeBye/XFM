@@ -11,7 +11,7 @@ type FolderSwitch = (
 pub(super) struct Editor {
     current: Option<FolderHandler>,
     xfm: bool,
-    busy: bool,
+    pub(super) busy: bool,
     error: Option<String>,
 }
 

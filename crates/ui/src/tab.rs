@@ -39,23 +39,21 @@ impl Listing {
         Self::filtered(directory, sort, "")
     }
     pub fn filtered(directory: Directory, sort: Sort, text: &str) -> Self {
+        let mut has_folders = false;
+        let mut max_size = 0;
         let order: Arc<[usize]> = directory
-            .filtered_order(sort, &xfm_core::NameFilter::new(text))
+            .filtered_order_with(sort, &xfm_core::NameFilter::new(text), |entry| {
+                has_folders |= entry.kind == xfm_core::Kind::Directory;
+                max_size = max_size.max(entry.size.unwrap_or_default());
+            })
             .into();
-        let has_folders = order
-            .iter()
-            .any(|i| directory.entries[*i].kind == xfm_core::Kind::Directory);
         let address_has_folders = has_folders
             || (!text.is_empty()
                 && directory.entries.iter().any(|e| {
                     e.kind == xfm_core::Kind::Directory && (sort.show_hidden || !e.hidden)
                 }));
         Self {
-            max_size: order
-                .iter()
-                .filter_map(|&i| directory.entries[i].size)
-                .max()
-                .unwrap_or_default(),
+            max_size,
             has_folders,
             address_has_folders,
             directory,
@@ -108,6 +106,7 @@ impl From<Listing> for InitialListing {
 }
 
 pub struct DirectoryTab {
+    pub(crate) dashboard_exclusive: Option<bool>,
     pub(crate) split_pair: Option<(u64, bool)>,
     pub(crate) incoming: Option<Box<xfm_core::TabTransfer>>,
     pub(crate) detaching: bool,
@@ -176,6 +175,7 @@ impl DirectoryTab {
             zoom_wheel: Default::default(),
             tree: Default::default(),
             tree_override: None,
+            dashboard_exclusive: None,
             split_pair: None,
             locked: false,
             locked_path: None,
@@ -428,6 +428,25 @@ impl DirectoryTab {
         }
     }
 
+    pub(crate) fn finish_navigation(&mut self, listing: Listing, previous: &Path) {
+        // 只在直接回到父目录时定位. 显式定位, 移入标签和加载期间的手动选择优先
+        let returning = previous.parent() == Some(self.path())
+            && self.reveal.is_none()
+            && self.incoming.is_none()
+            && !self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.selection.cursor().is_some());
+        self.finish_read(listing, previous == self.path());
+        if returning
+            && let Some(list) = &self.listing
+            && let Some(entry) = list.row_for(previous).and_then(|row| list.entry(row))
+            && entry.kind == xfm_core::Kind::Directory
+        {
+            self.select_revealed(previous.to_owned());
+        }
+    }
+
     // 仅在当前请求成功时接收临时选择, 不沿用可能在排序后指向其他文件的行号.
     pub(crate) fn finish_read(&mut self, listing: Listing, same_directory: bool) {
         let initial = self.preview.take();
@@ -572,6 +591,70 @@ mod tests {
             },
             Sort::default(),
         )
+    }
+
+    #[test]
+    fn parent_return_selects_the_direct_child_and_preserves_later_choices() {
+        let mut tab = DirectoryTab::new(0, "next".into());
+        let mut dir = pending_list(&["alpha", "folder", "z"]).directory;
+        Arc::make_mut(&mut dir.entries)[1].kind = xfm_core::Kind::Directory;
+        let list = Listing::new(dir, tab.sort);
+        let child = Path::new("next/folder");
+        tab.finish_navigation(list.clone(), child);
+        assert_eq!(tab.selection.single_path(), Some(child));
+        assert_eq!(tab.selection.cursor(), Some(child));
+        tab.selection.clear();
+        tab.finish_navigation(list.clone(), Path::new("next"));
+        assert_eq!(tab.selection_count(), 0);
+        tab.preview = Some(list.clone().into());
+        tab.select_initial(Path::new("next/z"), xfm_core::SelectionMode::Replace);
+        tab.finish_navigation(list.clone(), child);
+        assert_eq!(tab.selection.single_path(), Some(Path::new("next/z")));
+        tab.reveal = Some("next/alpha".into());
+        tab.finish_navigation(list, child);
+        assert_eq!(tab.selection_count(), 0);
+        assert_eq!(tab.reveal.as_deref(), Some(Path::new("next/alpha")));
+    }
+
+    #[test]
+    fn parent_return_never_guesses_a_missing_filtered_or_replaced_folder() {
+        let mut tab = DirectoryTab::new(0, "next".into());
+        let mut dir = pending_list(&["file", "folder"]).directory;
+        Arc::make_mut(&mut dir.entries)[1].kind = xfm_core::Kind::Directory;
+        for old in [
+            "next/gone",
+            "next/file",
+            "other/folder",
+            "next/folder/nested",
+        ] {
+            tab.finish_navigation(Listing::new(dir.clone(), tab.sort), Path::new(old));
+            assert_eq!(tab.selection_count(), 0);
+        }
+        tab.finish_navigation(
+            Listing::filtered(dir, tab.sort, "file"),
+            Path::new("next/folder"),
+        );
+        assert_eq!(tab.selection_count(), 0);
+    }
+
+    #[test]
+    fn visible_size_ignores_hidden_and_filtered_entries() {
+        let mut dir = pending_list(&["a", "ab", "ac", "b"]).directory;
+        let entries = Arc::make_mut(&mut dir.entries);
+        entries[0].size = None;
+        entries[1].size = Some(5);
+        entries[2].size = Some(7);
+        entries[2].hidden = true;
+        entries[3].size = Some(9);
+        let mut sort = Sort {
+            show_hidden: false,
+            ..Default::default()
+        };
+        assert_eq!(Listing::filtered(dir.clone(), sort, "a").max_size, 5);
+        assert_eq!(Listing::filtered(dir.clone(), sort, "missing").max_size, 0);
+        sort.show_hidden = true;
+        assert_eq!(Listing::filtered(dir.clone(), sort, "a").max_size, 7);
+        assert_eq!(Listing::new(dir, sort).max_size, 9);
     }
 
     #[test]

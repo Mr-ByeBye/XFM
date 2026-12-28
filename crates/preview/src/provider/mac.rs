@@ -41,7 +41,7 @@ pub fn mac_renderer(file: &Entry, engine: MacPreviewEngine, standalone: bool) ->
         // 系统只负责播放, 保留 XFM 的导航和 MediaInfo.
         return Embedded;
     }
-    if engine == Smart && matches!(ext, "docx" | "pptx" | "xlsx") {
+    if engine == Smart && xfm_core::office_family(ext).is_some() {
         return native;
     }
     if supported(ext)

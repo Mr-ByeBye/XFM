@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+mod folders;
 mod job;
 mod recovery;
 pub use job::{Phase, Progress, Snapshot};
@@ -38,6 +39,7 @@ pub enum Change<'a> {
 }
 #[derive(Clone)]
 enum Source {
+    Folder(std::sync::Arc<folders::FolderSource>),
     Existing(usize),
     Local(PathBuf, stream::Signature),
 }
@@ -61,13 +63,16 @@ fn valid(name: &str) -> io::Result<()> {
     Ok(())
 }
 fn check(items: &[Item]) -> io::Result<()> {
-    if items.len() > MAX_ENTRIES {
+    check_added(items, &[])
+}
+fn check_added(items: &[Item], added: &[Item]) -> io::Result<()> {
+    if items.len() + added.len() > MAX_ENTRIES {
         return Err(FileTooLarge.into());
     }
     let mut names = HashSet::new();
     let mut files = HashSet::new();
     let mut total = 0u64;
-    for it in items {
+    for it in items.iter().chain(added) {
         valid(&it.name)?;
         total = total.checked_add(it.size).ok_or(FileTooLarge)?;
         let name = it.name.to_lowercase();
@@ -142,7 +147,7 @@ impl Plan {
         if self.items.len() + paths.len() > MAX_ENTRIES {
             return Err(FileTooLarge.into());
         }
-        let mut next = self.items.clone();
+        let mut next = Vec::with_capacity(paths.len());
         for path in paths {
             let name = format!(
                 "{folder}{}",
@@ -150,7 +155,7 @@ impl Plan {
                     .and_then(|n| n.to_str())
                     .ok_or(InvalidInput)?
             );
-            let (size, id) = stream::import(&path, progress)?;
+            let (size, id) = stream::import(&path, progress, &self.baseline)?;
             next.push(Item {
                 name,
                 size,
@@ -159,8 +164,8 @@ impl Plan {
                 source: Source::Local(path, id),
             });
         }
-        check(&next)?;
-        self.items = next;
+        check_added(&self.items, &next)?;
+        self.items.extend(next);
         Ok(())
     }
     pub fn change(
@@ -178,9 +183,9 @@ impl Plan {
         local: Option<PathBuf>,
         progress: &Progress,
     ) -> io::Result<()> {
-        let mut items = self.items.clone();
+        let items = &self.items;
         let mut item = if let Some(path) = local {
-            let (size, id) = stream::import(&path, progress)?;
+            let (size, id) = stream::import(&path, progress, &self.baseline)?;
             Item {
                 name: String::new(),
                 size,
@@ -200,12 +205,15 @@ impl Plan {
         }
         item.name = name;
         if let Some(i) = index {
-            items[i] = item
+            let old = std::mem::replace(&mut self.items[i], item);
+            if let Err(err) = check(&self.items) {
+                self.items[i] = old;
+                return Err(err);
+            }
         } else {
-            items.push(item)
+            check_added(&self.items, std::slice::from_ref(&item))?;
+            self.items.push(item);
         }
-        check(&items)?;
-        self.items = items;
         Ok(())
     }
     pub fn remove(&mut self, indices: &[usize]) -> io::Result<()> {
@@ -219,9 +227,13 @@ impl Plan {
         let mut indices = indices.to_owned();
         indices.sort_unstable();
         indices.dedup();
-        for i in indices.into_iter().rev() {
-            self.items.remove(i);
-        }
+        let mut removed = indices.into_iter().peekable();
+        let mut i = 0;
+        self.items.retain(|_| {
+            let keep = removed.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
         Ok(())
     }
 
@@ -258,7 +270,7 @@ impl Plan {
     pub fn local_sources(&self) -> impl Iterator<Item = &Path> {
         self.items.iter().filter_map(|it| match &it.source {
             Source::Local(path, _) => Some(path.as_path()),
-            Source::Existing(_) => None,
+            Source::Existing(_) | Source::Folder(_) => None,
         })
     }
 
@@ -271,8 +283,13 @@ impl Plan {
                 .map(|it| it.name.capacity())
                 .sum::<usize>()
             + self
-                .local_sources()
-                .map(|p| p.as_os_str().len())
+                .items
+                .iter()
+                .map(|i| match &i.source {
+                    Source::Folder(dir) => dir.cost(),
+                    Source::Local(p, _) => p.as_os_str().len(),
+                    Source::Existing(_) => 0,
+                })
                 .sum::<usize>()
     }
 

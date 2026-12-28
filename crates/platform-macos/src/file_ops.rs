@@ -19,6 +19,9 @@ mod clone;
 mod delete;
 
 impl FileOps for Mac {
+    fn local_delete_volume(&self, path: &Path) -> bool {
+        delete::local_disk(path).is_some()
+    }
     fn clone_candidate(&self, stamp: FileStamp) -> bool {
         stamp.kind == ObjectKind::File && stamp.attributes & 0o7000 == 0
     }

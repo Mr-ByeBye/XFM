@@ -20,14 +20,28 @@ use windows::Win32::{
         AllowSetForegroundWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
     },
 };
+use xfm_platform::PinnedHandler;
 
 const LIMIT: Duration = Duration::from_millis(2500);
 const CHECK: Duration = Duration::from_millis(400);
-static PRIORITY_BUSY: AtomicBool = AtomicBool::new(false);
-struct PrioritySlot;
-impl Drop for PrioritySlot {
+const MAX_PRIORITY: u32 = 3;
+static PRIORITY_BUSY: AtomicU32 = AtomicU32::new(0);
+
+struct PrioritySlot<'a>(&'a AtomicU32);
+
+impl<'a> PrioritySlot<'a> {
+    fn take(busy: &'a AtomicU32) -> io::Result<Self> {
+        busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_PRIORITY).then_some(n + 1)
+        })
+        .map_err(|_| ErrorKind::WouldBlock)?;
+        Ok(Self(busy))
+    }
+}
+
+impl Drop for PrioritySlot<'_> {
     fn drop(&mut self) {
-        PRIORITY_BUSY.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -72,18 +86,22 @@ pub(crate) fn request(
     options: ShellMenuOptions,
     interaction: xfm_platform::ShellInteraction,
 ) -> io::Result<ShellMenuAction> {
+    let priority = interaction.bridge.as_ref().and_then(|b| b.priority);
+    if let Some(source) = priority
+        && !pinned::eligible(paths, source, &options.blocked)
+    {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    // 限制按需查询的额外宿主数, 不占用普通菜单的查询机会
+    let _slot = priority
+        .map(|_| PrioritySlot::take(&PRIORITY_BUSY))
+        .transpose()?;
     let wide = |p: &Path| p.as_os_str().encode_wide().collect::<Vec<_>>();
     let req = Request {
         trace: true,
-        warm: false,
         extended: interaction.extended,
         custom: interaction.bridge.is_some(),
-        priority: interaction.bridge.as_ref().and_then(|b| b.priority),
-        pins: interaction
-            .bridge
-            .as_ref()
-            .map(|b| b.pins.clone())
-            .unwrap_or_default(),
+        priority,
         parent,
         pid: std::process::id(),
         at,
@@ -95,45 +113,9 @@ pub(crate) fn request(
             .map(|(_, label, _)| xfm_core::tr(label).to_owned())
             .collect(),
     };
-    // 快速连点不同选区时, 常规菜单仍照常工作, 额外的隔离宿主最多一个.
-    let _slot = if req.priority.is_some() {
-        if PRIORITY_BUSY.swap(true, Ordering::AcqRel) {
-            return Ok(ShellMenuAction::Dismissed);
-        }
-        Some(PrioritySlot)
-    } else {
-        None
-    };
     supervise(req, &interaction)
 }
-// 原生模式在首帧,启用,回到窗口或切换目录后按需准备. 不定时唤醒, 不读用户选区.
-// 跨窗口限频, 即使扩展加载失败, 反复切换焦点也不能触发进程风暴.
-#[derive(Default)]
-struct WarmGate {
-    started: Option<Instant>,
-    running: bool,
-}
-impl WarmGate {
-    fn start(&mut self, now: Instant) -> bool {
-        if self.running
-            || self
-                .started
-                .is_some_and(|t| now.duration_since(t) < NATIVE_IDLE)
-        {
-            return false;
-        }
-        self.started = Some(now);
-        self.running = true;
-        true
-    }
-}
-static WARM: std::sync::Mutex<WarmGate> = std::sync::Mutex::new(WarmGate {
-    started: None,
-    running: false,
-});
-fn finish_warmup() {
-    WARM.lock().unwrap_or_else(|e| e.into_inner()).running = false;
-}
+
 static MENU_EPOCH: AtomicU32 = AtomicU32::new(0);
 static SLOW: AtomicU32 = AtomicU32::new(0);
 static FAILURES: AtomicU32 = AtomicU32::new(0);
@@ -146,85 +128,6 @@ pub(crate) fn incidents() -> (u32, u32) {
 pub(crate) fn reset_idle() {
     MENU_EPOCH.fetch_add(1, Ordering::Relaxed);
     IDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    WARM.lock().unwrap_or_else(|e| e.into_inner()).started = None;
-}
-pub(crate) fn warm_native(parent: NonZeroIsize, blocked: Vec<String>) {
-    // 这里由 UI 线程调用, 拿不到锁或已有可复用进程时直接跳过.
-    if let Ok(slot) = IDLE.try_lock() {
-        if slot.as_ref().is_some_and(|s| s.until > Instant::now()) {
-            return;
-        }
-    } else {
-        return;
-    }
-    if !WARM
-        .try_lock()
-        .is_ok_and(|mut gate| gate.start(Instant::now()))
-    {
-        return;
-    }
-    let result = thread::Builder::new()
-        .name("xfm-menu-warm".into())
-        .spawn(move || {
-            warm_local_folder(parent, blocked);
-            finish_warmup();
-        });
-    if let Err(error) = result {
-        finish_warmup();
-        eprintln!("menu warm worker: {}", error.kind());
-    }
-}
-
-fn warm_local_folder(parent: NonZeroIsize, blocked: Vec<String>) {
-    if IDLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|slot| slot.until > Instant::now())
-    {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(sample) = exe.parent() else { return };
-    let Some(parent_dir) = sample.parent() else {
-        return;
-    };
-    let Some(root) = sample.ancestors().last() else {
-        return;
-    };
-    use std::path::{Component, Prefix};
-    let local_drive = matches!(root.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)));
-    if !local_drive || !matches!(crate::drive_kind(root), xfm_platform::DriveKind::Fixed) {
-        return;
-    }
-    let req = Request {
-        parent,
-        pid: std::process::id(),
-        at: (0, 0),
-        directory: parent_dir.as_os_str().encode_wide().collect(),
-        paths: vec![sample.as_os_str().encode_wide().collect()],
-        options: ShellMenuOptions {
-            blocked,
-            ..Default::default()
-        },
-        custom: false,
-        priority: None,
-        pins: vec![],
-        labels: vec![],
-        extended: false,
-        warm: true,
-        trace: true,
-    };
-    let interaction = xfm_platform::ShellInteraction {
-        cancel: std::sync::Arc::new(AtomicBool::new(false)),
-        bridge: None,
-        extended: false,
-    };
-    if let Err(e) = supervise(req, &interaction) {
-        crate::diagnostics::failure("menu-warm", e.kind());
-    }
 }
 
 const ROOT_LIMIT: Duration = Duration::from_secs(8);
@@ -240,7 +143,6 @@ struct Watch {
     query: Option<Duration>,
     read: Option<Duration>,
     reused: bool,
-    warming: bool,
 }
 impl Watch {
     fn new(root: Duration, limit: Duration) -> Self {
@@ -253,7 +155,6 @@ impl Watch {
             query: None,
             read: None,
             reused: false,
-            warming: false,
         }
     }
     fn progress(&mut self, next: Stage) {
@@ -308,15 +209,24 @@ struct Host {
 type Checkout = mpsc::SyncSender<Host>;
 struct Idle {
     until: Instant,
+    priority: Option<PinnedHandler>,
     send: mpsc::SyncSender<Checkout>,
 }
 static IDLE: std::sync::Mutex<Option<Idle>> = std::sync::Mutex::new(None);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 impl Host {
-    fn acquire(watch: &mut Watch, blocked: &[String]) -> io::Result<Self> {
+    fn acquire(
+        watch: &mut Watch,
+        blocked: &[String],
+        priority: Option<PinnedHandler>,
+    ) -> io::Result<Self> {
         let epoch = MENU_EPOCH.load(Ordering::Relaxed);
-        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // 已加载整套 Shell 扩展的进程不能复用于按需查询, 各处理器也不混用宿主
+        let idle = IDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|s| s.priority == priority);
         if let Some(idle) = idle {
             let (send, get) = mpsc::sync_channel(1);
             if idle.until > Instant::now()
@@ -348,7 +258,7 @@ impl Host {
         })
     }
 
-    fn park(self, idle_for: Duration) {
+    fn park(self, idle_for: Duration, priority: Option<PinnedHandler>) {
         let epoch = self.epoch;
         // 新宿主替换空闲项会断开旧通道. 空闲超时后线程和作业句柄一起释放.
         let (send, wait) = mpsc::sync_channel::<Checkout>(1);
@@ -362,12 +272,13 @@ impl Host {
             .is_ok()
         {
             let mut slot = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            // 切换策略前已在运行的预热任务或菜单不能重新进入空闲池.
+            // 切换策略前已在运行的菜单不能重新进入空闲池
             if MENU_EPOCH.load(Ordering::Relaxed) != epoch {
                 return;
             }
             *slot = Some(Idle {
                 until: Instant::now() + idle_for,
+                priority,
                 send,
             });
         }
@@ -378,19 +289,16 @@ fn supervise(
     request: Request,
     interaction: &xfm_platform::ShellInteraction,
 ) -> io::Result<ShellMenuAction> {
-    let (mode, root, idle) = if request.warm {
-        ("warm", LIMIT, NATIVE_IDLE)
-    } else if request.priority.is_some() {
+    let (mode, root, idle) = if request.priority.is_some() {
         ("pin", LIMIT, KEEP_ALIVE)
     } else if request.custom {
-        ("custom", ROOT_LIMIT, KEEP_ALIVE)
+        ("custom", ROOT_LIMIT, Duration::from_secs(2))
     } else {
         ("native", LIMIT, NATIVE_IDLE)
     };
     let mut watch = Watch::new(root, LIMIT);
-    watch.warming = request.warm;
     let result = run_host(request, interaction, &mut watch, idle);
-    if mode != "warm" {
+    if !matches!(&result, Err(e) if e.kind() == ErrorKind::Unsupported) {
         watch.report(mode, &result, interaction.cancel.load(Ordering::Acquire));
     }
     result
@@ -407,8 +315,8 @@ fn run_host(
         return Ok(ShellMenuAction::Dismissed);
     }
     let parent = HWND(request.parent.get() as *mut _);
-    let warm = request.warm;
-    let mut host = Host::acquire(watch, &request.options.blocked)?;
+    let priority = request.priority;
+    let mut host = Host::acquire(watch, &request.options.blocked, priority)?;
     let child = &mut host.child;
     let pid = child.id();
     let ack = child.stdin.as_mut().ok_or(ErrorKind::BrokenPipe)?;
@@ -423,9 +331,7 @@ fn run_host(
     );
     // 仅向本次启动的子进程授予弹出原生菜单所需的前台资格.
     unsafe {
-        if !warm {
-            let _ = AllowSetForegroundWindow(pid);
-        }
+        let _ = AllowSetForegroundWindow(pid);
     }
     let (tx, rx) = mpsc::sync_channel(1);
     // 写请求和读不完整的帧也必须受时限保护. 在父进程保留一个写端用于命令握手.
@@ -440,11 +346,7 @@ fn run_host(
                 let msg = read::<Event>(&mut output, MAX_REPLY);
                 let stop = !matches!(
                     msg,
-                    Ok(Event::Stage(_)
-                        | Event::Tracking(_)
-                        | Event::Pins(_)
-                        | Event::Rows(..)
-                        | Event::Invoke)
+                    Ok(Event::Stage(_) | Event::Tracking(_) | Event::Rows(..) | Event::Invoke)
                 );
                 if tx.send(msg).is_err() || stop {
                     break;
@@ -466,7 +368,7 @@ fn run_host(
     ) && !cancel.load(Ordering::Acquire)
         && owns(parent, std::process::id())
     {
-        host.park(idle)
+        host.park(idle, priority)
     }
     Ok(action)
 }
@@ -558,15 +460,6 @@ fn monitor(
                 continue;
             }
         };
-        // 预热阶段不允许任何显示或执行握手, 即使读到错误顺序的消息.
-        if watch.warming
-            && !matches!(
-                &event,
-                Event::Stage(_) | Event::Done(ShellMenuAction::Dismissed, _) | Event::Failed(_)
-            )
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
         match event {
             Event::Stage(step)
                 if watch.ready.is_none()
@@ -583,15 +476,17 @@ fn monitor(
                 }
                 watch.progress(step);
             }
-            Event::Pins(rows) if !chosen => {
-                let bridge = bridge.ok_or(ErrorKind::InvalidData)?;
-                if cancel.load(Ordering::Acquire) || !(bridge.rows)(xfm_platform::EARLY_PINS, rows)
-                {
-                    return Ok(ShellMenuAction::Dismissed);
-                }
-            }
             Event::Rows(parent_id, rows) if bridge.is_some() && !chosen => {
                 let bridge = bridge.ok_or(ErrorKind::InvalidData)?;
+                if (parent_id == 0) != watch.ready.is_none() {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                if bridge.priority.is_some()
+                    && parent_id == 0
+                    && rows.iter().all(|row| row.label.is_empty())
+                {
+                    return Err(ErrorKind::Unsupported.into());
+                }
                 watch.progress(Stage::Choosing);
                 let offered = (bridge.rows)(parent_id, rows);
                 let id = loop {
@@ -673,6 +568,15 @@ fn monitor(
                 });
             }
             Event::Done(action, labels) => {
+                if bridge.is_some_and(|b| b.priority.is_some()) && !chosen {
+                    if !matches!(action, ShellMenuAction::Dismissed) {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    // 处理器不可用或不适用于本次选区, 不打开完整菜单, 不重放操作
+                    if watch.ready.is_none() {
+                        return Err(ErrorKind::Unsupported.into());
+                    }
+                }
                 for label in labels {
                     catalog::remember(&label);
                 }
@@ -771,7 +675,6 @@ mod tests {
         let (observed, log) = mpsc::channel();
         let bridge = xfm_platform::ShellBridge {
             priority: None,
-            pins: vec![],
             choice,
             rows: Box::new(move |id, _| observed.send(id).is_ok()),
         };
@@ -815,7 +718,6 @@ mod tests {
         send.send(0x10001).unwrap();
         let bridge = xfm_platform::ShellBridge {
             priority: None,
-            pins: vec![],
             choice,
             rows: Box::new(|_, _| true),
         };
@@ -851,38 +753,58 @@ mod tests {
     }
 
     #[test]
-    fn foreground_and_navigation_share_a_bounded_warmup() {
-        let now = Instant::now();
-        let mut gate = WarmGate::default();
-        assert!(gate.start(now));
-        assert!(!gate.start(now + NATIVE_IDLE)); // 仍在运行
-        gate.running = false;
-        assert!(!gate.start(now + NATIVE_IDLE / 2));
-        assert!(gate.start(now + NATIVE_IDLE));
-        assert!(!gate.start(now + NATIVE_IDLE));
+    fn targeted_queries_have_a_bounded_number_of_independent_slots() {
+        let busy = AtomicU32::new(0);
+        let mut slots = (0..3)
+            .map(|_| PrioritySlot::take(&busy).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(PrioritySlot::take(&busy), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        slots.pop();
+        let replacement = PrioritySlot::take(&busy).unwrap();
+        drop((slots, replacement));
+        assert_eq!(busy.load(Ordering::Acquire), 0);
     }
 
     #[test]
-    fn warmup_never_acknowledges_a_popup_or_command() {
-        let test = Fixture::new();
-        let job = crate::shell_worker::job_for(&test.child).unwrap();
-        let (tx, rx) = mpsc::channel();
-        tx.send(Ok(test.tracking())).unwrap();
-        let mut ack = vec![];
-        let mut watch = Watch::new(LIMIT, LIMIT);
-        watch.warming = true;
-        let result = monitor(
-            test.window,
-            std::process::id(),
-            &job,
-            &mut ack,
-            rx,
-            (&AtomicBool::new(false), None),
-            &mut watch,
-        );
-        assert!(matches!(result,Err(e) if e.kind()==ErrorKind::InvalidData));
-        assert!(ack.is_empty());
+    fn unavailable_or_unexpected_provider_results_do_not_authorize_commands() {
+        for (event, expected) in [
+            (
+                Event::Done(ShellMenuAction::Dismissed, vec![]),
+                ErrorKind::Unsupported,
+            ),
+            (Event::Rows(0, vec![]), ErrorKind::Unsupported),
+            (Event::Rows(0x10001, vec![]), ErrorKind::InvalidData),
+            (
+                Event::Done(ShellMenuAction::Rename, vec![]),
+                ErrorKind::InvalidData,
+            ),
+            (Event::Invoke, ErrorKind::InvalidData),
+        ] {
+            let test = Fixture::new();
+            let job = crate::shell_worker::job_for(&test.child).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (_, choice) = mpsc::channel();
+            let bridge = xfm_platform::ShellBridge {
+                priority: Some(PinnedHandler::SevenZip),
+                choice,
+                rows: Box::new(|_, _| panic!("Unexpected menu")),
+            };
+            tx.send(Ok(event)).unwrap();
+            let mut ack = vec![];
+            let result = monitor(
+                test.window,
+                std::process::id(),
+                &job,
+                &mut ack,
+                rx,
+                (&AtomicBool::new(false), Some(&bridge)),
+                &mut Watch::new(LIMIT, LIMIT),
+            );
+            assert!(matches!(result, Err(e) if e.kind() == expected));
+            assert!(ack.is_empty());
+        }
     }
+
     #[test]
     fn stalled_query_times_out_and_only_reaps_its_host() {
         let mut test = Fixture::new();
@@ -982,7 +904,6 @@ mod tests {
         drop(send);
         let bridge = xfm_platform::ShellBridge {
             priority: None,
-            pins: vec![],
             choice,
             rows: Box::new(|_, _| true),
         };
@@ -1012,7 +933,6 @@ mod tests {
         drop(send);
         let bridge = xfm_platform::ShellBridge {
             priority: None,
-            pins: vec![],
             choice,
             rows: Box::new(|parent, _| parent == 0),
         };

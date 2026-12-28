@@ -4,15 +4,40 @@ use std::path::{Path, PathBuf};
 pub(super) fn same_preferences(a: &FolderViews, b: &FolderViews) -> bool {
     a.rules == b.rules
         && a.templates == b.templates
+        && a.header_set == b.header_set
+        && a.header_sets == b.header_sets
         && a.auto == b.auto
         && a.recommend == b.recommend
         && a.threshold == b.threshold
 }
+// 子目录可以沿用父目录的列, 但不能在编辑子目录时悄悄扩大范围
+fn local_scope(views: &FolderViews, path: &Path) -> ViewScope {
+    if views
+        .rule(path)
+        .is_some_and(|rule| rule.scope == ViewScope::Tree && rule.view.path == path)
+    {
+        ViewScope::Tree
+    } else {
+        ViewScope::Here
+    }
+}
+
+fn update_inheritance(prefs: &mut FolderViews, previous: ViewScope, next: &FolderRule) {
+    // 只取消当前根目录的继承. 手动排序只能应用到本目录, 不应连带删除子目录规则
+    if previous == ViewScope::Tree && next.scope == ViewScope::Here && !next.view.extra.manual {
+        prefs
+            .rules
+            .retain(|v| v.scope != ViewScope::Tree || v.view.path != next.view.path);
+    }
+}
+
 fn target_rule(ws: &Workspace, path: &Path) -> FolderRule {
     if !path.as_os_str().is_empty() {
         for id in [PaneId::Left, PaneId::Right] {
             if ws.folder_eligible(id) && ws.pane(id).tab().path() == path {
-                return ws.capture_folder(id);
+                let mut rule = ws.capture_folder(id);
+                rule.scope = local_scope(&ws.desktop.view.folders, path);
+                return rule;
             }
         }
     }
@@ -28,7 +53,7 @@ fn target_rule(ws: &Workspace, path: &Path) -> FolderRule {
     ws.sync_tag_column(path, options.tag_column, &mut view.columns);
     FolderRule {
         view,
-        scope: ViewScope::Here,
+        scope: local_scope(&prefs.folders, path),
         label: old.map(|r| r.label.clone()).unwrap_or_default(),
         options,
     }
@@ -37,7 +62,9 @@ fn target_rule(ws: &Workspace, path: &Path) -> FolderRule {
 impl Form {
     pub(super) fn initial(ws: &Workspace, id: PaneId) -> FolderRule {
         if ws.folder_eligible(id) {
-            ws.capture_folder(id)
+            let mut rule = ws.capture_folder(id);
+            rule.scope = local_scope(&ws.desktop.view.folders, &rule.view.path);
+            rule
         } else {
             target_rule(ws, Path::new(""))
         }
@@ -48,19 +75,30 @@ impl Form {
         };
         let ws = main.read(cx);
         let draft = target_rule(ws, &path);
-        self.baseline = draft.clone();
         self.prefs = ws.desktop.view.folders.clone();
+        {
+            self.git = git::Setup::new(
+                ws.desktop.git_executable.clone(),
+                ws.desktop.git_enabled(),
+                ws.browser.platform.clone(),
+                cx,
+            );
+        }
+        self.baseline = draft.clone();
         self.original = self.prefs.clone();
         self.pending = None;
         self.remove = None;
         self.error = None;
         self.saving_template = false;
+        self.remove_header = false;
+        self.group = 0;
         self.rule.view.path = path;
-        self.rule.scope = ViewScope::Here;
+        self.rule.scope = draft.scope;
         let page = self.page;
         self.load(draft, w, cx);
         self.page = page;
         self.set(3, String::new(), w, cx);
+        self.set(7, String::new(), w, cx);
         for s in &self.scroll {
             s.set_offset(Default::default())
         }
@@ -74,8 +112,9 @@ impl Form {
             return;
         }
         if self.draft(cx) != self.baseline
-            || !same_preferences(&self.prefs, &self.original)
+            || self.management_changed()
             || !self.value(3, cx).is_empty()
+            || !self.value(7, cx).is_empty()
         {
             self.pending = Some(path);
             cx.notify()
@@ -148,6 +187,7 @@ impl Form {
             .border_color(p.border)
             .px_3()
             .py_2()
+            .child(div().text_color(p.muted).child(tr("目标文件夹")))
             .child(crate::icons::icon("folder").size(px(17.)))
             .child(
                 row()
@@ -177,7 +217,7 @@ impl Form {
                     }),
             )
             .child(
-                btn("opened-folders", tr("已打开的文件夹"))
+                btn("opened-folders", tr("已打开的标签页"))
                     .ghost()
                     .disabled(paths.is_empty())
                     .dropdown_caret(true)
@@ -272,6 +312,7 @@ impl Form {
                     .child(
                         btn("save-switch", tr("应用并切换"))
                             .primary()
+                            .disabled(self.saving_template || !self.value(7, cx).is_empty())
                             .on_click(cx.listener(|f, _, w, cx| f.submit(true, w, cx))),
                     ),
             )
@@ -284,7 +325,7 @@ impl Form {
         }
         let r = self.draft(cx);
         // 单独编辑识别设置或移除规则时, 不要把当前显示又写成一条新规则
-        let apply = apply && (r != self.baseline || same_preferences(&self.prefs, &self.original));
+        let apply = apply && (r != self.baseline || (self.page != 6 && !self.management_changed()));
         if apply && !self.validate_filters(&r, w, cx) {
             return;
         }
@@ -292,10 +333,24 @@ impl Form {
             return;
         }
         let mut prefs = self.prefs.clone();
+        if apply {
+            update_inheritance(&mut prefs, self.baseline.scope, &r);
+        }
         let result = self.owner_window.update(cx, |_, main_window, cx| {
             self.owner.update(cx, |main, cx| {
                 if !same_preferences(&main.desktop.view.folders, &self.original) {
                     return false;
+                }
+                if self.git.original != self.git.path {
+                    if main.desktop.git_executable != self.git.original {
+                        return false;
+                    }
+                    main.desktop.git_executable.clone_from(&self.git.path);
+                    if !apply && same_preferences(&self.prefs, &self.original) {
+                        main.remember(main_window);
+                        cx.notify();
+                        return true;
+                    }
                 }
                 prefs
                     .detected
@@ -346,4 +401,38 @@ fn conflict_check_ignores_detection_but_not_rule_changes() {
     assert!(same_preferences(&a, &b));
     b.threshold = 90;
     assert!(!same_preferences(&a, &b));
+}
+
+#[test]
+fn editing_an_inherited_folder_never_widens_or_erases_other_rules() {
+    let root = std::env::temp_dir().join("columns");
+    let child = root.join("src");
+    let nested = root.join("assets");
+    let make = |path: &Path, scope| FolderRule {
+        view: detected_view(path, 0),
+        scope,
+        label: String::new(),
+        options: Default::default(),
+    };
+    let mut prefs = FolderViews::default();
+    prefs.save(make(&root, ViewScope::Tree));
+    prefs.save(make(&nested, ViewScope::Tree));
+    assert_eq!(local_scope(&prefs, &root), ViewScope::Tree);
+    assert_eq!(local_scope(&prefs, &child), ViewScope::Here);
+    assert_eq!(local_scope(&prefs, &nested), ViewScope::Tree);
+    prefs.save(make(&child, ViewScope::Here));
+    let mut next = make(&root, ViewScope::Here);
+    next.view.extra.manual = true;
+    update_inheritance(&mut prefs, ViewScope::Tree, &next);
+    assert!(prefs.rule(&root.join("other")).is_some());
+    next.view.extra.manual = false;
+    update_inheritance(&mut prefs, ViewScope::Tree, &next);
+    prefs.save(next);
+    assert_eq!(local_scope(&prefs, &root), ViewScope::Here);
+    assert!(prefs.rule(&root.join("other")).is_none());
+    assert_eq!(prefs.rule(&child).map(|r| r.scope), Some(ViewScope::Here));
+    assert_eq!(
+        prefs.rule(&nested.join("images")).map(|r| &r.view.path),
+        Some(&nested)
+    );
 }

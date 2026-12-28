@@ -1,6 +1,6 @@
 use std::{collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
 
-use gpui::{Context, WeakEntity, Window, px};
+use gpui::{Context, Styled, WeakEntity, Window, px};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use xfm_core::{Entry, Kind, tr};
 
@@ -10,11 +10,19 @@ use crate::{icons::line_icon, inspector::Tool, theme};
 // 顺序保存稳定的内置标识. ext: 保存的是固定项名称, 从不把名字当作可执行的命令.
 pub(super) const DEFAULT: &[(&str, &str, &str, &str)] = &[
     ("open", "打开", "folder", "OpenSelection"),
+    #[cfg(target_os = "macos")]
+    ("mac-open-with", "打开方式", "menu-mac", ""),
     ("tab", "在新标签页打开", "plus", ""),
     ("other", "在另一面板打开", "dual", ""),
     ("reveal", "打开所在文件夹并选中", "folder", ""),
     ("sort", "排序方式", "list", ""),
     ("view", "查看", "view-details", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-hidden", "显示 / 隐藏隐藏项", "hidden-off", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-scroll", "显示 / 隐藏滚动条", "list", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-sidebar", "显示 / 隐藏侧边栏", "dual", ""),
     ("refresh", "刷新当前目录", "refresh", "RefreshDirectory"),
     ("folder", "新建文件夹", "folder-new", "CreateFolder"),
     ("create", "新建空文件", "file", "CreateFile"),
@@ -34,10 +42,21 @@ pub(super) const DEFAULT: &[(&str, &str, &str, &str)] = &[
     ("pin", "置顶", "pushpin", ""),
     ("tags", "文件标签...", "tag", "ManageFileTags"),
     ("color", "设置名称颜色...", "menu-color", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-share", "分享...", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-finder", "在 Finder 中显示", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("terminal", "在此处打开终端", "menu-mac", ""),
+    #[cfg(windows)]
     ("terminal", "在此处打开终端", "terminal", ""),
     ("|", "", "", ""),
+    #[cfg(target_os = "macos")]
     ("more", "更多选项", "menu-more", ""),
-    ("native", "完整 Windows 菜单...", "menu-windows", ""),
+    #[cfg(windows)]
+    ("more", "其他 Windows 操作", "menu-windows", ""),
+    #[cfg(windows)]
+    ("native", "完整 Windows 菜单...", "menu-complete", ""),
     ("analyze-space", "空间分析", "disk", "AnalyzeSpace"),
     ("file-checksum", "文件校验值", "check", "FileChecksum"),
     ("properties", "属性", "info", "FileDetails"),
@@ -71,9 +90,22 @@ struct Target {
     hit: Option<Entry>,
     selection: Arc<HashSet<PathBuf>>,
     paths: Arc<Vec<PathBuf>>,
+    hide_icons: bool,
+    icon_tint: Option<gpui::Hsla>,
+    danger: gpui::Hsla,
 }
 
 impl Target {
+    fn icon(&self, name: &'static str) -> Option<gpui_component::Icon> {
+        if self.hide_icons {
+            return None;
+        }
+        let icon = line_icon(name);
+        Some(match self.icon_tint {
+            Some(tint) => icon.text_color(if name == "trash" { self.danger } else { tint }),
+            None => icon,
+        })
+    }
     fn item(
         self: &Rc<Self>,
         label: &'static str,
@@ -82,14 +114,15 @@ impl Target {
         enabled: bool,
     ) -> PopupMenuItem {
         let target = self.clone();
-        PopupMenuItem::new(tr(label))
-            .icon(line_icon(icon))
-            .disabled(!enabled)
-            .on_click(move |_, w, cx| {
-                let _ = target
-                    .view
-                    .update(cx, |ws, cx| target.run(ws, action, w, cx));
-            })
+        let mut item = PopupMenuItem::new(tr(label));
+        if let Some(icon) = self.icon(icon) {
+            item = item.icon(icon);
+        }
+        item.disabled(!enabled).on_click(move |_, w, cx| {
+            let _ = target
+                .view
+                .update(cx, |ws, cx| target.run(ws, action, w, cx));
+        })
     }
 
     fn run(&self, ws: &mut Workspace, action: Action, w: &mut Window, cx: &mut Context<Workspace>) {
@@ -230,16 +263,46 @@ pub(crate) fn file_menu(
         hit,
         selection: tab.selection.snapshot(),
         paths,
+        hide_icons: ws.desktop.view.hide_menu_icons,
+        icon_tint: ws
+            .desktop
+            .view
+            .menu_uses_color()
+            .then_some(ws.palette.accent),
+        danger: ws.palette.error,
     });
     let mut menu = menu.item_height(theme::POPUP_ITEM_HEIGHT).min_w(px(184.));
-    for &(id, label, icon, _) in DEFAULT {
+    #[cfg(windows)]
+    let rows = DEFAULT
+        .iter()
+        .copied()
+        .filter(|row| row.0 == "|" || layout.section(row.0) == Some(Section::Main));
+    #[cfg(target_os = "macos")]
+    let rows = super::layout::order(&ws.menu_order)
+        .into_iter()
+        .filter_map(|key| {
+            let row = DEFAULT.iter().find(|row| row.0 == key)?;
+            let show = match row.0 {
+                "|" => true,
+                "more" => false,
+                "mac-share" | "mac-finder" => target.hit.is_some(),
+                _ => layout.section(row.0).is_some(),
+            };
+            (show && !ws.mac_menu_item_hidden(tr(row.1))).then_some(*row)
+        })
+        .collect::<Vec<_>>();
+    let mut separated = false;
+    let mut has_items = false;
+    for (id, label, icon, _) in rows {
         if id == "|" {
+            separated = has_items;
+            continue;
+        }
+        if separated {
             menu = menu.separator();
-            continue;
+            separated = false;
         }
-        if layout.section(id) != Some(Section::Main) {
-            continue;
-        }
+        has_items = true;
         let target = target.clone();
         let ws = entity.read(cx);
         match id {
@@ -262,7 +325,7 @@ pub(crate) fn file_menu(
                     )
                 });
                 menu = menu.submenu_with_icon(
-                    Some(line_icon(icon)),
+                    target.icon(icon),
                     tr(label),
                     window,
                     cx,
@@ -275,14 +338,8 @@ pub(crate) fn file_menu(
                 );
             }
             "more" => {
-                #[cfg(target_os = "macos")]
-                {
-                    menu = menu
-                        .item(target.item("分享...", "menu-share", Action::Share, true))
-                        .item(target.item("在 Finder 中显示", "folder-path", Action::Finder, true));
-                }
                 menu = menu.submenu_with_icon(
-                    Some(line_icon(icon)),
+                    target.icon(icon),
                     tr(label),
                     window,
                     cx,
@@ -377,6 +434,10 @@ impl Target {
                     file: hit.is_some_and(|e| e.kind != Kind::Directory),
                 })
             }
+            #[cfg(target_os = "macos")]
+            "mac-share" => Action::Share,
+            #[cfg(target_os = "macos")]
+            "mac-finder" => Action::Finder,
             "collect" => Action::Collect,
             "pin" => {
                 if ws.marks.all_pinned(&self.paths) {

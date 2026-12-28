@@ -79,8 +79,7 @@ pub(super) fn remove_child(parent: &File, path: &Path, expected: FileStamp) -> i
     Ok(())
 }
 
-// 只在后台快速删除任务开始时查询一次卷信息, 不把 APFS 或内置卷直接视作 SSD
-pub(super) fn local_ssd(directory: &Path) -> Option<bool> {
+pub(super) fn local_disk(directory: &Path) -> Option<std::ffi::OsString> {
     let dir = CString::new(directory.as_os_str().as_bytes()).ok()?;
     let mut volume = MaybeUninit::<libc::statfs>::uninit();
     // statfs 成功后 f_mntfromname 为内核写入的 NUL 结尾设备名
@@ -95,9 +94,14 @@ pub(super) fn local_ssd(directory: &Path) -> Option<bool> {
     if !device.starts_with(b"/dev/disk") {
         return None;
     }
+    Some(OsStr::from_bytes(device).to_owned())
+}
+
+// 只在后台快速删除任务开始时查询一次卷信息, 不把 APFS 或内置卷直接视作 SSD
+pub(super) fn local_ssd(directory: &Path) -> Option<bool> {
     let output = Command::new("/usr/sbin/diskutil")
         .args(["info", "-plist"])
-        .arg(OsStr::from_bytes(device))
+        .arg(local_disk(directory)?)
         .output()
         .ok()?;
     if !output.status.success() {

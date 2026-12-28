@@ -227,6 +227,7 @@ impl Preview {
                     && e.pressed_button == Some(MouseButton::Left)
                 {
                     this.offset = e.position - start;
+                    this.compare_gesture.set(this.comparing);
                     cx.notify();
                 } else {
                     this.grab = None;

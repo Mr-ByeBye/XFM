@@ -1,4 +1,6 @@
 use super::*;
+mod notice;
+pub(crate) use notice::Updater;
 use xfm_filesystem::update::{self, Release};
 
 #[derive(Default)]
@@ -14,8 +16,6 @@ pub(crate) enum State {
     Scheduled,
     #[cfg(target_os = "macos")]
     Prepared(Box<update::MacInstall>),
-    #[cfg(target_os = "macos")]
-    Opened,
     Failed(&'static str),
 }
 impl Settings {
@@ -44,10 +44,18 @@ impl Settings {
             ),
             State::Available(r) => (
                 format!("{} {}", xfm_core::tr("发现新版本"), r.version()),
-                xfm_core::tr("下载更新"),
+                if cfg!(target_os = "macos") {
+                    xfm_core::tr("下载并安装更新")
+                } else {
+                    xfm_core::tr("下载更新")
+                },
             ),
             State::Downloading => (
-                xfm_core::tr("正在下载并校验...").into(),
+                format!(
+                    "{} {}%",
+                    xfm_core::tr("正在下载并校验..."),
+                    main.updater.percent
+                ),
                 xfm_core::tr("请稍候"),
             ),
             #[cfg(windows)]
@@ -61,18 +69,22 @@ impl Settings {
                 xfm_core::tr("请稍候"),
             ),
             State::Scheduled => (
-                xfm_core::tr("将在下次启动时安装更新").into(),
-                xfm_core::tr("已安排"),
-            ),
-            #[cfg(target_os = "macos")]
-            State::Opened => (
-                xfm_core::tr("校验通过, 请退出 XFM 后拖入应用程序文件夹").into(),
-                xfm_core::tr("检查更新"),
+                main.updater
+                    .error
+                    .unwrap_or(xfm_core::tr("将在下次启动时安装更新"))
+                    .into(),
+                if cfg!(target_os = "macos") {
+                    xfm_core::tr("立即重启")
+                } else {
+                    xfm_core::tr("已安排")
+                },
             ),
             State::Failed(msg) => ((*msg).to_owned(), xfm_core::tr("重试")),
         };
         let busy = matches!(main.update, State::Checking | State::Downloading);
-        let busy = busy || matches!(main.update, State::Scheduled);
+        let busy = busy
+            || main.updater.restarting
+            || (cfg!(windows) && matches!(main.update, State::Scheduled));
         let rows = div().child(self.view_switch(
             xfm_core::tr("启动时自动检查更新"),
             xfm_core::tr("发现新版本时在底栏提醒"),
@@ -103,49 +115,20 @@ impl Settings {
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(owner) = this.owner.upgrade() {
-                        owner.update(cx, |ws, cx| ws.check_update(false, cx));
+                        owner.update(cx, |ws, cx| {
+                            #[cfg(target_os = "macos")]
+                            if matches!(ws.update, State::Scheduled) {
+                                ws.defer_restart(cx);
+                                return;
+                            }
+                            ws.check_update(false, cx)
+                        });
                     }
                 })),
         ))
     }
 }
 impl Workspace {
-    pub(crate) fn update_notice(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.update_dismissed || self.privacy.active() {
-            return None;
-        }
-        let label = match &self.update {
-            State::Available(r) => format!("{} {}", xfm_core::tr("发现新版本"), r.version()),
-            #[cfg(windows)]
-            State::Confirm(r) => format!("{} {}", xfm_core::tr("下次启动更新"), r.version()),
-            State::Scheduled => xfm_core::tr("将在下次启动时安装更新").to_owned(),
-            _ => return None,
-        };
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .id("update-notice")
-                        .cursor_pointer()
-                        .text_color(self.palette.accent)
-                        .child(label)
-                        .on_click(cx.listener(|this, _, w, cx| this.open_about(w, cx))),
-                )
-                .child(
-                    div()
-                        .id("close-update-notice")
-                        .cursor_pointer()
-                        .px(theme::INSET)
-                        .child(icon("close").size(px(13.)).text_color(self.palette.muted))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_dismissed = true;
-                            cx.notify()
-                        })),
-                ),
-        )
-    }
     pub(crate) fn check_update(&mut self, automatic: bool, cx: &mut Context<Self>) {
         if matches!(self.update, State::Checking | State::Downloading) {
             return;
@@ -153,12 +136,34 @@ impl Workspace {
         if matches!(self.update, State::Scheduled) {
             return;
         }
-        #[cfg(target_os = "macos")]
-        let platform = self.browser.platform.clone();
-        #[cfg(windows)]
-        let active_root = self.profile.root.clone();
+        let active_root = self.zip_profile.clone();
         let writable = self.session_writer.is_some();
         let state = std::mem::take(&mut self.update);
+        let (progress, rx) = async_channel::bounded(1);
+        if matches!(state, State::Available(_)) {
+            self.updater.percent = 0;
+            cx.spawn(async move |weak, cx| {
+                while let Ok(percent) = rx.recv().await {
+                    if weak
+                        .update(cx, |this, cx| {
+                            if matches!(this.update, State::Downloading) {
+                                this.updater.percent = percent;
+                                cx.notify()
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        self.updater.error = None;
+        if !automatic {
+            self.update_dismissed = false;
+        }
+
         self.update = match state {
             State::Available(_) => State::Downloading,
             #[cfg(windows)]
@@ -167,48 +172,32 @@ impl Workspace {
         };
         cx.notify();
         let task = cx.background_spawn(async move {
-            let root = || {
-                #[cfg(windows)]
-                {
-                    writable.then(|| active_root.clone())
-                }
-                #[cfg(target_os = "macos")]
-                std::env::var_os("XFM_SESSION_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| platform.config_directory())
-                    .filter(|_| writable)
-            };
+            let root = active_root.filter(|_| writable);
             match state {
                 State::Available(r) => {
-                    let Some(dir) = root() else {
+                    let Some(dir) = root else {
                         return State::Failed(xfm_core::tr("请在主窗口中更新"));
                     };
-                    match update::download(&r, &dir) {
+                    match update::download_with_progress(&r, &dir, |n| {
+                        let _ = progress.force_send(n);
+                    }) {
                         Err(_) => {
                             State::Failed(xfm_core::tr("下载或校验失败, 请检查网络和更新目录"))
                         }
                         #[cfg(windows)]
                         Ok(_) => State::Confirm(r),
                         #[cfg(target_os = "macos")]
-                        Ok(path) if automatic => match update::prepare_mac(&r, &path) {
+                        Ok(path) => match update::prepare_mac(&r, &path) {
                             Ok(plan) => State::Prepared(Box::new(plan)),
                             Err(_) => State::Failed(xfm_core::tr(
                                 "无法自动安装, 请手动更新并检查应用位置和写入权限",
                             )),
                         },
-                        #[cfg(target_os = "macos")]
-                        Ok(path) => {
-                            if platform.open(&path).is_ok() {
-                                State::Opened
-                            } else {
-                                State::Failed(xfm_core::tr("无法打开安装包"))
-                            }
-                        }
                     }
                 }
                 #[cfg(windows)]
                 State::Confirm(r) => {
-                    if root().is_some_and(|dir| update::schedule(&r, &dir).is_ok()) {
+                    if root.is_some_and(|dir| update::schedule(&r, &dir).is_ok()) {
                         State::Scheduled
                     } else {
                         State::Failed(xfm_core::tr("无法安排更新, 请检查更新包或已有任务"))
@@ -227,15 +216,16 @@ impl Workspace {
                 #[cfg(target_os = "macos")]
                 let result = match result {
                     State::Prepared(plan)
-                        if this.desktop.view.check_updates && this.desktop.view.auto_install =>
+                        if !automatic
+                            || (this.desktop.view.check_updates
+                                && this.desktop.view.auto_install) =>
                     {
-                        cx.set_global(Pending(Some(plan)));
+                        cx.set_global(Pending(Some(plan), automatic));
                         gpui::App::on_app_quit(cx, |cx| {
-                            if let Some(plan) = cx.global_mut::<Pending>().0.take() {
-                                match plan.install() {
-                                    Ok(path) => eprintln!("XFM backup: {}", path.display()),
-                                    Err(err) => eprintln!("XFM update: {err}"),
-                                }
+                            if let Some(plan) = cx.global_mut::<Pending>().0.take()
+                                && let Err(err) = plan.install()
+                            {
+                                eprintln!("XFM update: {err}")
                             }
                             async {}
                         })
@@ -257,12 +247,26 @@ impl Workspace {
                 {
                     this.update = State::Ready;
                 } else {
+                    if let State::Available(r) = &result {
+                        if automatic && r.version() == this.desktop.ignored_update {
+                            this.update = State::Ready;
+                            cx.notify();
+                            return;
+                        }
+                        this.update_dismissed = false;
+                    }
                     this.update = result;
+                    #[cfg(windows)]
+                    if std::mem::take(&mut this.updater.restart_after_schedule)
+                        && matches!(this.update, State::Scheduled)
+                    {
+                        this.defer_restart(cx);
+                    }
                     #[cfg(windows)]
                     let advance = matches!(this.update, State::Available(_) | State::Confirm(_));
                     #[cfg(target_os = "macos")]
                     let advance = matches!(this.update, State::Available(_));
-                    if automatic
+                    if (automatic || matches!(this.update, State::Available(_)))
                         && this.desktop.view.check_updates
                         && this.desktop.view.auto_install
                         && advance
@@ -278,12 +282,13 @@ impl Workspace {
 }
 
 #[cfg(target_os = "macos")]
-struct Pending(Option<Box<update::MacInstall>>);
+struct Pending(Option<Box<update::MacInstall>>, bool);
 #[cfg(target_os = "macos")]
 impl gpui::Global for Pending {}
 #[cfg(target_os = "macos")]
 pub(super) fn cancel_mac(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     if cx.has_global::<Pending>()
+        && cx.global::<Pending>().1
         && let Some(plan) = cx.global_mut::<Pending>().0.take()
     {
         cx.background_spawn(async move { drop(plan) }).detach();

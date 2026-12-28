@@ -69,17 +69,53 @@ impl OperationError {
     }
 }
 
+// 仅为界面格式化盘符与 UNC 前缀. 真实操作和恢复凭据始终使用原路径
+pub fn operation_display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{unc}").into();
+        }
+        if matches!(rest.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) {
+            return rest.to_owned().into();
+        }
+    }
+    text
+}
+
+#[cfg(windows)]
+#[test]
+fn display_keeps_device_names_and_only_unwraps_disk_and_unc() {
+    for (raw, view) in [
+        (r"\\?\D:\Temp\Bandizip", r"D:\Temp\Bandizip"),
+        (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+        (r"\\?\Volume{test}\file", r"\\?\Volume{test}\file"),
+    ] {
+        let err = OperationError::at("remove", Path::new(raw), io::Error::from_raw_os_error(5));
+        assert!(err.to_string().contains(&format!("[{view}]")));
+        assert_eq!(err.path, Path::new(raw));
+    }
+}
+
 impl fmt::Display for OperationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{} [{}]: {}",
             self.action,
-            self.path.display(),
+            operation_display_path(&self.path),
             self.reason
         )?;
         if let Some(recovery) = &self.recovery {
-            write!(f, " (原有数据保留于 {})", recovery.display())?;
+            write!(
+                f,
+                " ({})",
+                xfm_core::i18n::render(
+                    "原有数据保留于 {}",
+                    &[operation_display_path(recovery).into_owned()]
+                )
+            )?;
         }
         Ok(())
     }

@@ -197,7 +197,7 @@ fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
     Some(parent.into())
 }
 
-fn reveal_in_tab(
+pub(super) fn reveal_in_tab(
     ws: &mut Workspace,
     target: PathBuf,
     hidden: bool,
@@ -247,8 +247,7 @@ enum Section {
 }
 pub(super) struct Properties {
     editor: edit::Editor,
-    pub(super) drag: std::rc::Rc<DialogDrag>,
-    sizing: layout::Sizing,
+    main: AnyWindowHandle,
     api: Arc<dyn Platform>,
     owner: WeakEntity<Workspace>,
     paths: Arc<Vec<PathBuf>>,
@@ -279,17 +278,17 @@ pub(super) fn create(
     api: Arc<dyn Platform>,
     paths: Vec<PathBuf>,
     hash: bool,
+    owner: WeakEntity<Workspace>,
+    main: AnyWindowHandle,
     w: &mut Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut App,
 ) -> Entity<Properties> {
-    let owner = cx.weak_entity();
     let paths = Arc::new(paths);
     let parent = common_parent(&paths);
     cx.new(|cx| {
         let mut v = Properties {
             editor: edit::Editor::default(),
-            drag: DialogDrag::named("properties", true, cx),
-            sizing: layout::Sizing::default(),
+            main,
             api,
             paths,
             parent,
@@ -330,7 +329,6 @@ impl Properties {
         self.expanded = None;
         self.scroll.set_offset(Point::default());
         if section == Section::Hashes && self.checks.is_none() {
-            let previous = self.dialog_size(w);
             self.checks = Some(checks::create(
                 self.api.clone(),
                 self.paths.clone(),
@@ -338,10 +336,6 @@ impl Properties {
                 w,
                 cx,
             ));
-            if !self.busy {
-                self.drag
-                    .anchor_resize(w.viewport_size(), previous, self.dialog_size(w));
-            }
         }
         cx.notify()
     }
@@ -676,7 +670,14 @@ impl Render for Properties {
                     )
                     .child(div().truncate().text_color(p.muted).child(subtitle)),
             );
-        let header = self.header_actions(header, cx);
+        let header = self.header_actions(header, cx).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                if e.click_count == 2 {
+                    v.fit_contents(w, cx);
+                }
+            }),
+        );
         let mut tabs = div().flex().gap_4().border_b_1().border_color(p.border);
         let available = [
             (Section::General, "常规", true),
@@ -712,7 +713,7 @@ impl Render for Properties {
                     .on_click(cx.listener(move |v, _, w, cx| v.select(tab, w, cx))),
             );
         }
-        let frame = self.dialog_size(w);
+        let frame = w.viewport_size();
         let height = frame.height - self.chrome();
         let mut body = div()
             .id("property-fields")
@@ -804,10 +805,17 @@ impl Render for Properties {
             let path = path.clone();
             footer = footer.child(button("open-usage", "空间分析").on_click(cx.listener(
                 move |v, _, w, cx| {
-                    w.close_dialog(cx);
-                    let _ = v
-                        .owner
-                        .update(cx, |ws, cx| ws.open_usage(path.clone(), w, cx));
+                    let _ = v.main.update(cx, |_, parent, cx| {
+                        if parent.has_active_dialog(cx) {
+                            return;
+                        }
+                        w.remove_window();
+                        let w = parent;
+                        w.activate_window();
+                        let _ = v
+                            .owner
+                            .update(cx, |ws, cx| ws.open_usage(path.clone(), w, cx));
+                    });
                 },
             )));
         }
@@ -847,20 +855,25 @@ impl Render for Properties {
             let target = PathBuf::from(target);
             footer = footer.child(button("reveal", "打开目标位置").on_click(cx.listener(
                 move |v, _, w, cx| {
-                    w.close_dialog(cx);
-                    let _ = v
-                        .owner
-                        .update(cx, |ws, cx| reveal_in_tab(ws, target.clone(), false, w, cx));
+                    let _ = v.main.update(cx, |_, parent, cx| {
+                        if parent.has_active_dialog(cx) {
+                            return;
+                        }
+                        w.remove_window();
+                        let w = parent;
+                        w.activate_window();
+                        let _ = v
+                            .owner
+                            .update(cx, |ws, cx| reveal_in_tab(ws, target.clone(), false, w, cx));
+                    });
                 },
             )));
         }
         let footer = self.edit_footer(footer, cx);
 
-        let root = div()
+        div()
             .relative()
-            .px(px(18.))
-            .pt(px(12.))
-            .pb(px(16.))
+            .px(px(4.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -879,8 +892,7 @@ impl Render for Properties {
                     .child(body)
                     .child(gpui_component::scroll::Scrollbar::vertical(&self.scroll)),
             )
-            .child(footer);
-        self.resize_edges(root, p, cx)
+            .child(footer)
     }
 }
 #[cfg(test)]

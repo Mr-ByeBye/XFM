@@ -162,7 +162,7 @@ impl Operations {
             && !self.close_after
     }
 
-    fn saving_files(&self) -> bool {
+    pub(crate) fn saving_files(&self) -> bool {
         Rc::strong_count(&self.history.pending_saves) > 1
     }
 }
@@ -233,66 +233,79 @@ impl Workspace {
             self.shell_menu_feedback(tr("没有可撤销或重做的操作"), cx);
             return;
         }
-        let drag = crate::operations::dialog_drag::DialogDrag::named("file-history", true, cx);
-        w.open_dialog(cx, move |d, win, cx| {
-            let p = crate::theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
-            let height = (win.viewport_size().height - px(160.)).clamp(px(94.), px(370.));
-            let mut rows = div().id("file-history").max_h(height).overflow_y_scroll();
-            for (i, (label, title, count, paths)) in entries.iter().enumerate() {
-                let mut row = div()
-                    .py_2()
-                    .pr_2()
-                    .when(i > 0, |d| d.border_t_1().border_color(p.border));
-                if let Some(label) = label {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_color(p.accent).child(*label))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(title.clone()),
-                            )
-                            .child(div().text_color(p.muted).child(format!(
-                                "{} {}",
-                                count,
-                                tr("项")
-                            ))),
-                    );
-                    for (j, path) in paths.iter().enumerate() {
-                        let tip = path.clone();
-                        row = row.child(
-                            div()
-                                .id(("history-item", i * 5 + j))
-                                .truncate()
-                                .pt_1()
-                                .text_color(p.muted)
-                                .child(path.clone())
-                                .tooltip(move |w, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                                }),
-                        );
-                    }
-                    if *count > paths.len() {
-                        row = row.child(div().text_color(p.muted).child(format!(
-                            "+ {} {}",
-                            count - paths.len(),
-                            tr("项")
-                        )));
-                    }
-                } else {
-                    row = row.text_color(p.error).child(title.clone());
-                }
-                rows = rows.child(row);
-            }
-            drag.standard(d, win, tr("文件操作历史"), 620., f32::from(height) + 80.)
-                .child(rows)
-        });
+        crate::tool_window::open(
+            "file-history",
+            "文件操作历史",
+            [640., 462.],
+            [430., 260.],
+            w,
+            cx,
+            move |_, cx| {
+                crate::tool_window::content(
+                    move |win, cx| {
+                        let p =
+                            crate::theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
+                        let height = win.viewport_size().height - px(30.);
+                        let mut rows = div().id("file-history").max_h(height).overflow_y_scroll();
+                        for (i, (label, title, count, paths)) in entries.iter().enumerate() {
+                            let mut row = div()
+                                .py_2()
+                                .pr_2()
+                                .when(i > 0, |d| d.border_t_1().border_color(p.border));
+                            if let Some(label) = label {
+                                row = row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().text_color(p.accent).child(*label))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(title.clone()),
+                                        )
+                                        .child(div().text_color(p.muted).child(format!(
+                                            "{} {}",
+                                            count,
+                                            tr("项")
+                                        ))),
+                                );
+                                for (j, path) in paths.iter().enumerate() {
+                                    let tip = path.clone();
+                                    row = row.child(
+                                        div()
+                                            .id(("history-item", i * 5 + j))
+                                            .truncate()
+                                            .pt_1()
+                                            .text_color(p.muted)
+                                            .child(path.clone())
+                                            .tooltip(move |w, cx| {
+                                                gpui_component::tooltip::Tooltip::new(tip.clone())
+                                                    .build(w, cx)
+                                            }),
+                                    );
+                                }
+                                if *count > paths.len() {
+                                    row = row.child(div().text_color(p.muted).child(format!(
+                                        "+ {} {}",
+                                        count - paths.len(),
+                                        tr("项")
+                                    )));
+                                }
+                            } else {
+                                row = row.text_color(p.error).child(title.clone());
+                            }
+                            rows = rows.child(row);
+                        }
+                        div().child(rows)
+                    },
+                    cx,
+                )
+            },
+        );
     }
     pub(crate) fn replay_history(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.privacy.active()
@@ -332,6 +345,8 @@ impl Workspace {
             deferred_conflict: None,
             cancelling: false,
             deleting: false,
+            recursive_delete: false,
+            dissolving: false,
             recycling: false,
             replay: Some(Replay {
                 total,

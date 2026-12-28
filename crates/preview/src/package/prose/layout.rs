@@ -1,8 +1,5 @@
 use super::{Node, attr, child, enabled, hidden};
-use crate::{
-    document::{Paper, Shape, Slide},
-    table::Align,
-};
+use crate::document::{Paper, Shape, Slide};
 use std::collections::HashMap;
 
 fn number(n: Node<'_, '_>, key: &str) -> Option<f32> {
@@ -33,31 +30,57 @@ pub(super) fn size(n: Node<'_, '_>) -> Option<[f32; 2]> {
     let h = number(n, "cy")?;
     ((0.3..=4.).contains(&(w / h)) && w >= 100000. && h >= 100000.).then_some([w, h])
 }
-fn fill(n: Node<'_, '_>) -> Option<u32> {
-    let solid = child(n, "solidFill")?;
-    let hex = child(solid, "srgbClr")?.attribute("val")?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-}
+mod drawing;
+mod table;
+mod text;
+mod theme;
+use theme::Theme;
 #[derive(Default)]
 pub(super) struct Budget {
     shapes: usize,
     text: usize,
+    details: usize,
+    fonts: Vec<std::sync::Arc<str>>,
+}
+impl Budget {
+    fn push(&mut self, shapes: &mut Vec<Shape>, item: Shape) -> Option<()> {
+        self.shapes += 1;
+        self.text += item.text.len();
+        self.details += item.retained_bytes();
+        if shapes.len() >= 256
+            || self.shapes > 8192
+            || self.text > 2 * 1024 * 1024
+            || self.details > 12 * 1024 * 1024
+        {
+            return None;
+        }
+        shapes.push(item);
+        Some(())
+    }
 }
 type Rect = [f32; 4];
 fn rectangle(transform: Node<'_, '_>, [w, h]: [f32; 2]) -> Option<Rect> {
-    if number(transform, "rot").is_some_and(|v| v != 0.) {
-        return None;
-    }
     let pos = child(transform, "off")?;
     let ext = child(transform, "ext")?;
-    let rect = [
+    let mut rect = [
         number(pos, "x")? / w,
         number(pos, "y")? / h,
         number(ext, "cx")? / w,
         number(ext, "cy")? / h,
     ];
+    if transform
+        .parent()
+        .and_then(|n| child(n, "prstGeom"))
+        .and_then(|n| attr(n, "prst"))
+        == Some("line")
+    {
+        if rect[2] == 0. {
+            rect[2] = 12700. / w;
+        }
+        if rect[3] == 0. {
+            rect[3] = 12700. / h;
+        }
+    }
     (rect.iter().all(|v| (-1.0..=2.).contains(v)) && rect[2] > 0. && rect[3] > 0.).then_some(rect)
 }
 fn placeholder<'a, 'd>(shape: Node<'a, 'd>) -> Option<Node<'a, 'd>> {
@@ -67,14 +90,17 @@ fn placeholder<'a, 'd>(shape: Node<'a, 'd>) -> Option<Node<'a, 'd>> {
 
 #[derive(Default)]
 pub(super) struct Template {
+    theme: Theme,
+    backdrop: Backdrop,
+    decoration: Vec<Shape>,
     by_index: HashMap<u32, Option<Rect>>,
     by_type: HashMap<String, Option<Rect>>,
 }
 impl Template {
-    pub(super) fn parse(text: &str, size: [f32; 2]) -> Option<Self> {
-        let doc = super::xml(text)?;
-        let tree = child(child(doc.root_element(), "cSld")?, "spTree")?;
-        let mut template = Self::default();
+    fn geometry(&mut self, root: Node<'_, '_>, size: [f32; 2]) {
+        let Some(tree) = child(root, "cSld").and_then(|n| child(n, "spTree")) else {
+            return;
+        };
         for shape in tree
             .children()
             .filter(|n| n.is_element() && !hidden(*n))
@@ -91,22 +117,19 @@ impl Template {
             };
             // 索引优先. 没有明确索引时只使用唯一匹配的类型, 不猜测重复的正文框.
             if let Some(i) = attr(ph, "idx").and_then(|id| id.parse().ok()) {
-                template
-                    .by_index
+                self.by_index
                     .entry(i)
                     .and_modify(|r| *r = None)
                     .or_insert(Some(rect));
             }
             let kind = attr(ph, "type").unwrap_or("obj");
             if kind.len() <= 64 {
-                template
-                    .by_type
+                self.by_type
                     .entry(kind.to_owned())
                     .and_modify(|r| *r = None)
                     .or_insert(Some(rect));
             }
         }
-        Some(template)
     }
     fn resolve(&self, ph: Node<'_, '_>) -> Option<Rect> {
         if let Some(i) = attr(ph, "idx").and_then(|s| s.parse::<u32>().ok())
@@ -120,6 +143,133 @@ impl Template {
             .flatten()
     }
 }
+fn picture(fill: Node<'_, '_>, pictures: &HashMap<String, usize>) -> Option<usize> {
+    pictures.get(attr(child(fill, "blip")?, "embed")?).copied()
+}
+
+fn crop(fill: Option<Node<'_, '_>>) -> Rect {
+    let Some(src) = fill.and_then(|n| child(n, "srcRect")) else {
+        return [0.; 4];
+    };
+    let c =
+        ["l", "t", "r", "b"].map(|name| (number(src, name).unwrap_or(0.) / 100000.).clamp(-1., 1.));
+    if c[0] + c[2] <= 0.95 && c[1] + c[3] <= 0.95 {
+        c
+    } else {
+        [0.; 4]
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Backdrop {
+    color: Option<u32>,
+    image: Option<usize>,
+    crop: Rect,
+}
+
+fn background(
+    root: Node<'_, '_>,
+    theme: &Theme,
+    pictures: &HashMap<String, usize>,
+) -> Option<Backdrop> {
+    let bg = child(child(root, "cSld")?, "bg")?;
+    let props = child(bg, "bgPr");
+    let fill = props.and_then(|p| child(p, "blipFill"));
+    let color = props
+        .and_then(|p| theme.fill(p))
+        .or_else(|| theme.color(child(bg, "bgRef")?));
+    let image = fill.and_then(|f| picture(f, pictures));
+    (color.is_some() || image.is_some()).then_some(Backdrop {
+        color,
+        image,
+        crop: crop(fill),
+    })
+}
+
+fn master_visible(root: Node<'_, '_>) -> bool {
+    !matches!(attr(root, "showMasterSp"), Some("false" | "0" | "off"))
+}
+
+impl Template {
+    pub(super) fn load(
+        pkg: &mut super::Office<'_>,
+        key: &str,
+        size: [f32; 2],
+        out: &mut super::Preview,
+        budget: &mut Budget,
+    ) -> Option<Self> {
+        let text = pkg.read(key)?;
+        let doc = super::xml(&text)?;
+        let layout = doc.root_element();
+        let mut template = Self::default();
+        let links = pkg.relationships(key);
+        if let Some(master) = links
+            .as_ref()
+            .and_then(|r| r.unique("slideMaster").map(str::to_owned))
+            && let Some(body) = pkg.read(&master)
+            && let Some(doc) = super::xml(&body)
+        {
+            let master_links = pkg.relationships(&master);
+            if let Some(colors) = master_links
+                .as_ref()
+                .and_then(|r| pkg.read(r.unique("theme")?))
+            {
+                template.theme.load(&colors);
+            }
+            let root = doc.root_element();
+            template.theme.map(root);
+            super::images(pkg, master_links.as_ref(), root, out);
+            template.backdrop =
+                background(root, &template.theme, &out.pictures).unwrap_or_default();
+            if master_visible(layout)
+                && let Some(page) = slide(root, size, &out.pictures, budget, Some(&template))
+            {
+                template.decoration = page.shapes;
+            }
+            template.geometry(root, size);
+        }
+        template.theme.map(layout);
+        super::images(pkg, links.as_ref(), layout, out);
+        if let Some(bg) = background(layout, &template.theme, &out.pictures) {
+            template.backdrop = bg;
+        }
+        if let Some(page) = slide(layout, size, &out.pictures, budget, Some(&template)) {
+            template.decoration.extend(page.shapes);
+        }
+        let mut overlay = Template::default();
+        overlay.geometry(layout, size);
+        template.by_index.extend(overlay.by_index);
+        template.by_type.extend(overlay.by_type);
+        Some(template)
+    }
+}
+
+// 组合内部采用独立坐标系, 按最内层到最外层依次换算
+fn grouped(shape: Node<'_, '_>, transform: Node<'_, '_>, size: [f32; 2]) -> Option<Rect> {
+    let mut rect = rectangle(transform, size)?;
+    for (level, group) in shape
+        .ancestors()
+        .skip(1)
+        .take_while(|n| n.tag_name().name() == "grpSp")
+        .enumerate()
+    {
+        if level >= 12 || hidden(group) {
+            return None;
+        }
+        let geom = child(child(group, "grpSpPr")?, "xfrm")?;
+        let frame = rectangle(geom, size)?;
+        let off = child(geom, "chOff")?;
+        let ext = child(geom, "chExt")?;
+        for axis in 0..2 {
+            let scale = frame[axis + 2] / number(ext, ["cx", "cy"][axis])?;
+            rect[axis] =
+                frame[axis] + (rect[axis] * size[axis] - number(off, ["x", "y"][axis])?) * scale;
+            rect[axis + 2] *= size[axis] * scale;
+        }
+    }
+    (rect.iter().all(|v| (-2.0..=3.).contains(v)) && rect[2] > 0. && rect[3] > 0.).then_some(rect)
+}
+
 pub(super) fn slide(
     root: Node<'_, '_>,
     [w, h]: [f32; 2],
@@ -129,28 +279,67 @@ pub(super) fn slide(
 ) -> Option<Slide> {
     let page = child(root, "cSld")?;
     let tree = child(page, "spTree")?;
-    let background = child(page, "bg")
-        .and_then(|b| child(b, "bgPr"))
-        .and_then(fill)
-        .unwrap_or(0xffffff);
+    let fallback_theme = Theme::default();
+    let theme = template.map_or(&fallback_theme, |t| &t.theme);
+    let bg = background(root, theme, pictures)
+        .unwrap_or_else(|| template.map_or(Backdrop::default(), |t| t.backdrop));
+    let background = bg.color.unwrap_or(0xffffff);
+    let base = matches!(root.tag_name().name(), "sldMaster" | "sldLayout");
     let mut shapes = vec![];
-    let mut unplaced = Vec::new();
-    for shape in tree.children().filter(|s| s.is_element() && !hidden(*s)) {
-        match shape.tag_name().name() {
-            "pic" | "sp" => {}
-            "nvGrpSpPr" | "grpSpPr" => continue,
-            // 不能还原的组合,图表和嵌入对象保留在结构化阅读模式
-            _ => return None,
+    if !base
+        && master_visible(root)
+        && let Some(t) = template
+    {
+        for item in &t.decoration {
+            budget.push(&mut shapes, item.clone())?;
         }
-        if shapes.len() >= 128 || budget.shapes >= 8192 || budget.text >= 2 * 1024 * 1024 {
+    }
+    let mut unplaced = Vec::new();
+    for shape in tree
+        .descendants()
+        .skip(1)
+        .filter(|s| matches!(s.tag_name().name(), "pic" | "sp" | "graphicFrame" | "cxnSp"))
+    {
+        if !shape
+            .ancestors()
+            .skip(1)
+            .take_while(|n| *n != tree)
+            .enumerate()
+            .all(|(i, n)| i < 12 && n.tag_name().name() == "grpSp" && !hidden(n))
+            || hidden(shape)
+        {
+            continue;
+        }
+        if shape.tag_name().name() == "graphicFrame" {
+            if let Some(grid) = child(shape, "graphic")
+                .and_then(|n| child(n, "graphicData"))
+                .and_then(|n| child(n, "tbl"))
+            {
+                table::add(shape, grid, [w, h], theme, budget, &mut shapes)?;
+                continue;
+            }
+            if !base && child(shape, "graphic").is_none() {
+                return None;
+            }
+            continue;
+        }
+        if shapes.len() >= 256 || budget.shapes >= 8192 || budget.text >= 2 * 1024 * 1024 {
             return None;
         }
-        let props = child(shape, "spPr")?;
+        let Some(props) = child(shape, "spPr") else {
+            continue;
+        };
         let ph = placeholder(shape);
+        if base && ph.is_some() {
+            continue;
+        }
         let title = ph.is_some_and(|n| matches!(n.attribute("type"), Some("title" | "ctrTitle")));
         let mut fallback = false;
         let rect = if let Some(t) = child(props, "xfrm") {
-            rectangle(t, [w, h])?
+            let Some(rect) = grouped(shape, t, [w, h]) else {
+                continue;
+            };
+            rect
         } else if let Some(rect) = ph.and_then(|node| template?.resolve(node)) {
             rect
         } else if title {
@@ -159,93 +348,72 @@ pub(super) fn slide(
             fallback = true;
             [0.; 4]
         } else {
-            return None;
+            continue;
         };
-        let picture = if shape.tag_name().name() == "pic" {
-            let blip = child(child(shape, "blipFill")?, "blip")?;
-            Some(*pictures.get(attr(blip, "embed")?)?)
-        } else {
-            None
-        };
-        let mut text = String::new();
-        let body = child(shape, "txBody");
-        let mut run = None;
-        let mut align = Align::Left;
-        if let Some(body) = body {
-            for p in body.children().filter(|n| n.tag_name().name() == "p") {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                if text.len() > 16384 {
-                    return None;
-                }
-                if let Some(props) = child(p, "pPr") {
-                    align = match props.attribute("algn") {
-                        Some("ctr") => Align::Center,
-                        Some("r") => Align::Right,
-                        _ => Align::Left,
-                    };
-                    if let Some(c) = child(props, "buChar")
-                        .and_then(|n| n.attribute("char"))
-                        .and_then(|s| s.chars().next())
-                    {
-                        text.push(c);
-                        text.push(' ');
-                    }
-                }
-                for n in p.children().filter(|n| n.is_element() && !hidden(*n)) {
-                    if n.tag_name().name() == "br" {
-                        text.push('\n');
-                        continue;
-                    }
-                    if let Some(t) = child(n, "t").and_then(|t| t.text()) {
-                        if text.len() + t.len() > 16384 {
-                            return None;
-                        }
-                        text.push_str(t);
-                        run = run.or_else(|| child(n, "rPr"));
-                    }
-                }
+        let image_fill = child(shape, "blipFill").or_else(|| child(props, "blipFill"));
+        let picture = image_fill.and_then(|fill| picture(fill, pictures));
+        let style = child(shape, "style");
+        let bg = theme.fill(props).or_else(|| {
+            if child(props, "noFill").is_some() {
+                return None;
             }
+            if child(props, "grpFill").is_some() {
+                return shape
+                    .ancestors()
+                    .skip(1)
+                    .take(12)
+                    .find_map(|n| theme.fill(child(n, "grpSpPr")?));
+            }
+            let reference = child(style?, "fillRef")?;
+            if attr(reference, "idx") == Some("0") {
+                return None;
+            }
+            theme.color(reference)
+        });
+        let mut item = Shape {
+            crop: crop(image_fill),
+            rect,
+            background: bg,
+            picture,
+            insets: [7.2, 3.6, 7.2, 3.6],
+            ..Default::default()
+        };
+        drawing::apply(&mut item, props, theme, [w, h]);
+        if child(props, "grpFill").is_some() && item.picture.is_none() {
+            drawing::group_image(&mut item, shape, [w, h], pictures);
         }
-        let bg = fill(props);
-        if text.is_empty() && picture.is_none() && bg.is_none() {
+        if let Some(body) = child(shape, "txBody") {
+            let color = style
+                .and_then(|n| theme.color(child(n, "fontRef")?))
+                .unwrap_or_else(|| {
+                    let rgb = bg.unwrap_or(background);
+                    if (rgb >> 16) * 3 + ((rgb >> 8) & 255) * 6 + (rgb & 255) < 1200 {
+                        0xffffff
+                    } else {
+                        0x202535
+                    }
+                });
+            text::read(
+                &mut item,
+                body,
+                theme,
+                if title { 32. } else { 18. },
+                color,
+                title,
+                &mut budget.fonts,
+            )?;
+        }
+        if item.text.is_empty()
+            && item.picture.is_none()
+            && item.background.is_none()
+            && item.border.is_none()
+        {
             continue;
         }
-        let font_size = run
-            .and_then(|n| number(n, "sz"))
-            .map_or(if title { 32. } else { 18. }, |n| {
-                (n / 100.).clamp(4., 144.)
-            });
-        let color = run.and_then(fill).unwrap_or_else(|| {
-            let rgb = bg.unwrap_or(background);
-            if (rgb >> 16) * 3 + ((rgb >> 8) & 255) * 6 + (rgb & 255) < 1200 {
-                0xffffff
-            } else {
-                0x202535
-            }
-        });
         if fallback {
             unplaced.push(shapes.len());
         }
-        budget.shapes += 1;
-        budget.text += text.len();
-        shapes.push(Shape {
-            rect,
-            background: bg,
-            color,
-            font_size,
-            bold: run
-                .and_then(|n| n.attribute("b"))
-                .map_or(title, |v| enabled(Some(v))),
-            align,
-            middle: body
-                .and_then(|b| child(b, "bodyPr"))
-                .and_then(|p| p.attribute("anchor"))
-                == Some("ctr"),
-            picture,
-            text,
-        });
+        budget.push(&mut shapes, item)?;
     }
     // 版式缺失时给普通正文框分栏. 无法可靠安排的复杂页面切换到结构化文字显示.
     if !unplaced.is_empty() {
@@ -266,7 +434,9 @@ pub(super) fn slide(
             }
         }
     }
-    (!shapes.is_empty()).then_some(Slide {
+    (!shapes.is_empty() || bg.image.is_some()).then_some(Slide {
+        image: bg.image,
+        crop: bg.crop,
         size: [w, h],
         background,
         shapes,

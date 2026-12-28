@@ -1,9 +1,10 @@
-//! 只保存扩展的显示名和分组, 每次弹出都重新绑定当前选择的 Shell 命令.
+//! 只保存扩展的名称或模板和分组, 每次弹出都重新绑定当前选择的 Shell 命令.
 use super::*;
 use xfm_platform::menu_label_key as key;
 
-pub(super) const GROUP: u32 = QUICK * 2;
-pub(super) const MANAGE: u32 = GROUP + 128;
+pub(super) const GROUP: u32 = priority::END;
+pub(super) const MANAGE: u32 = GROUP + layout::LIMIT as u32;
+pub(super) const CASCADE: u32 = MANAGE + 1;
 pub(super) fn is_group(id: u32) -> bool {
     (GROUP..MANAGE).contains(&id)
 }
@@ -34,7 +35,7 @@ fn unavailable(r: &Row) -> bool {
 }
 
 // 同一层按原序保留选中项, 不把按键或鼠标松开交给顶替旧位置的命令.
-fn compact(rows: &mut Vec<Row>, selected: &mut Option<usize>) -> bool {
+pub(super) fn compact(rows: &mut Vec<Row>, selected: &mut Option<usize>) -> bool {
     if !rows.iter().any(unavailable) {
         return false;
     }
@@ -77,23 +78,6 @@ impl Popup {
             });
         self.branches.entry(id).or_default().push(item);
     }
-    pub(super) fn pins(&self) -> impl Iterator<Item = &Row> {
-        self.root.iter().flat_map(|r| {
-            if let Some(id) = group_for(r) {
-                self.rows(id)
-            } else {
-                std::slice::from_ref(r)
-            }
-        })
-    }
-    pub(super) fn pins_mut(&mut self) -> impl Iterator<Item = &mut Row> {
-        self.root.iter_mut().chain(
-            self.branches
-                .iter_mut()
-                .filter(|(id, _)| is_group(**id))
-                .flat_map(|(_, rows)| rows.iter_mut()),
-        )
-    }
     pub(super) fn refresh_groups(&mut self) {
         if self.group_count == 0 {
             return;
@@ -102,63 +86,54 @@ impl Popup {
             if let Some(id) = group_for(r)
                 && let Some(items) = self.branches.get_mut(&id)
             {
-                r.enabled = items.iter().any(|r| r.enabled);
+                r.enabled = self.routes.contains_key(&id) || items.iter().any(|r| r.enabled);
                 access::assign(items, &[]);
             }
         }
     }
-    pub(super) fn hide_unavailable(&mut self, w: &Window) {
-        let mut changed = false;
-        for id in GROUP..GROUP + self.group_count {
-            if let Some(items) = self.branches.get_mut(&id) {
-                let mut dummy = None;
-                let selection = self
-                    .levels
-                    .iter_mut()
-                    .find(|l| l.id == id)
-                    .map_or(&mut dummy, |l| &mut l.selected);
-                changed |= compact(items, selection);
-            }
-        }
-        changed |= compact(&mut self.root, &mut self.levels[0].selected);
-        if changed {
-            // Shift 内联项的位置还可能受分隔线折叠影响.
-            if self.extended {
-                self.inline_start = Some(self.root.len().saturating_sub(self.rows(0).len()));
-            }
-            if let Some(n) = self.levels.iter().position(|l| l.selected.is_none()) {
-                self.levels.truncate(n + 1);
-            }
-            self.hover_task = None;
-            self.hover = None;
-            self.aim = aim::Aim::default();
-            self.compacted = Some((w.mouse_position(), std::time::Instant::now()));
-        }
-    }
-    pub(super) fn stale_pointer(&self, w: &Window) -> bool {
-        self.compacted.is_some_and(|(pos, time)| {
-            pos == w.mouse_position() && time.elapsed() < std::time::Duration::from_millis(350)
-        })
+    // 子菜单分开绑定, 只在各层首次显示前压缩
+    pub(super) fn hide_unavailable(&mut self) {
+        compact(&mut self.root, &mut self.levels[0].selected);
     }
 }
 
 fn pin_target(p: &Popup, id: u32, i: usize) -> Option<(String, bool)> {
     let r = p.rows(id).get(i)?;
-    if let Some(k) = r.binding.as_ref().filter(|id| id.starts_with("ext:")) {
+    if let Some(k) = r
+        .binding
+        .as_ref()
+        .filter(|id| layout::extension_name(id).is_some())
+    {
         return Some((k.clone(), true));
     }
-    if !(id == 0 || (id == ROOT && p.inline_start.is_some_and(|start| i >= start)))
+    if !(id == 0
+        || (is_quick(id) && priority::base(id) == id)
+        || (id == ROOT
+            && p.rows(0).iter().any(|item| match (item.action, r.action) {
+                (Action::Shell(a), Action::Shell(b)) | (Action::Branch(a), Action::Branch(b)) => {
+                    a == b
+                }
+                _ => false,
+            })))
         || !matches!(r.action, Action::Shell(_) | Action::Branch(_))
     {
         return None;
     }
     let name = key(&r.label);
-    let tag = format!("ext:{}", r.label);
+    let tag = if matches!(r.action, Action::Branch(_)) {
+        format!("branch:{}", r.label)
+    } else {
+        layout::extension_id(&r.label)
+    };
     if name.is_empty()
         || tag.len() > 512
         || r.label.starts_with("XFM - ")
         || layout::builtin(&r.label)
-        || p.rows(0).iter().filter(|x| key(&x.label) == name).count() != 1
+        || p.rows(if id == ROOT { 0 } else { id })
+            .iter()
+            .filter(|x| key(&x.label) == name)
+            .count()
+            != 1
     {
         return None;
     }
@@ -186,10 +161,11 @@ impl Workspace {
                 add(tr("移出分组").into(), Change::Ungroup);
             }
         } else {
-            if layout::order(&self.menu_order).len() >= 128
+            if layout::order(&self.menu_order).len() >= layout::LIMIT
                 || self.menu_order.iter().any(|k| {
-                    k.strip_prefix("ext:")
-                        .is_some_and(|s| key(s) == key(&id[4..]))
+                    layout::extension_name(k).is_some_and(|s| {
+                        layout::extension_name(&id).is_some_and(|name| key(s) == key(name))
+                    })
                 })
             {
                 return;
@@ -198,10 +174,11 @@ impl Workspace {
         }
         let mut seen = HashSet::new();
         for item in &self.menu_order {
-            if let Some(group) = self
-                .menu_groups
-                .get(item)
-                .and_then(|s| layout::group_name(s))
+            if !id.starts_with("branch:")
+                && let Some(group) = self
+                    .menu_groups
+                    .get(item)
+                    .and_then(|s| layout::group_name(s))
                 && seen.insert(group)
                 && !self.menu_groups.get(&id).is_some_and(|s| s == group)
             {
@@ -239,10 +216,13 @@ impl Workspace {
             self.menu_groups.remove(&id);
         } else {
             if !list.contains(&id) {
-                if list.len() >= 128 {
+                if list.len() >= layout::LIMIT {
                     return;
                 }
-                let i = list.iter().position(|s| s == "more").unwrap_or(list.len());
+                let i = list
+                    .iter()
+                    .position(|s| matches!(s.as_str(), "more" | "win:inline"))
+                    .unwrap_or(list.len());
                 list.insert(i, id.clone());
             }
             if let Change::Group(group) = choice {

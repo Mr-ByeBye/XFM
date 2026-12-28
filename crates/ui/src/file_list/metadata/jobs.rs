@@ -5,6 +5,9 @@ use std::{
 };
 use xfm_core::SortKey::*;
 pub(super) struct Job {
+    pub(super) manual: bool,
+    pub(super) uses_git: bool,
+    pub(super) resort: bool,
     stop: Arc<AtomicBool>,
     done: usize,
     total: usize,
@@ -99,7 +102,10 @@ impl Workspace {
             for k in
                 std::iter::once(sort.key).chain(sort.extra.then.into_iter().flatten().map(|c| c.0))
             {
-                if k.derived() && !keys.contains(&k) {
+                if k.derived()
+                    && (k != GitStatus || self.desktop.git_enabled())
+                    && !keys.contains(&k)
+                {
                     keys.push(k)
                 }
             }
@@ -117,11 +123,19 @@ impl Workspace {
         if !reorder && manual.is_empty() {
             return;
         }
+        // 首次查询完成后由同一个状态任务触发排序, 避免排序再启动一次 Git
+        let uses_git = keys.contains(&GitStatus);
+        let report = uses_git
+            .then(|| self.metadata.git_report(id, tab.path()))
+            .flatten();
         let selected = tab.selection.snapshot();
         let total = list.order.len();
         let snapshot = list.snapshot.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let job = Job {
+            manual: explicit.is_some(),
+            uses_git,
+            resort: false,
             stop: stop.clone(),
             done: 0,
             total,
@@ -154,6 +168,7 @@ impl Workspace {
         let worker = stop.clone();
         cx.background_spawn(async move {
             let stopped = || worker.load(Relaxed);
+            let git = report.as_ref().and_then(|r| r.states.as_ref().ok());
             let snapshot_entries = list.directory.entries.clone();
             let entries = &snapshot_entries;
             let mut values = HashMap::new();
@@ -216,6 +231,10 @@ impl Workspace {
                         .map(|k| match k {
                             ModifiedDay | ModifiedClock | AccessDay | AccessClock | CreatedDay
                             | CreatedClock => columns::text(*k, e, String::new),
+                            GitStatus => git
+                                .and_then(|state| state.get(&e.name))
+                                .map(|s| s.label().to_owned())
+                                .unwrap_or_default(),
                             Allocated | AllocatedBar => {
                                 v.fields.get(&AllocatedBytes).cloned().unwrap_or_default()
                             }
@@ -298,10 +317,18 @@ impl Workspace {
                                 }
                             }
                             Update::Done(list) => {
-                                if let Some(list) = list {
+                                if let Some(list) = list
+                                    && (!uses_git || ws.desktop.git_enabled())
+                                {
                                     ws.panes[id.index()].tab_mut().install(list, true)
                                 }
+                                let resort = ws.metadata.jobs[id.index()]
+                                    .as_ref()
+                                    .is_some_and(|j| j.resort);
                                 ws.metadata.cancel(id);
+                                if resort {
+                                    ws.sort_metadata(id, cx);
+                                }
                             }
                         }
                         cx.notify()

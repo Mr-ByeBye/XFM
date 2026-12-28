@@ -39,7 +39,10 @@ pub fn scan(
         show_hidden,
         allow_network,
         cancel,
-        |item| crate::is_image(item) || (!allow_network && video(item)),
+        |item| {
+            crate::is_image(item)
+                || (!allow_network && (video(item) || crate::font::supports(&item.path)))
+        },
     )
 }
 
@@ -57,7 +60,11 @@ pub fn child_id(
 }
 
 pub(crate) fn limit(ext: &str, remote: bool, limit_mib: u32) -> u64 {
-    if !remote && (crate::embedded::supports(ext) || crate::media::is_video(ext)) {
+    if !remote
+        && (xfm_core::office_family(ext).is_some()
+            || crate::embedded::supports(ext)
+            || crate::media::is_video(ext))
+    {
         return u64::MAX;
     }
     let max = match ext {
@@ -219,6 +226,18 @@ pub fn decode(
 ) -> Option<Bitmap> {
     if cancel() || !(1..=4096).contains(&edge) || len as u64 > limit(ext, false, 0) {
         return None;
+    }
+    if xfm_core::office_family(ext).is_some() {
+        let bytes = crate::package::thumbnail(file, cancel)?;
+        return provider::still(
+            platform,
+            &bytes,
+            image::guess_format(&bytes).ok()?,
+            edge,
+            4_000_000,
+            cancel,
+        )
+        .ok();
     }
     if crate::embedded::supports(ext) {
         return crate::embedded::decode(platform, file, len, ext, edge, cancel);

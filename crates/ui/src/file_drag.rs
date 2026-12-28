@@ -32,8 +32,10 @@ mod tabs;
 enum DropTarget {
     Zip(u64),
     Collection,
+    Favorites,
     Terminal(usize),
     Pane(PaneId, usize),
+    Tab(PaneId, usize),
 }
 
 #[cfg(windows)]
@@ -43,11 +45,13 @@ impl DropTarget {
         event: xfm_platform::DropEvent,
         submit: impl FnOnce(xfm_platform::DropFiles) -> bool,
     ) -> bool {
-        if !matches!(self, Self::Pane(..)) && event.kind() != xfm_platform::DropKind::Paths {
+        if !matches!(self, Self::Pane(..) | Self::Tab(..))
+            && event.kind() != xfm_platform::DropKind::Paths
+        {
             return false;
         }
         match event {
-            xfm_platform::DropEvent::Rejected(..) => false,
+            xfm_platform::DropEvent::Leave(_) | xfm_platform::DropEvent::Rejected(..) => false,
             xfm_platform::DropEvent::Hover(_) => true,
             xfm_platform::DropEvent::Drop(files) => submit(files),
         }
@@ -69,6 +73,9 @@ type ZipBounds = Rc<Cell<Option<(u64, Bounds<Pixels>)>>>;
 #[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct DropState {
+    hover: Option<(PaneId, Option<usize>)>,
+    tabs: Rc<std::cell::RefCell<[tabs::ShellTabs; 2]>>,
+    directories: Rc<std::cell::RefCell<[Option<PathBuf>; 2]>>,
     pub(crate) zip: ZipBounds,
     scale: Rc<Cell<f32>>,
     targets: Rc<Cell<[Option<usize>; 2]>>,
@@ -131,15 +138,30 @@ impl Workspace {
         {
             self.collection.panel.set(None);
         }
+        if !available {
+            for footer in &self.footer_bounds {
+                footer.set(None);
+            }
+        }
+        *self.incoming.directories.borrow_mut() =
+            [PaneId::Left, PaneId::Right].map(|id| Some(self.pane(id).tab().path().to_owned()));
         self.incoming.zip.set(None);
         self.incoming.scale.set(window.scale_factor());
+        let enabled = available && !self.tools.maximized && self.operations.can_transfer();
+        for id in [PaneId::Left, PaneId::Right] {
+            self.incoming.tabs.borrow_mut()[id.index()].sync(
+                if enabled && (self.dual_visible() || id == self.active) {
+                    &self.pane(id).tabs
+                } else {
+                    &[]
+                },
+            );
+        }
         self.incoming
             .targets
             .set([PaneId::Left, PaneId::Right].map(|id| {
                 let tab = self.pane(id).tab();
-                (available
-                    && !self.tools.maximized
-                    && self.operations.can_transfer()
+                (enabled
                     && (self.dual_visible() || id == self.active)
                     && (tab.listing.is_some() || tab.device().is_some() || self.accepts_upload(id))
                     && tab.preview.is_none()
@@ -153,11 +175,34 @@ impl Workspace {
             return;
         };
         let bounds = self.list_bounds.clone();
+        let footers = self.footer_bounds.clone();
+        let directories = self.incoming.directories.clone();
+        let tabs = self.incoming.tabs.clone();
+        let strips = self.tab_targets.clone();
+        let hovered_tab = std::cell::RefCell::new(None::<Location>);
+        let (highlight, hover) = async_channel::bounded(1);
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(id) = hover.recv().await {
+                if weak
+                    .update_in(cx, |ws, _, cx| {
+                        if ws.incoming.hover != id {
+                            ws.incoming.hover = id;
+                            cx.notify()
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let targets = self.incoming.targets.clone();
         let zip = self.incoming.zip.clone();
         let scale = self.incoming.scale.clone();
         #[cfg(windows)]
         let terminal = self.consoles.target.clone();
+        let favorites = self.favorite_bounds.clone();
         let collection = [
             self.collection.panel.clone(),
             self.collection.button.clone(),
@@ -166,10 +211,43 @@ impl Workspace {
         // OLE 回调可能嵌套消息循环,只读最近一次布局,退出回调后再访问 GPUI.
         let receive = Box::new(move |x: i32, y: i32, event: xfm_platform::DropEvent| {
             let pos = point(px(x as f32 / scale.get()), px(y as f32 / scale.get()));
+            let over = [PaneId::Left, PaneId::Right].into_iter().find(|id| {
+                targets.get()[id.index()].is_some()
+                    && footers[id.index()].get().is_some_and(|b| b.contains(&pos))
+            });
+            if matches!(event, xfm_platform::DropEvent::Leave(_)) {
+                hovered_tab.take();
+                let _ = highlight.force_send(None);
+                return false;
+            }
+            let tab_hit = [PaneId::Left, PaneId::Right].into_iter().find_map(|pane| {
+                let tab = strips[pane.index()].try_borrow().ok()?.tab_at(pos)?;
+                let path = tabs.try_borrow().ok()?[pane.index()].path(tab)?.to_owned();
+                Some(Location { pane, tab, path })
+            });
+            let hovering = matches!(event, xfm_platform::DropEvent::Hover(_));
+            let _ = highlight.force_send(if hovering {
+                tab_hit
+                    .as_ref()
+                    .map(|t| (t.pane, Some(t.tab)))
+                    .or_else(|| over.map(|id| (id, None)))
+            } else {
+                None
+            });
+            // 读取虚拟文件时系统可能嵌套处理窗口消息. 不把原目标改投到新标签或列表
+            if hovering {
+                hovered_tab.replace(tab_hit.clone());
+            } else if matches!(event, xfm_platform::DropEvent::Drop(_))
+                && hovered_tab.take() != tab_hit
+            {
+                return false;
+            }
             let target = if let Some((s, b)) = zip.get()
                 && b.contains(&pos)
             {
                 DropTarget::Zip(s)
+            } else if favorites.get().is_some_and(|b| b.contains(&pos)) {
+                DropTarget::Favorites
             } else if collection
                 .iter()
                 .any(|target| target.get().is_some_and(|b| b.contains(&pos)))
@@ -179,13 +257,16 @@ impl Workspace {
                 && b.contains(&pos)
             {
                 DropTarget::Terminal(id)
+            } else if let Some(t) = &tab_hit {
+                DropTarget::Tab(t.pane, t.tab)
             } else if let Some(target) =
                 [PaneId::Left, PaneId::Right].into_iter().find_map(|pane| {
                     let tab = targets.get()[pane.index()]?;
-                    bounds[pane.index()]
-                        .get()?
-                        .contains(&pos)
-                        .then_some(DropTarget::Pane(pane, tab))
+                    (bounds[pane.index()].get().is_some_and(|b| b.contains(&pos))
+                        || footers[pane.index()]
+                            .get()
+                            .is_some_and(|b| b.contains(&pos)))
+                    .then_some(DropTarget::Pane(pane, tab))
                 })
             {
                 target
@@ -193,17 +274,27 @@ impl Workspace {
                 return false;
             };
             if let xfm_platform::DropEvent::Rejected(_, why) = event {
-                let _ = tx.try_send((target, pos, Err(why)));
+                let _ = tx.try_send((target, pos, None, Err(why)));
                 return false;
             }
-            target.offer(event, |files| tx.try_send((target, pos, Ok(files))).is_ok())
+            target.offer(event, |files| {
+                tx.try_send((
+                    target,
+                    pos,
+                    tab_hit
+                        .map(|t| t.path)
+                        .or_else(|| over.and_then(|id| directories.borrow()[id.index()].clone())),
+                    Ok(files),
+                ))
+                .is_ok()
+            })
         });
         if let Err(error) = self.browser.platform.receive_files(handle, receive) {
             eprintln!("无法注册文件拖入: {error}");
             return;
         }
         cx.spawn_in(window, async move |weak, cx| {
-            while let Ok((target, pos, sources)) = rx.recv().await {
+            while let Ok((target, pos, directory, sources)) = rx.recv().await {
                 if weak
                     .update_in(cx, |this, window, cx| {
                         use gpui_component::WindowExt;
@@ -237,6 +328,14 @@ impl Workspace {
                                 }
                                 return;
                             }
+                            DropTarget::Favorites => {
+                                if let xfm_platform::DropFiles::Paths(sources) = sources
+                                    && this.over_favorites(pos)
+                                {
+                                    this.favorite_external(sources, window, cx);
+                                }
+                                return;
+                            }
                             DropTarget::Collection => {
                                 if let xfm_platform::DropFiles::Paths(sources) = sources
                                     && this.over_collection(pos)
@@ -257,9 +356,29 @@ impl Workspace {
                                 return;
                             }
                             DropTarget::Pane(pane, tab) => (pane, tab),
+                            DropTarget::Tab(pane, tab) => {
+                                let Some(parent) = this.folder_tab_at(pos).filter(|t| {
+                                    t.pane == pane
+                                        && t.tab == tab
+                                        && Some(&t.path) == directory.as_ref()
+                                        && this.operations.can_transfer()
+                                        && !window.has_active_dialog(cx)
+                                }) else {
+                                    this.shell_menu_feedback(
+                                        xfm_core::tr("目标已改变或有操作正在执行, 未复制"),
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                this.receive_into_directory(sources, parent.path, None, window, cx);
+                                return;
+                            }
                         };
                         let tab = this.pane(pane).tab();
                         if tab.id != tab_id
+                            || directory.as_ref().is_some_and(|dir| {
+                                dir != tab.path() || !this.over_footer(pane, pos)
+                            })
                             || !this.operations.can_transfer()
                             || window.has_active_dialog(cx)
                             || (this.drag_location(pane).is_none()
@@ -324,26 +443,7 @@ impl Workspace {
                             this.shell_menu_feedback(xfm_core::tr("无法向此位置拖入文件"), cx);
                             return;
                         };
-                        let sources = match sources {
-                            xfm_platform::DropFiles::Virtual(source) => {
-                                this.queue_device(
-                                    xfm_filesystem::PortableCopy::virtual_files(source, parent),
-                                    window,
-                                    cx,
-                                );
-                                return;
-                            }
-                            xfm_platform::DropFiles::Paths(paths) => paths,
-                            xfm_platform::DropFiles::Device(req) => {
-                                this.receive_shell(req, Ok(parent), window, cx);
-                                return;
-                            }
-                        };
-                        let Some(copy) = incoming_copy(sources, parent) else {
-                            return;
-                        };
-                        this.activate_pane(pane, window, cx);
-                        this.start_file_task(copy, xfm_core::tr("拖入复制").into(), window, cx);
+                        this.receive_into_directory(sources, parent, Some(pane), window, cx);
                     })
                     .is_err()
                 {
@@ -352,6 +452,38 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn receive_into_directory(
+        &mut self,
+        sources: xfm_platform::DropFiles,
+        parent: PathBuf,
+        activate: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = match sources {
+            xfm_platform::DropFiles::Virtual(source) => {
+                self.queue_device(
+                    xfm_filesystem::PortableCopy::virtual_files(source, parent),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            xfm_platform::DropFiles::Paths(paths) => paths,
+            xfm_platform::DropFiles::Device(req) => {
+                self.receive_shell(req, Ok(parent), window, cx);
+                return;
+            }
+        };
+        let Some(copy) = incoming_copy(sources, parent) else {
+            return;
+        };
+        if let Some(pane) = activate {
+            self.activate_pane(pane, window, cx);
+        }
+        self.start_file_task(copy, xfm_core::tr("拖入复制").into(), window, cx);
     }
 }
 
@@ -369,7 +501,48 @@ pub struct FileDrag {
     target: Location,
     origin: Point<Pixels>,
     active: Option<ActiveDrag>,
-    pub(crate) preview_on_click: Option<bool>,
+}
+
+// 同目录刷新和首屏读取期间允许预览, 但不能因此启动文件拖放
+pub(crate) struct PreviewPress {
+    source: Location,
+    path: PathBuf,
+    origin: Point<Pixels>,
+    alternate: Option<bool>,
+}
+
+impl PreviewPress {
+    pub(crate) fn new(
+        pane: PaneId,
+        tab: &DirectoryTab,
+        path: &Path,
+        origin: Point<Pixels>,
+    ) -> Self {
+        Self {
+            source: Location {
+                pane,
+                tab: tab.id,
+                path: tab.preview_root().to_owned(),
+            },
+            path: path.to_owned(),
+            origin,
+            alternate: None,
+        }
+    }
+
+    fn matches(&self, pane: PaneId, tab: &DirectoryTab) -> bool {
+        self.source.pane == pane
+            && self.source.tab == tab.id
+            && self.source.path == tab.preview_root()
+            && tab.visible_selection().contains(&self.path)
+            && tab
+                .preview_listing()
+                .is_some_and(|list| list.row_for(&self.path).is_some())
+    }
+}
+
+fn crossed_drag_threshold(origin: Point<Pixels>, cursor: Point<Pixels>) -> bool {
+    (cursor.x - origin.x).abs() >= px(5.) || (cursor.y - origin.y).abs() >= px(5.)
 }
 
 const PREVIEW_LIMIT: usize = 8;
@@ -384,6 +557,7 @@ struct ActiveDrag {
     tabs: tabs::DragTabs,
     #[cfg(target_os = "macos")]
     directories: Vec<bool>,
+    files: Vec<bool>,
     preview: Vec<Entry>,
     grabbed_row: usize,
 }
@@ -399,6 +573,7 @@ impl ActiveDrag {
                 tabs: Default::default(),
                 #[cfg(target_os = "macos")]
                 directories: vec![matches!(file.kind, Kind::Directory | Kind::Application)],
+                files: vec![file.kind != Kind::Directory],
                 preview: vec![file.clone()],
                 grabbed_row: 0,
             });
@@ -440,6 +615,10 @@ impl ActiveDrag {
                 .collect(),
             hover: None,
             tabs: Default::default(),
+            files: selected
+                .iter()
+                .map(|entry| entry.kind != Kind::Directory)
+                .collect(),
             paths: Arc::new(
                 selected
                     .into_iter()
@@ -476,25 +655,30 @@ impl FileDrag {
     fn update_cursor(&mut self, cursor: Point<Pixels>, tab: &DirectoryTab) {
         if let Some(active) = &mut self.active {
             active.cursor = cursor;
-        } else if (cursor.x - self.origin.x).abs() >= px(5.)
-            || (cursor.y - self.origin.y).abs() >= px(5.)
-        {
+        } else if crossed_drag_threshold(self.origin, cursor) {
             self.active = ActiveDrag::begin(&self.file, tab, cursor);
         }
     }
 
     fn can_drop(&self, source: &Location, target: &Location, directory: &Path) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let allowed = match &active.tabs.over {
+            Some(over) => over == target && directory == target.path,
+            None => {
+                &self.target == target
+                    || active.tabs.sibling.as_ref() == Some(target)
+                    || (source.pane != PaneId::Results && source == target)
+            }
+        };
+        // 树形列表可从子目录拖到另一栏的同一根目录, 按每个源项目的实际父目录判断
         &self.source == source
-            && (&self.target == target
-                || self.active.as_ref().and_then(|a| a.tabs.sibling.as_ref()) == Some(target)
-                || (source.pane != PaneId::Results && source == target))
-            // 树形列表可从子目录拖到另一栏的同一根目录,按每个源项目的实际父目录判断.
-            && self.active.as_ref().is_some_and(|drag| {
-                !drag
-                    .paths
-                    .iter()
-                    .any(|path| directory.starts_with(path) || path.parent() == Some(directory))
-            })
+            && allowed
+            && !active
+                .paths
+                .iter()
+                .any(|path| directory.starts_with(path) || path.parent() == Some(directory))
     }
 
     fn can_duplicate(&self, source: &Location, target: &Location, dir: &Path) -> bool {
@@ -533,6 +717,7 @@ impl Workspace {
 
     pub fn start_file_drag(&mut self, pane: PaneId, entry: Entry, origin: Point<Pixels>) -> bool {
         self.file_drag = None;
+        self.preview_press = None;
         if !matches!(entry.kind, Kind::File | Kind::Directory | Kind::Application)
             || (!cfg!(windows) && !self.operations.can_transfer())
         {
@@ -550,11 +735,30 @@ impl Workspace {
                 }),
                 origin,
                 active: None,
-                preview_on_click: None,
             });
             return true;
         }
         false
+    }
+
+    // 普通点击复用已有的拖动候选, 仅在松开前按空格时才保存目标
+    pub(crate) fn queue_click_preview(&mut self, alternate: bool) -> bool {
+        if let Some(press) = &mut self.preview_press {
+            press.alternate = Some(alternate);
+            return true;
+        }
+        let Some(drag) = &self.file_drag else {
+            return false;
+        };
+        if !drag.blocks_preview() {
+            self.preview_press = Some(PreviewPress {
+                source: drag.source.clone(),
+                path: drag.file.path.clone(),
+                origin: drag.origin,
+                alternate: Some(alternate),
+            });
+        }
+        true
     }
 
     pub(crate) fn dragging_single_row(&self, pane: PaneId) -> Option<&Path> {
@@ -733,10 +937,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .preview_press
+            .as_ref()
+            .is_some_and(|press| crossed_drag_threshold(press.origin, cursor))
+        {
+            self.preview_press = None;
+        }
         let Some(drag) = &mut self.file_drag else {
             return;
         };
         drag.update_cursor(cursor, self.panes[drag.source.pane.index()].tab());
+        #[cfg(windows)]
+        if drag.active.is_some() {
+            self.menus.cancel_press();
+        }
         if drag.active.is_none() {
             return;
         }
@@ -800,6 +1015,8 @@ impl Workspace {
             #[cfg(not(windows))]
             return;
         }
+        // 交给系统后, 左键可能在另一个窗口松开
+        self.preview_press = None;
         let Some(drag) = self.file_drag.take().and_then(|drag| drag.active) else {
             return;
         };
@@ -847,10 +1064,90 @@ impl Workspace {
     }
 
     pub fn cancel_file_drag(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.menus.cancel_press();
+        self.preview_press = None;
         let brush = self.marks.brush.take().is_some();
         if self.file_drag.take().is_some() || brush {
             cx.notify();
         }
+    }
+
+    pub(crate) fn over_favorites(&self, cursor: Point<Pixels>) -> bool {
+        self.sidebar_visible
+            && self
+                .favorite_bounds
+                .get()
+                .is_some_and(|b| b.contains(&cursor))
+    }
+
+    pub(crate) fn dragging_to_favorites(&self) -> bool {
+        self.file_drag.as_ref().is_some_and(|drag| {
+            !drag.right
+                && drag
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| self.over_favorites(active.cursor))
+        })
+    }
+
+    fn favorite_paths(
+        &mut self,
+        paths: impl Iterator<Item = (PathBuf, bool)>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.favorites.extend_targets(paths.map(|(path, file)| {
+            let title = crate::tab::path_title(&path);
+            (path, title, file)
+        })) {
+            self.remember(w);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn favorite_external(
+        &mut self,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_component::WindowExt;
+        if self.privacy.active()
+            || w.has_active_dialog(cx)
+            || self.file_drag.is_some()
+            || paths.is_empty()
+        {
+            return;
+        }
+        // 外部投放只有路径, 在后台核对类型, 任一项失效时保留原收藏夹
+        let job = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    if !path.is_absolute() {
+                        return None;
+                    }
+                    let metadata = std::fs::symlink_metadata(&path).ok()?;
+                    let file = !metadata.is_dir();
+                    Some((path, file))
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let targets = job.await;
+            let _ = weak.update_in(cx, |ws, w, cx| {
+                if ws.privacy.active() {
+                    return;
+                }
+                if let Some(paths) = targets {
+                    ws.favorite_paths(paths.into_iter(), w, cx);
+                } else {
+                    ws.shell_menu_feedback(xfm_core::tr("无法读取拖入的项目, 未添加到收藏夹"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn finish_file_drag(
@@ -859,9 +1156,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 由行点击提交选择, 松键后再按文件路径核对, 不使用之前的行号
+        if let Some(press) = self.preview_press.take()
+            && let Some(alternate) = press.alternate
+            && !crossed_drag_threshold(press.origin, cursor)
+            && !self
+                .file_drag
+                .as_ref()
+                .is_some_and(FileDrag::blocks_preview)
+        {
+            let owner = cx.weak_entity();
+            window.defer(cx, move |w, cx| {
+                let _ = owner.update(cx, |ws, cx| {
+                    let pane = ws.file_target();
+                    if press.matches(pane, ws.pane(pane).tab()) {
+                        if alternate {
+                            ws.alternate_preview(w, cx)
+                        } else {
+                            ws.toggle_preview(w, cx)
+                        }
+                    }
+                });
+            });
+        }
         let Some(drag) = self.file_drag.take() else {
             return;
         };
+        if !drag.right && self.over_favorites(cursor) {
+            if !self.privacy.active()
+                && self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)
+                && let Some(mut active) = drag.active
+            {
+                let files = std::mem::take(&mut active.files);
+                self.favorite_paths(active.into_paths().into_iter().zip(files), window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if !drag.right
             && drag.active.is_some()
             && let Some(tag) = self.tag_at(cursor)
@@ -882,32 +1213,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if drag.active.is_none()
-            && let Some(alternate) = drag.preview_on_click
-        {
-            // 选择由行点击处理. 松键后再次确认来源和选中项, 取消或拖动不触发.
-            let owner = cx.weak_entity();
-            window.defer(cx, move |w, cx| {
-                let _ = owner.update(cx, |ws, cx| {
-                    let pane = drag.source.pane;
-                    if ws.file_target() == pane
-                        && ws.drag_location(pane).as_ref() == Some(&drag.source)
-                        && ws
-                            .pane(pane)
-                            .tab()
-                            .visible_selection()
-                            .contains(&drag.file.path)
-                    {
-                        if alternate {
-                            ws.alternate_preview(w, cx)
-                        } else {
-                            ws.toggle_preview(w, cx)
-                        }
-                    }
-                });
-            });
-            return;
-        }
         if drag.right && drag.active.is_none() {
             if self.drag_location(drag.source.pane).as_ref() == Some(&drag.source) {
                 self.open_platform_context_menu(
@@ -918,6 +1223,8 @@ impl Workspace {
                     cx,
                 );
             }
+            #[cfg(windows)]
+            self.menus.cancel_press();
             return;
         }
         if drag.right
@@ -1166,6 +1473,9 @@ impl Workspace {
     }
     pub(crate) fn drag_action_label(&self, w: &Window) -> Option<&'static str> {
         let drag = self.file_drag.as_ref()?;
+        if !drag.right && self.over_favorites(drag.active.as_ref()?.cursor) {
+            return Some(xfm_core::tr("添加到收藏夹"));
+        }
         if self.over_collection(drag.active.as_ref()?.cursor) {
             return Some(xfm_core::tr("加入文件驿站, 保留原文件"));
         }
@@ -1260,6 +1570,12 @@ impl Workspace {
             return None;
         }
         let source = self.live_drag_source(drag)?;
+        if drag.active.as_ref()?.tabs.over.is_some() {
+            let target = self.folder_tab_at(cursor)?;
+            return drag
+                .can_drop(source, &target, &target.path)
+                .then_some((target.pane, target.path));
+        }
         for id in [drag.source.pane, drag.target.pane] {
             if id != PaneId::Results
                 && (self.dual_visible() || id == self.active)
@@ -1283,9 +1599,11 @@ impl Workspace {
             .find(|&id| {
                 id != PaneId::Results
                     && (self.dual_visible() || id == self.active)
-                    && self.list_bounds[id.index()].get().is_some_and(|b| {
-                        b.contains(&cursor) && (!cfg!(windows) || cursor.x < b.right() - px(12.))
-                    })
+                    && (self.over_footer(id, cursor)
+                        || self.list_bounds[id.index()].get().is_some_and(|b| {
+                            b.contains(&cursor)
+                                && (!cfg!(windows) || cursor.x < b.right() - px(12.))
+                        }))
             })?;
         let target = self.drag_location(pane)?;
         let path = self.folder_at(pane, cursor)?;
@@ -1306,6 +1624,7 @@ impl Workspace {
         &mut self,
         pane: PaneId,
         tab: usize,
+        tab_path: Option<&Path>,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1320,8 +1639,12 @@ impl Workspace {
             || !self.operations.can_transfer()
             || window.has_active_dialog(cx)
             || (!self.dual_visible() && pane != self.active)
-            || self.pane(pane).tab().id != tab
-            || self.drag_location(pane).is_none()
+            || match tab_path {
+                Some(path) => !self
+                    .folder_tab_at(window.mouse_position())
+                    .is_some_and(|t| t.pane == pane && t.tab == tab && t.path == path),
+                None => self.pane(pane).tab().id != tab || self.drag_location(pane).is_none(),
+            }
         {
             self.shell_menu_feedback(xfm_core::tr("当前无法拖入, 未复制"), cx);
             return;
@@ -1342,15 +1665,22 @@ impl Workspace {
             );
             return;
         }
+        let destination = |ws: &Self| {
+            tab_path
+                .map(Path::to_owned)
+                .or_else(|| ws.folder_at(pane, window.mouse_position()))
+        };
         if paths.is_empty() {
-            if let Some(parent) = self.folder_at(pane, window.mouse_position()) {
+            if let Some(parent) = destination(self) {
                 self.receive_attachments(pane, tab, parent, window, cx);
             } else {
                 self.shell_menu_feedback(xfm_core::tr("无法向此位置拖入文件"), cx);
             }
             return;
         }
-        if let Some(app) = self.app_at(pane, window.mouse_position()) {
+        if tab_path.is_none()
+            && let Some(app) = self.app_at(pane, window.mouse_position())
+        {
             self.offer_application(
                 app,
                 paths.to_vec(),
@@ -1360,11 +1690,13 @@ impl Workspace {
             );
             return;
         }
-        let Some(parent) = self.folder_at(pane, window.mouse_position()) else {
+        let Some(parent) = destination(self) else {
             self.shell_menu_feedback(xfm_core::tr("无法向此位置拖入文件"), cx);
             return;
         };
-        self.activate_pane(pane, window, cx);
+        if tab_path.is_none() {
+            self.activate_pane(pane, window, cx);
+        }
         self.start_file_task(
             Operation::Copy {
                 sources: paths.to_vec(),
@@ -1411,7 +1743,30 @@ impl Workspace {
             (f32::from(cursor.y - bounds.top() - offset) / f32::from(theme::ROW)).floor() as usize;
         page.destination(Some(row))
     }
+    pub(crate) fn highlight_footer(&self, id: PaneId) -> bool {
+        #[cfg(windows)]
+        if self.incoming.hover == Some((id, None)) {
+            return true;
+        }
+        self.file_drag
+            .as_ref()
+            .and_then(|d| d.active.as_ref())
+            .is_some_and(|a| self.over_footer(id, a.cursor))
+            && self.file_drop_target(id).is_some()
+    }
+    pub(crate) fn over_footer(&self, pane: PaneId, cursor: Point<Pixels>) -> bool {
+        self.footer_bounds[pane.index()]
+            .get()
+            .is_some_and(|b| b.contains(&cursor))
+    }
     fn folder_at(&self, pane: PaneId, cursor: Point<Pixels>) -> Option<PathBuf> {
+        if self.over_footer(pane, cursor) {
+            let tab = self.pane(pane).tab();
+            return (!tab.virtual_location()
+                && !tab.search.active()
+                && tab.navigation.pending().is_none())
+            .then(|| tab.path().to_owned());
+        }
         let bounds = self.list_bounds[pane.index()].get()?;
         if !bounds.contains(&cursor) {
             return None;
@@ -1463,10 +1818,12 @@ mod tests {
         }
         for target in [
             DropTarget::Collection,
+            DropTarget::Favorites,
             DropTarget::Zip(1),
             DropTarget::Terminal(1),
             DropTarget::Pane(PaneId::Left, 1),
             DropTarget::Pane(PaneId::Right, 2),
+            DropTarget::Tab(PaneId::Right, 3),
         ] {
             for (kind, files) in [
                 (
@@ -1481,7 +1838,8 @@ mod tests {
             ] {
                 let event = DropEvent::Drop(files);
                 assert_eq!(event.kind(), kind);
-                let allowed = matches!(target, DropTarget::Pane(..)) || kind == DropKind::Paths;
+                let allowed = matches!(target, DropTarget::Pane(..) | DropTarget::Tab(..))
+                    || kind == DropKind::Paths;
                 assert_eq!(
                     target.offer(DropEvent::Hover(kind), |_| panic!("悬停不应入队")),
                     allowed
@@ -1525,7 +1883,6 @@ mod tests {
             },
             origin: point(px(10.), px(10.)),
             active: None,
-            preview_on_click: None,
         }
     }
 
@@ -1583,6 +1940,41 @@ mod tests {
             transfer_directory(Path::new("elsewhere"), Some(&entry), true),
             None
         );
+    }
+
+    #[test]
+    fn preview_click_survives_same_directory_refresh_but_not_navigation() {
+        use xfm_core::Intent;
+        let mut tab = source_tab();
+        let path = tab.listing.as_ref().unwrap().entry(1).unwrap().path.clone();
+        tab.selection.add([path.as_path()]);
+        let press = PreviewPress::new(PaneId::Left, &tab, &path, Point::default());
+        tab.navigation.begin(Intent::Refresh).unwrap();
+        assert!(press.matches(PaneId::Left, &tab));
+        assert!(!press.matches(PaneId::Right, &tab));
+        tab.selection.clear();
+        assert!(!press.matches(PaneId::Left, &tab));
+        tab.selection.add([path.as_path()]);
+        tab.navigation
+            .begin(Intent::Open("elsewhere".into()))
+            .unwrap();
+        assert!(!press.matches(PaneId::Left, &tab));
+    }
+
+    #[test]
+    fn first_page_preview_click_keeps_identity_across_install() {
+        let mut tab = source_tab();
+        let list = tab.listing.take().unwrap();
+        let path = list.entry(1).unwrap().path.clone();
+        tab.preview = Some(list.clone().into());
+        let press = PreviewPress::new(PaneId::Left, &tab, &path, Point::default());
+        assert!(!press.matches(PaneId::Left, &tab));
+        tab.select_initial(&path, xfm_core::SelectionMode::Replace);
+        assert!(press.matches(PaneId::Left, &tab));
+        tab.finish_read(list, true);
+        assert!(press.matches(PaneId::Left, &tab));
+        tab.id += 1;
+        assert!(!press.matches(PaneId::Left, &tab));
     }
 
     #[test]
@@ -1673,6 +2065,81 @@ mod tests {
         assert!(!drag.can_drop(&drag.source, &drag.target, &drag.target.path));
         drag.update_cursor(point(px(15.), px(10.)), &tab);
         assert!(drag.can_drop(&drag.source, &drag.target, &drag.target.path));
+    }
+
+    #[test]
+    fn direct_tab_drop_requires_the_same_pane_id_and_path_before_hover_switch() {
+        let mut drag = pending_drag();
+        drag.update_cursor(point(px(40.), px(40.)), &source_tab());
+        for pane in [PaneId::Left, PaneId::Right] {
+            let target = Location {
+                pane,
+                tab: 8,
+                path: "background".into(),
+            };
+            drag.active.as_mut().unwrap().tabs.over = Some(target.clone());
+            assert!(drag.can_drop(&drag.source, &target, &target.path));
+            assert!(!drag.can_drop(&drag.source, &target, &target.path.join("folder")));
+            for other in [
+                drag.target.clone(),
+                Location {
+                    pane: pane.other(),
+                    ..target.clone()
+                },
+                Location {
+                    tab: 9,
+                    ..target.clone()
+                },
+                Location {
+                    path: "elsewhere".into(),
+                    ..target.clone()
+                },
+            ] {
+                assert!(!drag.can_drop(&drag.source, &other, &other.path));
+            }
+            for path in [
+                drag.source.path.clone(),
+                drag.file.path.clone(),
+                drag.file.path.join("sub"),
+            ] {
+                let invalid = Location {
+                    path,
+                    ..target.clone()
+                };
+                drag.active.as_mut().unwrap().tabs.over = Some(invalid.clone());
+                assert!(!drag.can_drop(&drag.source, &invalid, &invalid.path));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_tabs_allow_restored_directories_and_forget_hidden_or_busy_targets() {
+        let mut cache = tabs::ShellTabs::default();
+        let folder = Path::new(r"C:\Folder");
+        let mut items = [
+            DirectoryTab::new(6, xfm_core::DASHBOARD.into()),
+            DirectoryTab::new(7, folder.into()),
+            DirectoryTab::new(8, r"D:\Folder".into()),
+        ];
+        cache.sync(&items);
+        assert_eq!(cache.path(6), None);
+        assert_eq!(cache.path(7), Some(folder));
+        items.swap(1, 2);
+        items[1].search.query = "data".into();
+        cache.sync(&items);
+        assert_eq!(cache.path(7), Some(folder));
+        assert_eq!(cache.path(8), None);
+        items[2]
+            .navigation
+            .begin(xfm_core::Intent::Open(r"C:\Changed".into()));
+        cache.sync(&items);
+        assert_eq!(cache.path(7), None);
+        items[1].search.query.clear();
+        cache.sync(&items);
+        assert_eq!(cache.path(8), Some(Path::new(r"D:\Folder")));
+        cache.sync(&[]);
+        assert_eq!(cache.path(8), None);
     }
 
     #[test]

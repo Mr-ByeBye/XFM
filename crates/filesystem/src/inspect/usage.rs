@@ -70,6 +70,7 @@ mod tests {
     }
 }
 
+#[derive(Clone)]
 pub struct Usage {
     pub path: PathBuf,
     pub folder: bool,

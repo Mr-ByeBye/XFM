@@ -17,6 +17,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_place_mode(location, None, w, cx)
+    }
+
+    pub(crate) fn open_place_mode(
+        &mut self,
+        location: &'static str,
+        exclusive: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.privacy.active() {
             return;
         }
@@ -43,6 +53,7 @@ impl Workspace {
                     }
                     && t.navigation.pending().is_none()
             }) {
+                self.panes[id.index()].tabs[index].dashboard_exclusive = exclusive;
                 let group = self.pane(id).tabs[index].group.clone();
                 self.panes[id.index()].collapsed_groups.remove(&group);
                 let same = self.pane(id).current == index;
@@ -60,6 +71,7 @@ impl Workspace {
         let pane = &mut self.panes[active.index()];
         let previous = pane.tab().split_pair;
         let mut tab = DirectoryTab::new(pane.next_id, location.into());
+        tab.dashboard_exclusive = exclusive;
         tab.sort = pane.tab().sort;
         pane.next_id += 1;
         pane.tabs.push(tab);
@@ -171,6 +183,9 @@ impl Workspace {
         let station = xfm_core::is_station(tab.path());
         #[cfg(windows)]
         let dashboard = xfm_core::is_dashboard(tab.path());
+        if !xfm_core::is_dashboard(tab.path()) {
+            tab.dashboard_exclusive = None;
+        }
         if changed {
             tab.network = Default::default();
         }

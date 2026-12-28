@@ -1,4 +1,4 @@
-//! 只投影表格能表示的静态样式. 不计算条件格式, 不加载主题外链或嵌入字体
+//! 静态单元格样式与共享调色板, 不加载主题外链或嵌入字体
 use super::{Node, child, enabled, xml};
 use crate::table::{Align, Style};
 
@@ -71,7 +71,7 @@ impl Palette {
         })
     }
 
-    fn color(&self, node: Node<'_, '_>) -> Option<u32> {
+    pub(super) fn color(&self, node: Node<'_, '_>) -> Option<u32> {
         let base = if let Some(s) = node.attribute("rgb") {
             rgb(s)?
         } else if let Some(i) = index(node, "indexed") {

@@ -266,6 +266,37 @@ impl Settings {
         self.keys.recording = Some((index, capture));
     }
 
+    pub(super) fn reset_key_category(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let main = owner.read(cx);
+        let entries = shortcuts::catalog();
+        let mut raw = main.desktop.shortcuts.clone();
+        let active = self.shortcuts(&entries, cx);
+        let mut mode = main.desktop.view_keys;
+        if self.native_keys {
+            mode = Default::default()
+        }
+        #[cfg(windows)]
+        let summon = main.desktop.view.external.summon.as_str();
+        #[cfg(target_os = "macos")]
+        let summon = "";
+        for e in entries.iter().filter(|e| e.native() == self.native_keys) {
+            raw.remove(&e.id);
+            if entries.iter().any(|other| {
+                other.native() != self.native_keys
+                    && !e.default.is_empty()
+                    && other.value(&active) == e.default
+            }) || shortcuts::workspace_conflict(&main.workspaces, None, &e.default).is_some()
+                || summon == e.default && !e.default.is_empty()
+            {
+                raw.insert(e.id.clone(), String::new());
+            }
+        }
+        self.keys = Default::default();
+        self.apply(Change::Shortcuts(raw, mode), w, cx);
+    }
     pub(super) fn key_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
         let input = gpui_component::input::Input::new(&self.nav.keys)
             .cleanable(true)
@@ -287,7 +318,49 @@ impl Settings {
                         cx.notify();
                     })),
             );
-        div().child(div().flex().flex_col().gap(theme::GAP).p(theme::INSET).child(filter)
+        let categories = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(
+                [
+                    xfm_core::tr("XFM 快捷键"),
+                    if cfg!(windows) {
+                        xfm_core::tr("Windows 原生快捷键")
+                    } else {
+                        xfm_core::tr("macOS 原生快捷键")
+                    },
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    let native = i == 1;
+                    Button::new(("shortcut-category", i))
+                        .small()
+                        .outline()
+                        .when(self.native_keys == native, |b| b.primary())
+                        .label(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.native_keys = native;
+                            s.keys = Default::default();
+                            s.confirm = None;
+                            s.nav
+                                .keys
+                                .update(cx, |input, cx| input.set_value("", w, cx));
+                            s.nav.scroll.set_offset(Default::default());
+                            cx.notify()
+                        }))
+                }),
+            )
+            .when(!self.nav.key_query(cx).is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(theme::SMALL_TEXT)
+                        .child(xfm_core::tr("搜索全部分类")),
+                )
+            });
+        div().child(div().flex().flex_col().gap(theme::GAP).p(theme::INSET).child(categories).child(filter)
             .child(div().whitespace_normal().text_color(p.muted).text_size(theme::SMALL_TEXT)
                 .child(xfm_core::tr("点击快捷键后按下新组合即可生效, 再次点击可取消录入")))
             .child(div().whitespace_normal().text_color(p.muted).text_size(theme::SMALL_TEXT)
@@ -365,6 +438,9 @@ impl Settings {
             .into_iter()
             .enumerate()
             .filter(|(_, spec)| !(tags_disabled && spec.id == "ManageFileTags"))
+            .filter(|(_, spec)| {
+                views_only || !query.is_empty() || spec.native() == self.native_keys
+            })
             .filter(|(_, spec)| !views_only || views::is_view(&spec.id))
             .filter(|(_, spec)| {
                 let value = spec.value(&overrides);

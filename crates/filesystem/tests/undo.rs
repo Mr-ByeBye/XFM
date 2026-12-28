@@ -20,6 +20,7 @@ struct Probe {
     root: PathBuf,
     recycled: Mutex<Vec<PathBuf>>,
     cancel: Option<Arc<TaskControl>>,
+    cancel_restore: Option<Arc<TaskControl>>,
     fail_stamp: bool,
     on_publish: Option<fn(&Path) -> io::Result<()>>,
     replace_on_recycle: bool,
@@ -33,6 +34,7 @@ impl Probe {
             root: tmp.path().canonicalize().unwrap(),
             recycled: Default::default(),
             cancel: None,
+            cancel_restore: None,
             fail_stamp: false,
             on_publish: None,
             replace_on_recycle: false,
@@ -58,6 +60,16 @@ impl Probe {
     }
 }
 impl FileOps for Probe {
+    fn move_zone(
+        &self,
+        path: &Path,
+        stamp: xfm_platform::FileStamp,
+    ) -> io::Result<Option<Vec<u8>>> {
+        Windows.move_zone(path, stamp)
+    }
+    fn check_move_attributes(&self, path: &Path) -> io::Result<()> {
+        Windows.check_move_attributes(path)
+    }
     fn guard_directory(&self, path: &Path) -> io::Result<File> {
         Windows.guard_directory(path)
     }
@@ -92,6 +104,9 @@ impl FileOps for Probe {
         unreachable!()
     }
     fn recycle_tracked(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if path.file_name().is_some_and(|n| n == "simulate-late") {
+            fs::write(path.join("late.txt"), b"late")?;
+        }
         let mut calls = self.recycled.lock().unwrap();
         let target = self.root.join(format!("bin-{}", calls.len()));
         self.rename_exclusive(path, &target)?;
@@ -102,7 +117,11 @@ impl FileOps for Probe {
         Ok(Some(target))
     }
     fn restore_recycled(&self, path: &Path, dest: &Path) -> io::Result<()> {
-        self.rename_exclusive(path, dest)
+        self.rename_exclusive(path, dest)?;
+        if let Some(stop) = &self.cancel_restore {
+            stop.cancel();
+        }
+        Ok(())
     }
 }
 
@@ -794,4 +813,374 @@ fn grouped_copy_captures_every_branch_and_refuses_changed_leaf() {
         }
         assert_eq!(fs::read(src.join(leaf)).unwrap(), [9, 4]);
     }
+}
+
+#[test]
+#[ignore = "仅在隔离目录使用 Windows 回收站验证"]
+fn dissolve_shell_roundtrip() {
+    let temp = tempfile::tempdir_in(std::env::var_os("XFM_SESSION_DIR").unwrap()).unwrap();
+    let root = temp.path();
+    let dir = root.join("empty-after-dissolve");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "original").unwrap();
+    let task = TaskControl::default();
+    let plan =
+        xfm_filesystem::DissolvePlan::prepare(&Windows, root, vec![dir.clone()], || false).unwrap();
+    execute(
+        &Windows,
+        Operation::Dissolve(plan),
+        &task,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    for restored in [true, false, true] {
+        let history = task.take_undo();
+        assert_eq!(history.items.len(), 2);
+        Undo::replay(&Windows, &history.items, &task).unwrap();
+        assert_eq!(dir.exists(), restored);
+        assert_eq!(
+            fs::read(if restored {
+                dir.join("file")
+            } else {
+                root.join("file")
+            })
+            .unwrap(),
+            b"original"
+        );
+    }
+    assert_eq!(root.read_dir().unwrap().count(), 1);
+}
+#[test]
+fn dissolve_keeps_download_zone_and_rejects_unknown_streams() {
+    let mock = Probe::new();
+    let root = mock._tmp.path();
+    let dir = root.join("samples");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("font.ttf");
+    fs::write(&file, b"test data").unwrap();
+    fs::write(root.join("font.ttf"), b"existing").unwrap();
+    let zone = dir.join("font.ttf:Zone.Identifier");
+    let data = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    fs::write(&zone, data).unwrap();
+    let plan =
+        || xfm_filesystem::DissolvePlan::prepare(&Windows, root, vec![dir.clone()], || false);
+    let stale = plan().unwrap();
+    fs::write(&zone, b"changed").unwrap();
+    assert!(
+        execute(
+            &mock,
+            Operation::Dissolve(stale),
+            &TaskControl::default(),
+            |_| unreachable!()
+        )
+        .is_err()
+    );
+    assert!(file.exists());
+    fs::write(&zone, data).unwrap();
+    let extra = dir.join("font.ttf:custom");
+    fs::write(&extra, b"other").unwrap();
+    assert!(plan().is_err());
+    assert_eq!(fs::read(&extra).unwrap(), b"other");
+    fs::remove_file(&extra).unwrap();
+    let task = TaskControl::default();
+    let target = root.join("font (2).ttf:Zone.Identifier");
+    execute(
+        &mock,
+        Operation::Dissolve(plan().unwrap()),
+        &task,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+    assert_eq!(fs::read(root.join("font.ttf")).unwrap(), b"existing");
+    Undo::replay(&mock, &task.take_undo().items, &task).unwrap();
+    assert_eq!(fs::read(&zone).unwrap(), data);
+    Undo::replay(&mock, &task.take_undo().items, &task).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+}
+#[test]
+fn dissolve_depth_counts_from_each_root_and_stops_only_when_requested() {
+    let mock = Probe::new();
+    let root = mock._tmp.path();
+    let paths = vec![root.join("A"), root.join("B")];
+    for p in &paths {
+        fs::create_dir_all(p.join("one/two/three/four")).unwrap();
+        fs::write(p.join("one/two/three/four/leaf"), "keep").unwrap();
+    }
+    for depth in [0, 1, 2, 3, usize::MAX] {
+        let plan = xfm_filesystem::DissolvePlan::prepare_depth(
+            &Windows,
+            root,
+            paths.clone(),
+            depth,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(plan.folders().count(), 2 * (1 + depth.min(4)));
+        assert_eq!(plan.rows().len(), 2);
+        assert!(plan.rows().iter().all(|row| row.folder() == (depth < 4)));
+        assert_eq!(plan.rows().iter().filter(|row| row.conflict).count(), 1);
+    }
+    assert!(
+        xfm_filesystem::DissolvePlan::prepare_depth(
+            &Windows,
+            root,
+            paths.clone(),
+            usize::MAX,
+            || true
+        )
+        .is_err()
+    );
+    for p in paths {
+        assert_eq!(
+            fs::read(p.join("one/two/three/four/leaf")).unwrap(),
+            b"keep"
+        );
+    }
+}
+
+#[test]
+fn dissolve_selected_branches_and_replay_nested_shells() {
+    for skip in [true, false] {
+        let mock = Probe::new();
+        let root = mock._tmp.path();
+        let a = root.join("A");
+        fs::create_dir_all(a.join("one/deep")).unwrap();
+        fs::create_dir_all(a.join("keep")).unwrap();
+        fs::write(a.join("one/deep/note"), "new").unwrap();
+        fs::write(a.join("one/part"), "part").unwrap();
+        fs::write(a.join("keep/sub"), "keep").unwrap();
+        fs::write(root.join("note"), "old").unwrap();
+        let canonical = fs::canonicalize(&a).unwrap();
+        let plan = |choices| {
+            xfm_filesystem::DissolvePlan::prepare_selected(
+                &Windows,
+                root,
+                vec![a.clone()],
+                choices,
+                || false,
+            )
+        };
+        assert!(plan([canonical.join("one/deep")].into()).is_err());
+        assert!(plan([canonical.join("../outside")].into()).is_err());
+        let selected = plan([canonical.join("one"), canonical.join("one/deep")].into())
+            .unwrap()
+            .with_skip(skip);
+        assert_eq!(selected.folders().count(), 3);
+        let task = TaskControl::default();
+        execute(
+            &mock,
+            Operation::Dissolve(selected),
+            &task,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("note")).unwrap(), b"old");
+        assert_eq!(fs::read(root.join("keep/sub")).unwrap(), b"keep");
+        assert_eq!(fs::read(root.join("part")).unwrap(), b"part");
+        let target = if skip {
+            a.join("one/deep/note")
+        } else {
+            root.join("note (2)")
+        };
+        assert_eq!(a.exists(), skip);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        Undo::replay(&mock, &task.take_undo().items, &task).unwrap();
+        assert_eq!(fs::read(a.join("one/deep/note")).unwrap(), b"new");
+        assert_eq!(fs::read(a.join("keep/sub")).unwrap(), b"keep");
+        Undo::replay(&mock, &task.take_undo().items, &task).unwrap();
+        assert_eq!(a.exists(), skip);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+}
+#[test]
+fn dissolve_preview_batch_conflict_and_safe_replay() {
+    let mock = Probe::new();
+    let root = mock._tmp.path();
+    let left = root.join("A");
+    let right = root.join("B");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    fs::create_dir(left.join("nested")).unwrap();
+    fs::write(left.join("nested/sub"), "tree").unwrap();
+    fs::write(left.join("note.txt"), "first").unwrap();
+    fs::write(right.join("note.txt"), "second").unwrap();
+    fs::write(root.join("note.txt"), "original").unwrap();
+    let plan = xfm_filesystem::DissolvePlan::prepare(
+        &Windows,
+        root,
+        vec![right.clone(), left.clone()],
+        || false,
+    )
+    .unwrap();
+    assert_eq!(plan.rows().iter().filter(|v| v.conflict).count(), 2);
+    let task = TaskControl::default();
+    let from = left.join("note.txt");
+    let to = root.join("note (2).txt");
+    task.watch_paths([&from, &to].into_iter());
+    let op = Operation::Dissolve(plan);
+    assert_eq!(op.affected_directory(), Some(root));
+    let report = execute(&mock, op, &task, |_| unreachable!()).unwrap();
+    assert_eq!(report.directories, 3);
+    assert_eq!(task.take_changes().get(&from), Some(&Some(to.clone())));
+    assert!(!left.exists() && !right.exists());
+    assert_eq!(fs::read(root.join("note.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(root.join("note (2).txt")).unwrap(), b"first");
+    assert_eq!(fs::read(root.join("note (3).txt")).unwrap(), b"second");
+    assert_eq!(fs::read(root.join("nested/sub")).unwrap(), b"tree");
+    let history = task.take_undo();
+    assert_eq!(history.items.len(), 5);
+    fs::create_dir(&left).unwrap();
+    assert!(Undo::replay(&mock, &history.items, &task).is_err());
+    assert!(!right.exists());
+    fs::remove_dir(&left).unwrap();
+    Undo::replay(&mock, &history.items, &task).unwrap();
+    assert_eq!(task.take_changes().get(&to), Some(&Some(from.clone())));
+    assert_eq!(fs::read(right.join("note.txt")).unwrap(), b"second");
+    assert_eq!(fs::read(left.join("nested/sub")).unwrap(), b"tree");
+    let redo = task.take_undo();
+    assert_eq!(redo.items.len(), 5);
+    Undo::replay(&mock, &redo.items, &task).unwrap();
+    assert_eq!(task.take_changes().get(&from), Some(&Some(to)));
+    assert!(!left.exists() && !right.exists());
+    let again = task.take_undo();
+    fs::write(root.join("note (2).txt"), "external change").unwrap();
+    assert!(Undo::replay(&mock, &again.items, &task).is_err());
+    assert!(!left.exists() && !right.exists());
+}
+#[test]
+fn dissolve_keeps_skipped_items_and_refuses_races() {
+    let mock = Probe::new();
+    let root = mock._tmp.path();
+    let dir = root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), "file").unwrap();
+    fs::write(dir.join("b"), "other").unwrap();
+    let prep = || {
+        xfm_filesystem::DissolvePlan::prepare(&Windows, root, vec![dir.clone()], || false).unwrap()
+    };
+    let plan = prep();
+    fs::write(root.join("b"), "conflict").unwrap();
+    let task = TaskControl::default();
+    assert!(execute(&mock, Operation::Dissolve(plan), &task, |_| unreachable!()).is_err());
+    assert!(dir.join("a").exists());
+    let stopped = TaskControl::default();
+    stopped.cancel();
+    assert!(
+        execute(
+            &mock,
+            Operation::Dissolve(prep()),
+            &stopped,
+            |_| unreachable!()
+        )
+        .is_err()
+    );
+    let report = execute(
+        &mock,
+        Operation::Dissolve(prep().with_skip(true)),
+        &task,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped, 1);
+    assert!(mock.recycled.lock().unwrap().is_empty());
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"conflict");
+    assert_eq!(fs::read(dir.join("b")).unwrap(), b"other");
+    let undo = task.take_undo();
+    assert_eq!(undo.items.len(), 1);
+    Undo::replay(&mock, &undo.items, &task).unwrap();
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"file");
+}
+
+#[test]
+fn dissolve_preserves_late_arrivals_and_undo_for_moved_files() {
+    let p = Probe::new();
+    let root = p._tmp.path();
+    let dir = root.join("simulate-late");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("first"), "first").unwrap();
+    let plan =
+        xfm_filesystem::DissolvePlan::prepare(&Windows, root, vec![dir.clone()], || false).unwrap();
+    let task = TaskControl::default();
+    assert!(execute(&p, Operation::Dissolve(plan), &task, |_| unreachable!()).is_err());
+    assert_eq!(fs::read(dir.join("late.txt")).unwrap(), b"late");
+    let undo = task.take_undo();
+    assert_eq!(undo.items.len(), 1);
+    Undo::replay(&p, &undo.items, &task).unwrap();
+    assert_eq!(fs::read(dir.join("first")).unwrap(), b"first");
+}
+#[test]
+fn dissolve_does_not_reserve_skipped_rename_candidates() {
+    let p = Probe::new();
+    let root = p._tmp.path();
+    let dir = root.join("source");
+    fs::create_dir(&dir).unwrap();
+    fs::write(root.join("a"), "old").unwrap();
+    fs::write(dir.join("a"), "keep").unwrap();
+    fs::write(dir.join("a (2)"), "move").unwrap();
+    let plan =
+        xfm_filesystem::DissolvePlan::prepare(&Windows, root, vec![dir.clone()], || false).unwrap();
+    let result = execute(
+        &p,
+        Operation::Dissolve(plan.with_skip(true)),
+        &TaskControl::default(),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(result.skipped, 1);
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"keep");
+    assert_eq!(fs::read(root.join("a (2)")).unwrap(), b"move");
+}
+#[test]
+fn dissolve_mid_batch_conflict_keeps_an_undo_receipt() {
+    let mut mock = Probe::new();
+    mock.on_publish = Some(|path| {
+        if path.file_name().is_some_and(|n| n == "a") {
+            fs::write(path.with_file_name("b"), "external")?;
+        }
+        Ok(())
+    });
+    let parent = mock._tmp.path().join("output");
+    let dir = parent.join("source");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a"), "first").unwrap();
+    fs::write(dir.join("b"), "second").unwrap();
+    let plan =
+        xfm_filesystem::DissolvePlan::prepare(&Windows, &parent, vec![dir.clone()], || false)
+            .unwrap();
+    let task = TaskControl::default();
+    assert!(execute(&mock, Operation::Dissolve(plan), &task, |_| unreachable!()).is_err());
+    let undo = task.take_undo();
+    assert_eq!(undo.items.len(), 1);
+    assert_eq!(fs::read(dir.join("b")).unwrap(), b"second");
+    assert_eq!(fs::read(parent.join("b")).unwrap(), b"external");
+    assert!(mock.recycled.lock().unwrap().is_empty());
+    Undo::replay(&mock, &undo.items, &task).unwrap();
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"first");
+}
+#[test]
+fn dissolve_can_resume_undo_after_restoring_the_empty_folder() {
+    let mut mock = Probe::new();
+    let dir = mock._tmp.path().join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("data"), "first").unwrap();
+    let plan = xfm_filesystem::DissolvePlan::prepare(
+        &Windows,
+        mock._tmp.path(),
+        vec![dir.clone()],
+        || false,
+    )
+    .unwrap();
+    let task = TaskControl::default();
+    execute(&mock, Operation::Dissolve(plan), &task, |_| unreachable!()).unwrap();
+    let mut pending = task.take_undo().items;
+    let stop = Arc::new(TaskControl::default());
+    mock.cancel_restore = Some(stop.clone());
+    assert!(Undo::replay_pending(&mock, &mut pending, &stop).is_err());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(stop.take_undo().items.len(), 1);
+    assert!(dir.is_dir() && !dir.join("data").exists());
+    Undo::replay_pending(&mock, &mut pending, &task).unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(fs::read(dir.join("data")).unwrap(), b"first");
 }

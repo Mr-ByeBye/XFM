@@ -1,6 +1,6 @@
 use super::*;
 mod view;
-use crate::{marks::tags::marker, operations::dialog_drag::DialogDrag, theme};
+use crate::{marks::tags::marker, theme};
 use gpui::{App, Div, Entity, Render, Subscription, WeakEntity, div, px};
 use gpui_component::{
     Selectable, Sizable, WindowExt,
@@ -170,6 +170,19 @@ impl Workspace {
         self.start_search(id, w, cx);
         cx.notify();
     }
+    fn advanced_target(&self) -> SearchTarget {
+        let target = self.search_target();
+        let tab = self.pane(target).tab();
+        let active = self.pane(self.active).tab();
+        SearchTarget {
+            pane: self.active,
+            active: active.id,
+            directory: active.path().to_owned(),
+            search: target,
+            tab: tab.id,
+            root: tab.path().to_owned(),
+        }
+    }
     pub(crate) fn advanced_search(&self, w: &mut Window, cx: &mut Context<Self>) {
         if w.has_active_dialog(cx) || self.privacy.active() {
             return;
@@ -191,61 +204,71 @@ impl Workspace {
         if self.desktop.quick_tools.disable_tags {
             criteria.tags.clear();
         }
+        let target = self.advanced_target();
         let labels = SCOPES.map(|s| s.label(false, false));
         let owner = cx.weak_entity();
-        let view = cx.new(|cx| {
-            let mut watch = Vec::new();
-            let fields = values(&criteria)
-                .into_iter()
-                .zip([
-                    tr("输入部分或完整名称"),
-                    tr("扩展名, 如 pdf, docx"),
-                    tr("输入要查找的文本"),
-                    tr("不限"),
-                    tr("上限"),
-                    "YYYY-MM-DD",
-                    "YYYY-MM-DD",
-                ])
-                .map(|(value, hint)| {
-                    let input = cx.new(|cx| {
-                        InputState::new(w, cx)
-                            .default_value(value)
-                            .placeholder(hint)
-                    });
-                    watch.push(cx.subscribe_in(
-                        &input,
-                        w,
-                        |this: &mut Form, _, ev: &InputEvent, w, cx| match ev {
-                            InputEvent::PressEnter { secondary: false } => {
-                                this.submit(false, w, cx)
-                            }
-                            InputEvent::Change => {
-                                this.error = None;
-                                cx.notify();
-                            }
-                            _ => {}
-                        },
-                    ));
-                    input
-                })
-                .collect();
-            Form {
-                owner,
-                fields,
-                _watch: watch,
-                c: criteria,
-                labels,
-                error: None,
-                show_saved: false,
-            }
-        });
-        let focus = view.read(cx).fields[0].clone();
-        let drag = DialogDrag::named("advanced-search", true, cx);
-        w.open_dialog(cx, move |d, w, _| {
-            drag.standard(d, w, tr("高级搜索"), 560., 524.)
-                .child(view.clone())
-        });
-        focus.update(cx, |s, cx| s.focus(w, cx));
+        let parent = w.window_handle();
+        crate::tool_window::open(
+            "advanced-search",
+            "高级搜索",
+            [600., 415.],
+            [525., 360.],
+            w,
+            cx,
+            move |w, cx| {
+                let view = cx.new(|cx| {
+                    let mut watch = Vec::new();
+                    let fields = values(&criteria)
+                        .into_iter()
+                        .zip([
+                            tr("输入部分或完整名称"),
+                            tr("扩展名, 如 pdf, docx"),
+                            tr("输入要查找的文本"),
+                            tr("不限"),
+                            tr("上限"),
+                            "YYYY-MM-DD",
+                            "YYYY-MM-DD",
+                        ])
+                        .map(|(value, hint)| {
+                            let input = cx.new(|cx| {
+                                InputState::new(w, cx)
+                                    .default_value(value)
+                                    .placeholder(hint)
+                            });
+                            watch.push(cx.subscribe_in(
+                                &input,
+                                w,
+                                |this: &mut Form, _, ev: &InputEvent, w, cx| match ev {
+                                    InputEvent::PressEnter { secondary: false } => {
+                                        this.submit(false, w, cx)
+                                    }
+                                    InputEvent::Change => {
+                                        this.error = None;
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                },
+                            ));
+                            input
+                        })
+                        .collect();
+                    Form {
+                        target,
+                        parent,
+                        owner,
+                        fields,
+                        _watch: watch,
+                        c: criteria,
+                        labels,
+                        error: None,
+                        show_saved: false,
+                    }
+                });
+                let focus = view.read(cx).fields[0].clone();
+                focus.update(cx, |s, cx| s.focus(w, cx));
+                view
+            },
+        );
     }
 }
 fn values(c: &Criteria) -> [String; 7] {
@@ -259,7 +282,18 @@ fn values(c: &Criteria) -> [String; 7] {
         c.to.clone(),
     ]
 }
+#[derive(PartialEq, Eq)]
+struct SearchTarget {
+    pane: PaneId,
+    active: usize,
+    directory: std::path::PathBuf,
+    search: PaneId,
+    tab: usize,
+    root: std::path::PathBuf,
+}
 struct Form {
+    target: SearchTarget,
+    parent: gpui::AnyWindowHandle,
     owner: WeakEntity<Workspace>,
     fields: Vec<Entity<InputState>>,
     c: Criteria,
@@ -312,20 +346,40 @@ impl Form {
             }
         };
         if save {
-            let _ = self.owner.update(cx, |main, cx| {
-                let saved = &mut main.desktop.quick_tools.searches;
-                saved.retain(|(_, c)| c != &criteria);
-                saved.insert(0, (query, criteria));
-                main.remember(w);
-                cx.notify();
+            let _ = self.parent.update(cx, |_, w, cx| {
+                let _ = self.owner.update(cx, |main, cx| {
+                    let saved = &mut main.desktop.quick_tools.searches;
+                    saved.retain(|(_, c)| c != &criteria);
+                    saved.insert(0, (query, criteria));
+                    main.remember(w);
+                    cx.notify();
+                });
             });
             self.show_saved = true;
             cx.notify();
         } else {
-            w.close_dialog(cx);
-            let owner = self.owner.clone();
-            w.defer(cx, move |w, cx| {
-                let _ = owner.update(cx, |main, cx| main.run_criteria(criteria, query, w, cx));
+            let Some(owner) = self.owner.upgrade() else {
+                return;
+            };
+            let main = owner.read(cx);
+            if self.target != main.advanced_target()
+                || main.pane(main.active).tab().navigation.pending().is_some()
+            {
+                self.error = Some(tr("搜索位置已改变, 请返回原目录或重新打开高级搜索"));
+                cx.notify();
+                return;
+            }
+            let _ = self.parent.update(cx, |_, parent, cx| {
+                if parent.has_active_dialog(cx) {
+                    return;
+                }
+                let _ = self.owner.update(cx, |main, cx| {
+                    if !main.privacy.active() {
+                        w.remove_window();
+                        parent.activate_window();
+                        main.run_criteria(criteria, query, parent, cx);
+                    }
+                });
             });
         }
     }

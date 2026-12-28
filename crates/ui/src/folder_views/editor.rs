@@ -14,7 +14,9 @@ use gpui_component::{
 use xfm_core::FolderViews;
 mod columns;
 mod filters;
+mod git;
 mod grouping;
+mod headers;
 mod modes;
 fn section(p: theme::Palette, title: &'static str) -> Div {
     div()
@@ -43,6 +45,7 @@ fn hint(p: theme::Palette, s: &'static str) -> Div {
         .child(tr(s))
 }
 mod pages;
+mod schemes;
 mod scope;
 mod target;
 
@@ -60,6 +63,8 @@ impl Form {
         let rule = Self::initial(ws, id);
         let prefs = ws.desktop.view.folders.clone();
         let tags = !ws.desktop.quick_tools.disable_tags;
+        let git = (ws.desktop.git_executable.clone(), ws.desktop.git_enabled());
+        let platform = ws.browser.platform.clone();
         cx.new(|cx| {
             let mut watch = Vec::new();
             let width = rule
@@ -71,13 +76,14 @@ impl Form {
                 .map(|n| n.to_string())
                 .unwrap_or_default();
             let fields = [
-                ("", "搜索列"),
+                ("", "搜索所有分类"),
                 (&rule.options.include, "显示筛选"),
                 (&rule.options.exclude, "隐藏筛选"),
-                ("", "模板名称"),
+                ("", "方案名称"),
                 (width.as_str(), "自动宽度"),
                 (&rule.options.include_dirs, "显示筛选"),
                 (rule.options.exclude_dirs(), "隐藏筛选"),
+                ("", "组合名称"),
             ]
             .map(|(v, h)| {
                 let index = watch.len();
@@ -98,6 +104,7 @@ impl Form {
                                 f.scroll[0].set_offset(Default::default());
                             }
                             if index == 4
+                                && f.page != 6
                                 && let Some(c) =
                                     f.rule.view.columns.iter_mut().find(|c| c.key == f.chosen)
                             {
@@ -120,6 +127,7 @@ impl Form {
                 input
             });
             Form {
+                git: git::Setup::new(git.0, git.1, platform, cx),
                 owner,
                 owner_window,
                 baseline: rule.clone(),
@@ -133,10 +141,10 @@ impl Form {
                 page,
                 scroll: Default::default(),
                 group: 0,
+                remove_header: false,
                 chosen: Name,
                 fields,
                 _watch: watch,
-                full: false,
                 remove: None,
                 error: None,
             }
@@ -144,6 +152,7 @@ impl Form {
     }
 }
 pub(crate) struct Form {
+    git: git::Setup,
     owner_window: AnyWindowHandle,
     owner: WeakEntity<Workspace>,
     baseline: FolderRule,
@@ -155,12 +164,12 @@ pub(crate) struct Form {
     prefs: FolderViews,
     tags: bool,
     page: usize,
-    scroll: [gpui::ScrollHandle; 3],
+    scroll: [gpui::ScrollHandle; 4],
     group: usize,
+    remove_header: bool,
     chosen: SortKey,
-    fields: [Entity<InputState>; 7],
+    fields: [Entity<InputState>; 8],
     _watch: Vec<Subscription>,
-    full: bool,
     remove: Option<(bool, usize)>,
     error: Option<&'static str>,
 }
@@ -174,6 +183,13 @@ fn btn(id: impl Into<gpui::ElementId>, label: impl Into<gpui::SharedString>) -> 
     Button::new(id).small().label(label)
 }
 impl Form {
+    fn management_changed(&self) -> bool {
+        if self.git.path != self.git.original {
+            return true;
+        }
+        !target::same_preferences(&self.prefs, &self.original)
+    }
+
     fn value(&self, i: usize, cx: &App) -> String {
         self.fields[i].read(cx).value().to_string()
     }
@@ -226,8 +242,8 @@ impl Form {
         self.set(5, r.options.include_dirs.clone(), w, cx);
         self.set(6, r.options.exclude_dirs().to_owned(), w, cx);
         self.rule = r;
-        self.choose(Name, w, cx);
         self.page = 0;
+        self.reset_picker(w, cx);
     }
     fn menu(
         &self,
@@ -263,7 +279,9 @@ impl Render for Form {
         let p = ws.palette;
         let target = self.target_bar(ws, p, cx);
         if self.rule.view.path.as_os_str().is_empty() {
-            return div().size_full().child(target).child(
+            let empty = div().size_full().child(target);
+            let empty = empty.child(self.git_row(p, cx));
+            return empty.child(
                 div()
                     .p_3()
                     .text_color(p.muted)
@@ -276,9 +294,17 @@ impl Render for Form {
             .border_b_1()
             .border_color(p.border)
             .px_3();
-        for (i, title) in ["显示列", "排序", "分组", "视图", "筛选", "应用范围"]
-            .iter()
-            .enumerate()
+        for (i, title) in [
+            "显示列",
+            "排序",
+            "分组",
+            "视图",
+            "筛选",
+            "方案与规则",
+            "表头菜单",
+        ]
+        .iter()
+        .enumerate()
         {
             tabs = tabs.child(
                 div()
@@ -298,8 +324,17 @@ impl Render for Form {
                     })
                     .hover(move |s| s.bg(p.hover))
                     .child(tr(title))
-                    .on_click(cx.listener(move |f, _, _, cx| {
+                    .on_click(cx.listener(move |f, _, w, cx| {
+                        if f.page == i {
+                            return;
+                        }
+                        let switch_editor = i == 6 || f.page == 6;
                         f.page = i;
+                        if switch_editor {
+                            f.reset_picker(w, cx);
+                        }
+                        f.remove = None;
+                        f.remove_header = false;
                         f.scroll[2].set_offset(Default::default());
                         if f.error != Some(tr("请输入有效宽度")) {
                             f.error = None
@@ -308,112 +343,18 @@ impl Render for Form {
                     })),
             )
         }
-        let mut presets = PRESETS
-            .iter()
-            .map(|(label, _)| tr(label).to_owned())
-            .collect::<Vec<_>>();
-        presets.extend(self.prefs.templates.iter().map(|t| t.label.clone()));
-        let top = row()
-            .px_3()
-            .pt_2()
-            .flex_wrap()
-            .child(self.menu(
-                "presets",
-                tr("选择预设").into(),
-                presets,
-                |f, i, w, cx| {
-                    let mut r = f.draft(cx);
-                    if i < PRESETS.len() {
-                        preset(&mut r, i, f.full)
-                    } else if let Some(t) = f.prefs.templates.get(i - PRESETS.len()) {
-                        if f.full {
-                            r = t.clone()
-                        } else {
-                            r.view.columns = t.view.columns.clone();
-                            r.options.align = t.options.align.clone();
-                            r.options.tag_column = t.options.tag_column;
-                            r.label = t.label.clone()
-                        }
-                    }
-                    f.load(r, w, cx)
-                },
-                cx,
-            ))
-            .child(
-                Checkbox::new("full")
-                    .checked(self.full)
-                    .label(tr("应用完整视图"))
-                    .on_click(cx.listener(|f, v: &bool, _, cx| {
-                        f.full = *v;
-                        cx.notify()
-                    })),
-            )
-            .child(div().flex_1())
-            .when(!self.saving_template, |d| {
-                d.child(
-                    btn("save-as", tr("另存为模板"))
-                        .ghost()
-                        .on_click(cx.listener(|f, _, w, cx| {
-                            f.saving_template = true;
-                            f.fields[3].update(cx, |s, cx| s.focus(w, cx));
-                            cx.notify()
-                        })),
-                )
-            })
-            .when(self.saving_template, |d| {
-                d.child(div().w(px(138.)).child(Input::new(&self.fields[3]).small()))
-                    .child(
-                        btn("template", tr("保存"))
-                            .disabled(self.value(3, cx).trim().is_empty())
-                            .on_click(cx.listener(|f, _, w, cx| {
-                                let mut t = f.draft(cx);
-                                if !f.validate_filters(&t, w, cx) {
-                                    return;
-                                }
-                                t.label = f.value(3, cx).trim().to_owned();
-                                if f.prefs.templates.iter().any(|p| p.label == t.label) {
-                                    f.error = Some(tr("模板名称已存在"));
-                                    cx.notify();
-                                    return;
-                                }
-                                t.options.manual.clear();
-                                t.view.extra.manual = false;
-                                t.scope = ViewScope::Here;
-                                t.view.path.clear();
-                                f.prefs.templates.push(t);
-                                f.set(3, String::new(), w, cx);
-                                f.saving_template = false;
-                                f.page = 5;
-                                f.error = None;
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        btn("dismiss-save", tr("取消"))
-                            .ghost()
-                            .on_click(cx.listener(|f, _, w, cx| {
-                                f.saving_template = false;
-                                f.set(3, String::new(), w, cx);
-                                cx.notify()
-                            })),
-                    )
-            });
         let body = match self.page {
             0 => self.columns(p, cx),
+            6 => self.menu_page(p, cx),
             1 => self.sort_page(p, cx),
             2 => self.group_page(ws, p, cx),
             3 => self.mode_page(p, cx),
             4 => self.filters(p, cx),
             _ => self.rules(p, cx),
         };
-        let scope = match self.rule.scope {
-            ViewScope::Here => tr("仅当前目录"),
-            ViewScope::Tree => tr("包含子目录"),
-            ViewScope::Global => tr("全局默认"),
-            ViewScope::Category(n) => PRESETS.get(n).map_or("-", |p| tr(p.0)),
-        };
-        let management_changed = !target::same_preferences(&self.prefs, &self.original);
-        let management_only = management_changed && self.draft(cx) == self.baseline;
+        let management_changed = self.management_changed();
+        let management_only =
+            (management_changed || self.page == 6) && self.draft(cx) == self.baseline;
         let footer = if let Some(path) = &self.pending {
             self.confirm_switch(path, p, cx)
         } else {
@@ -424,18 +365,7 @@ impl Render for Form {
                 .bg(p.sidebar)
                 .border_t_1()
                 .border_color(p.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(p.muted)
-                        .child(format!(
-                            "{}   /   {}",
-                            scope,
-                            Display::restored(&self.rule.view).item().1
-                        )),
-                )
+                .child(self.scope_footer(ws, p, cx))
                 .when_some(self.error, |d, s| {
                     d.child(
                         div()
@@ -472,6 +402,7 @@ impl Render for Form {
                         }),
                     )
                     .primary()
+                    .disabled(self.saving_template || (management_only && !management_changed))
                     .on_click(cx.listener(|f, _, w, cx| f.submit(true, w, cx))),
                 )
         };
@@ -482,8 +413,10 @@ impl Render for Form {
             .text_size(theme::SMALL_TEXT)
             .child(target)
             .child(tabs)
-            .when(self.page == 0 || self.saving_template, |d| d.child(top))
-            .child(if self.page == 0 {
+            .when(self.page == 0 || self.saving_template, |d| {
+                d.child(self.scheme_bar(p, cx))
+            })
+            .child(if matches!(self.page, 0 | 6) {
                 body
             } else {
                 div()

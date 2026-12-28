@@ -46,6 +46,9 @@ impl Form {
         {
             let mut keys = vec![Name, Size, Kind, Modified, Created, Accessed, Extension];
             for c in &v.columns {
+                if c.key == GitStatus && !self.git.enabled {
+                    continue;
+                }
                 if c.key != Tags && !keys.contains(&c.key) {
                     keys.push(c.key)
                 }
@@ -63,7 +66,12 @@ impl Form {
                 .child(
                     btn(
                         ("sort-key", i),
-                        current.map_or(tr("无"), |c| column_label(c.0)),
+                        current.map_or(tr("无"), |c| {
+                            if c.0 == GitStatus && !self.git.enabled {
+                                return tr("Git 状态 (已关闭)");
+                            }
+                            column_label(c.0)
+                        }),
                     )
                     .min_w(px(128.))
                     .outline()

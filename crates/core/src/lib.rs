@@ -17,6 +17,16 @@ pub use sorting::*;
 mod fields;
 pub use fields::*;
 
+/// 只读 OOXML 预览复用同族解析器, 扩展名已经由调用处转成小写
+pub fn office_family(ext: &str) -> Option<&'static str> {
+    match ext {
+        "docx" | "dotx" | "docm" | "dotm" => Some("docx"),
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => Some("pptx"),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => Some("xlsx"),
+        _ => None,
+    }
+}
+
 /// 文件列表和归档清单采用相同的二进制单位
 pub fn format_size(bytes: u64) -> String {
     let mut text = String::new();

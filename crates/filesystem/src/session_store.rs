@@ -13,6 +13,7 @@ pub mod profile;
 mod window_slots;
 pub use window_slots::WindowSlot;
 
+pub mod snapshots;
 const PRIMARY: &str = "session.json";
 const BACKUP: &str = "session.previous.json";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -95,6 +96,12 @@ impl SessionStore {
                 compatible = false;
                 restored.session = backup(root);
                 restored.warning = Some(xfm_core::tr("无法读取会话配置, 本次仅加载"));
+            }
+        }
+        if compatible && write_lock.is_some() && restored.warning.is_none() {
+            restored.warning = snapshots::exit_warning(root);
+            if restored.warning.is_some() && snapshots::save_exit_status(root, "seen").is_err() {
+                eprintln!("XFM: cannot acknowledge exit backup warning");
             }
         }
         if write_lock.is_none() {

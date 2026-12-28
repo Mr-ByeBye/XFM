@@ -4,11 +4,13 @@ mod zip;
 pub(crate) use zip::Leave as ZipLeave;
 
 mod clip;
+mod compare;
 mod copy_menu;
 #[cfg(windows)]
 mod device;
 mod document;
 mod gallery;
+mod inspect;
 mod loading;
 mod media;
 mod network;
@@ -295,17 +297,11 @@ impl Workspace {
         if self.privacy.active()
             || !self.desktop.quick_preview
             || window.has_active_dialog(cx)
-            || self
-                .file_drag
-                .as_ref()
-                .is_some_and(|drag| drag.blocks_preview())
             || !self.operations.can_drag()
         {
             return;
         }
-        // 鼠标按下只建立拖动候选. 在达到拖动阈值前, 空格仍应响应已选中的项目.
-        if let Some(drag) = &mut self.file_drag {
-            drag.preview_on_click = Some(alternate);
+        if self.queue_click_preview(alternate) {
             return;
         }
         let pane_mode = self.desktop.preview.prefer_pane != alternate;
@@ -367,6 +363,27 @@ impl Workspace {
             return;
         }
         let selection = tab.visible_selection();
+        if !alternate
+            && selection.len() == 2
+            && let Some(list) = tab.preview_listing()
+        {
+            let selected = {
+                let mut rows = selection.paths().filter_map(|p| list.row_for(p));
+                (rows.next(), rows.next())
+            };
+            if let (Some(a), Some(b)) = selected
+                && let (Some(left), Some(right)) = (list.entry(a.min(b)), list.entry(a.max(b)))
+                && compare::eligible(left, right)
+            {
+                self.compare_selected(
+                    [left.clone(), right.clone()],
+                    Origin::List(pane, tab.id),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
         if close_pane(!selection.is_empty()) {
             self.toggle_preview_pane(window, cx);
             return;
@@ -688,6 +705,7 @@ pub(crate) struct Preview {
     draft: Option<Arc<RenderImage>>,
     source: Option<(u32, u32)>,
     reason: &'static str,
+    inspector: Option<inspect::Inspector>,
     text_offer: Option<xfm_platform::FileStamp>,
     zoom: Option<f32>,
     offset: Point<Pixels>,
@@ -704,9 +722,11 @@ pub(crate) struct Preview {
     resume: Bookmark,
     edge: u32,
     serial: u64,
-    numbers: (bool, bool),
+    numbers: LineNumbers,
     _window_observers: Option<(Subscription, Subscription)>,
     pane: Option<pane::Embedded>,
+    comparing: bool,
+    compare_gesture: std::cell::Cell<bool>,
 }
 
 impl Preview {
@@ -732,14 +752,24 @@ impl Preview {
         origin: Origin,
         entry: Entry,
         platform: Arc<dyn xfm_platform::Platform>,
-        numbers: (bool, bool),
+        numbers: LineNumbers,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|this, cx| {
+            if let Some(reader) = &mut this.reader {
+                for frame in reader.take_frames() {
+                    cx.drop_image(frame, None);
+                }
+            }
+        })
+        .detach();
         Preview {
             platform: platform.clone(),
             numbers,
             _window_observers: None,
             pane: None,
+            comparing: false,
+            compare_gesture: Default::default(),
             owner,
             parent,
             origin,
@@ -780,6 +810,7 @@ impl Preview {
             draft: None,
             source: None,
             reason: xfm_core::tr("正在加载"),
+            inspector: None,
             text_offer: None,
             zoom: None,
             offset: Point::default(),
@@ -982,6 +1013,7 @@ impl Preview {
             self.media_info.reset();
         }
         self.network.offer = false;
+        self.inspector = None;
         self.text_offer = None;
         self.network.held = false;
         self.task = None;
@@ -999,6 +1031,11 @@ impl Preview {
         self.notice = None;
         self.clear(window);
         self.source = None;
+        if let Some(reader) = &mut self.reader {
+            for frame in reader.take_frames() {
+                let _ = window.drop_image(frame);
+            }
+        }
         self.reader = None;
         self.table = None;
         self.zip_editor = None;
@@ -1008,7 +1045,39 @@ impl Preview {
         self.offset = Point::default();
         self.grab = None;
     }
+    fn hex_button(p: theme::Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("preview-hex")
+            .cursor_pointer()
+            .rounded(theme::RADIUS)
+            .px(px(5.))
+            .py(px(3.))
+            .text_size(px(12.))
+            .text_color(p.muted)
+            .hover(move |d| d.bg(p.hover).text_color(p.accent))
+            .child("HEX")
+            .tooltip(|w, cx| {
+                gpui_component::tooltip::Tooltip::new(xfm_core::tr("十六进制预览 (Alt+H)"))
+                    .build(w, cx)
+            })
+            .on_click(cx.listener(|v, _, w, cx| v.inspector_start(None, w, cx)))
+    }
+    fn dock_button(p: theme::Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("preview-dock")
+            .flex_none()
+            .cursor_pointer()
+            .rounded(theme::RADIUS)
+            .hover(move |d| d.bg(p.hover))
+            .p(px(5.))
+            .tooltip(|win, cx| {
+                gpui_component::tooltip::Tooltip::new(xfm_core::tr("停靠到预览窗格")).build(win, cx)
+            })
+            .child(icon("sidebar-right").size(px(16.)))
+            .on_click(cx.listener(|this, _, win, cx| this.dock(win, cx)))
+    }
     fn load(&mut self, high: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let trial = self.font_trial(cx);
         if !high {
             if self.album_single() {
                 self.reset_content(window);
@@ -1024,6 +1093,20 @@ impl Preview {
         }
         #[cfg(windows)]
         if self.device.source.is_some() && self.begin_device(high, window, cx) {
+            return;
+        }
+        if !high && self.inspectable() && xfm_preview::font::supports(&self.displayed_entry().path)
+        {
+            if self.pane.is_none() && !self.album_loaded() {
+                self.prepare_gallery(window, cx);
+            }
+            let trial = self
+                .resume
+                .font_trial
+                .take()
+                .or(trial)
+                .unwrap_or_else(|| (String::new(), if self.pane.is_some() { 3 } else { 5 }));
+            self.inspector_start(Some(trial), window, cx);
             return;
         }
         self.load_provider(high, window, cx);
@@ -1371,9 +1454,10 @@ impl Preview {
                             }
                             std::time::Duration::ZERO
                         }
-                        Output::Document(doc) => {
+                        Output::Document(doc, cover) => {
                             let mut reader = document::Reader::new(doc);
                             reader.restore(this.resume.text);
+                            reader.prepare_pictures(this.platform.clone(), cover, cx);
                             this.reader = Some(reader);
                             this.locate_hit(cx);
                             this.reason = "";
@@ -1404,6 +1488,18 @@ impl Preview {
                             this.network.remote = true;
                             this.network.offer = true;
                             this.reason = reason;
+                            std::time::Duration::ZERO
+                        }
+                        Output::Binary(stamp) => {
+                            this.reason = xfm_core::tr("文件信息");
+                            let view = cx.weak_entity();
+                            win.on_next_frame(move |w, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    if v.serial == serial {
+                                        v.begin_inspector(None, Some(stamp), w, cx);
+                                    }
+                                });
+                            });
                             std::time::Duration::ZERO
                         }
                         Output::TextOffer(stamp) => {
@@ -1486,6 +1582,7 @@ impl Preview {
         }
         self.network.held = false;
         self.zoom = scale.map(|s| s.clamp(0.005, 32.));
+        self.compare_gesture.set(self.comparing);
         self.offset = Point::default();
         self.upgrade_if_needed(window, cx);
         cx.notify();
@@ -1506,6 +1603,15 @@ impl Preview {
         }
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "h"
+            && event.keystroke.modifiers.alt
+            && self.inspectable()
+            && !event.is_held
+        {
+            self.inspector_start(None, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.zip_key(event, window, cx) {
             return;
         }
@@ -1600,9 +1706,20 @@ fn preview_title(entry: &Entry) -> String {
     )
 }
 
-fn line_numbers(owner: &Workspace) -> (bool, bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LineNumbers {
+    document: bool,
+    code: bool,
+    hex: bool,
+}
+
+fn line_numbers(owner: &Workspace) -> LineNumbers {
     let opts = &owner.desktop.view;
-    (opts.document_line_numbers, opts.code_line_numbers)
+    LineNumbers {
+        document: opts.document_line_numbers,
+        code: opts.code_line_numbers,
+        hex: opts.hex_line_numbers,
+    }
 }
 
 impl Render for Preview {
@@ -1614,6 +1731,9 @@ impl Render for Preview {
         }
         if self.zip_hidden {
             return div().size_full().bg(p.canvas).into_any_element();
+        }
+        if self.inspector.is_some() {
+            return self.inspector_view(p, window, cx).into_any_element();
         }
         let mut stage = div()
             .relative()
@@ -1994,6 +2114,13 @@ impl Render for Preview {
                     .child(info)
                     .into_any_element()
             })
+            .when(
+                self.inspectable()
+                    && self.media.is_none()
+                    && self.table.is_none()
+                    && self.pdf.is_none(),
+                |d| d.child(Self::hex_button(p, cx)),
+            )
             .children(
                 labels
                     .into_iter()
@@ -2049,23 +2176,7 @@ impl Render for Preview {
 
         let bar = bar.children(self.photo_button(p, cx));
         let bar = bar.when(media_info, |b| b.child(self.media_info_button(p, cx)));
-        let bar = bar.when(!embedded, |d| {
-            d.child(
-                div()
-                    .id("preview-dock")
-                    .flex_none()
-                    .cursor_pointer()
-                    .rounded(theme::RADIUS)
-                    .hover(move |d| d.bg(p.hover))
-                    .p(px(5.))
-                    .tooltip(|win, cx| {
-                        gpui_component::tooltip::Tooltip::new(xfm_core::tr("停靠到预览窗格"))
-                            .build(win, cx)
-                    })
-                    .child(icon("sidebar-right").size(px(16.)))
-                    .on_click(cx.listener(|this, _, win, cx| this.dock(win, cx))),
-            )
-        });
+        let bar = bar.when(!embedded, |d| d.child(Self::dock_button(p, cx)));
         div()
             .relative()
             .size_full()

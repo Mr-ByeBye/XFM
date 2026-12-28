@@ -63,7 +63,40 @@ impl CommandSearch {
         }
     }
 }
+#[derive(Clone)]
+struct Target {
+    pane: crate::window::PaneId,
+    tab: usize,
+    path: std::path::PathBuf,
+    selection: std::sync::Arc<std::collections::HashSet<std::path::PathBuf>>,
+    tree: bool,
+}
+impl Target {
+    fn capture(ws: &Workspace) -> Self {
+        let pane = ws.file_target();
+        let tab = ws.pane(pane).tab();
+        Self {
+            pane,
+            tab: tab.id,
+            path: tab.path().to_owned(),
+            selection: tab.selection.snapshot(),
+            tree: tab.tree_active(),
+        }
+    }
+    fn current(&self, ws: &Workspace) -> bool {
+        let tab = ws.pane(self.pane).tab();
+        ws.file_target() == self.pane
+            && tab.id == self.tab
+            && tab.path() == self.path
+            && tab.tree_active() == self.tree
+            && tab.navigation.pending().is_none()
+            && self.selection == tab.selection.snapshot()
+    }
+}
+
 struct Panel {
+    target: Target,
+    parent: gpui::AnyWindowHandle,
     owner: WeakEntity<Workspace>,
     field: Entity<InputState>,
     choices: Vec<Choice>,
@@ -116,31 +149,41 @@ impl Workspace {
                 .unwrap_or(usize::MAX)
         });
         let owner = cx.weak_entity();
-        let focus = self.pane(self.file_target()).list_focus.clone();
-        let field =
-            cx.new(|cx| InputState::new(w, cx).placeholder(xfm_core::tr("搜索命令或快捷键")));
-        let panel = cx.new(|cx| {
-            let watch = cx.subscribe(&field, |this: &mut Panel, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Change) {
-                    this.cursor = 0;
-                    cx.notify()
-                }
-            });
-            Panel {
-                owner,
-                field: field.clone(),
-                choices,
-                cursor: 0,
-                focus,
-                _watch: watch,
-            }
-        });
-        let drag = crate::operations::dialog_drag::DialogDrag::named("palette", true, cx);
-        w.open_dialog(cx, move |d, win, _| {
-            drag.standard(d, win, xfm_core::tr("命令面板"), 490., 455.)
-                .child(panel.clone())
-        });
-        field.update(cx, |i, cx| i.focus(w, cx));
+        let target = Target::capture(self);
+        let focus = self.pane(target.pane).list_focus.clone();
+        let parent = w.window_handle();
+        crate::tool_window::open(
+            "palette",
+            "命令面板",
+            [520., 426.],
+            [440., 300.],
+            w,
+            cx,
+            move |w, cx| {
+                let field = cx
+                    .new(|cx| InputState::new(w, cx).placeholder(xfm_core::tr("搜索命令或快捷键")));
+                let panel = cx.new(|cx| {
+                    let watch = cx.subscribe(&field, |this: &mut Panel, _, e: &InputEvent, cx| {
+                        if matches!(e, InputEvent::Change) {
+                            this.cursor = 0;
+                            cx.notify()
+                        }
+                    });
+                    Panel {
+                        target,
+                        parent,
+                        owner,
+                        field: field.clone(),
+                        choices,
+                        cursor: 0,
+                        focus,
+                        _watch: watch,
+                    }
+                });
+                field.update(cx, |i, cx| i.focus(w, cx));
+                panel
+            },
+        );
     }
 }
 impl Panel {
@@ -150,18 +193,43 @@ impl Panel {
         }
         let action = self.choices[index].action.boxed_clone();
         let id = self.choices[index].id.clone();
-        let _ = self.owner.update(cx, |main, _| {
-            let recent = &mut main.desktop.quick_tools.recent;
-            recent.retain(|v| v != &id);
-            recent.insert(0, id);
-            recent.truncate(8);
-            main.remember(w);
-        });
-        let focus = self.focus.clone();
-        w.close_dialog(cx);
-        w.defer(cx, move |w, cx| {
-            focus.focus(w);
-            w.dispatch_action(action, cx)
+        let _ = self.parent.update(cx, |_, parent, cx| {
+            if parent.has_active_dialog(cx) {
+                return;
+            }
+            let target = self.target.clone();
+            let owner = self.owner.clone();
+            let focus = self.focus.clone();
+            w.remove_window();
+            parent.activate_window();
+            parent.defer(cx, move |w, cx| {
+                // 独立面板打开期间主窗口仍可操作, 在派发前核对目标和命令可用性
+                if w.has_active_dialog(cx) {
+                    return;
+                }
+                let ready = owner.update(cx, |main, cx| {
+                    if main.privacy.active() {
+                        return false;
+                    }
+                    if !target.current(main) || !main.menu_state(action.as_ref()).0 {
+                        main.shell_menu_feedback(
+                            xfm_core::tr("目标目录或选择已改变, 请重新打开命令面板"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    let recent = &mut main.desktop.quick_tools.recent;
+                    recent.retain(|v| v != &id);
+                    recent.insert(0, id);
+                    recent.truncate(8);
+                    main.remember(w);
+                    true
+                });
+                if matches!(ready, Ok(true)) {
+                    focus.focus(w);
+                    w.dispatch_action(action, cx)
+                }
+            });
         });
     }
 }

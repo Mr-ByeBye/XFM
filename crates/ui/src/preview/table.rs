@@ -2,6 +2,7 @@
 mod controls;
 mod grid;
 mod input;
+mod search;
 
 use super::*;
 use grid::{Grid, View};
@@ -23,6 +24,7 @@ pub(super) struct Table {
     pos: Position,
     grid: Option<Grid>,
     loading: Option<Arc<()>>,
+    digit_width: f32,
     prompt: Option<input::Prompt>,
     codec: String,
     copying: Option<Task<()>>,
@@ -52,6 +54,7 @@ impl Table {
             pos,
             grid: None,
             loading: None,
+            digit_width: 7.,
             prompt: None,
             codec: String::new(),
             copying: None,
@@ -92,15 +95,19 @@ impl Table {
         self.grid = Some(Grid::new(sheet, view));
     }
 
-    fn switch(&mut self, index: usize, cx: &mut Context<Preview>) {
-        let Some(book) = self.book.clone().filter(|b| index < b.names().len()) else {
-            return;
-        };
+    fn leave_sheet(&mut self, index: usize) {
         if let Some(grid) = self.grid.take() {
             self.pos.views.insert(self.pos.index, grid.state);
         }
         self.copying = None;
         self.pos.index = index;
+    }
+
+    fn switch(&mut self, index: usize, cx: &mut Context<Preview>) {
+        let Some(book) = self.book.clone().filter(|b| index < b.names().len()) else {
+            return;
+        };
+        self.leave_sheet(index);
         self.prompt = None;
         let token = Arc::new(());
         let weak = Arc::downgrade(&token);
@@ -118,6 +125,7 @@ impl Table {
                     .reduce(f32::max)
             })
             .unwrap_or(7.);
+        self.digit_width = digit_width;
         // 只保留压缩包和共享样式. 不持有源文件句柄, 也不缓存每一页解压后的数据
         let task = cx.background_spawn(async move {
             let sheet = book.load_with_digit_width(index, digit_width, || weak.strong_count() == 0);

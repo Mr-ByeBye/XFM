@@ -21,13 +21,14 @@ use windows::{
     core::w,
 };
 mod supervisor;
-pub(crate) use supervisor::{incidents, request, reset_idle, warm_native};
+pub(crate) use supervisor::{incidents, request, reset_idle};
 
 const FLAG: &str = "--xfm-private-menu-host";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     parent: NonZeroIsize,
     pid: u32,
@@ -38,10 +39,7 @@ struct Request {
     extended: bool,
     custom: bool,
     priority: Option<xfm_platform::PinnedHandler>,
-    pins: Vec<String>,
     labels: Vec<String>,
-    #[serde(default)]
-    warm: bool,
     #[serde(default)]
     trace: bool,
 }
@@ -50,7 +48,6 @@ struct Request {
 enum Event {
     Stage(Stage),
     Tracking(NonZeroIsize),
-    Pins(Vec<xfm_platform::ShellRow>),
     Rows(u32, Vec<xfm_platform::ShellRow>),
     Invoke,
     PropertySheet(NonZeroIsize, Vec<String>),
@@ -187,11 +184,6 @@ impl Drop for Owner {
             let _ = DestroyWindow(self.window);
         }
     }
-}
-
-pub(super) fn pins(rows: Vec<xfm_platform::ShellRow>) -> Result<()> {
-    event(Event::Pins(rows))?;
-    Ok(())
 }
 
 // 只发送行信息, 在 STA 上等待本次菜单的选择或关闭消息.
@@ -357,7 +349,12 @@ fn run(request: Request) -> io::Result<bool> {
     let path = |s: &[u16]| PathBuf::from(OsString::from_wide(s));
     let directory = path(&request.directory);
     let paths = request.paths.iter().map(|s| path(s)).collect::<Vec<_>>();
-    if !directory.is_absolute() || paths.iter().any(|p| !p.is_absolute()) {
+    if !directory.is_absolute()
+        || paths.iter().any(|p| !p.is_absolute())
+        || request.directory.contains(&0)
+        || request.paths.iter().any(|p| p.contains(&0))
+        || (request.priority.is_some() && !request.custom)
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     // 每次重新创建菜单和拥有者, 不跨请求保留选区或菜单接口.
@@ -371,12 +368,10 @@ fn run(request: Request) -> io::Result<bool> {
         request.options,
         &request.labels,
         Query {
-            warm: request.warm,
             trace: request.trace,
             custom: request.custom,
             extended: request.extended,
             priority: request.priority,
-            pins: &request.pins,
         },
     );
     // 菜单对象先释放, 避免等待扩展自己持有的引用. 即使命令报错也不截断已启动的工作

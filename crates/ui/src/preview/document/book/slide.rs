@@ -1,9 +1,13 @@
 use super::*;
 use xfm_preview::document::Slide;
+mod drawing;
+mod text;
 
 impl Reader {
     pub(in crate::preview) fn toggle_slide_layout(&mut self) {
-        self.reading_slides = !self.reading_slides;
+        self.reading_slides = !(self.reading_slides || self.selected());
+        self.top.set(0);
+        self.restore.set(None);
         self.head = 0;
         self.tail = 0;
         self.scroll = ScrollHandle::new();
@@ -28,36 +32,87 @@ impl Reader {
             .flex_none()
             .overflow_hidden()
             .bg(gpui::rgb(page.background));
-        for item in &page.shapes {
+        // 滑片图片按 OOXML 源裁切比例绘制, 图片框和舞台分别裁剪溢出部分
+        let photo = |pic: gpui::Img, [l, t, r, b]: [f32; 4], w: f32, h: f32| {
+            let (sw, sh) = (w / (1. - l - r), h / (1. - t - b));
+            pic.absolute()
+                .left(px(-l * sw))
+                .top(px(-t * sh))
+                .w(px(sw))
+                .h(px(sh))
+                .object_fit(ObjectFit::Fill)
+        };
+        if let Some(i) = page.image {
+            stage = stage.child(photo(
+                self.picture(i, [false; 2], cx),
+                page.crop,
+                width,
+                height,
+            ));
+        }
+        let layout_index = book.layouts.partition_point(|(at, _)| *at < current.start);
+        let scale = 12700. * width / w;
+        for (index, item) in page.shapes.iter().enumerate() {
             let [x, y, sx, sy] = item.rect;
-            let size = (item.font_size * 12700. * width / w).clamp(5., 240.);
+            let (sw, sh) = (width * sx, height * sy);
+            let vector =
+                item.picture.is_none() && (!item.outline.is_empty() || item.rotation != 0.);
             let mut node = div()
                 .absolute()
                 .left(px(width * x))
                 .top(px(height * y))
-                .w(px(width * sx))
-                .h(px(height * sy))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when_some(item.background, |d, color| d.bg(gpui::rgb(color)))
-                .when(item.middle, |d| d.justify_center());
-            if let Some(pic) = item.picture.and_then(|idx| self.pictures.get(idx)) {
-                node = node.child(img(pic.clone()).size_full().object_fit(ObjectFit::Contain));
+                .w(px(sw))
+                .h(px(sh))
+                .when(!vector, |d| {
+                    d.overflow_hidden()
+                        .when_some(drawing::background(item), |d, bg| d.bg(bg))
+                        .when_some(item.border, |d, (color, weight)| {
+                            d.border(px((weight * scale).max(0.5)))
+                                .border_color(gpui::rgb(color))
+                        })
+                        .when(item.ellipse, |d| d.rounded_full())
+                        .when(item.rounded, |d| {
+                            let radius = px(sw.min(sh) * item.radius);
+                            if item.diagonal_corners {
+                                d.rounded_tl(radius).rounded_br(radius)
+                            } else {
+                                d.rounded(radius)
+                            }
+                        })
+                });
+            if let Some(i) = item.picture {
+                let mut crop = item.crop;
+                if item.flip[0] {
+                    crop.swap(0, 2);
+                }
+                if item.flip[1] {
+                    crop.swap(1, 3);
+                }
+                node = node.child(photo(self.picture(i, item.flip, cx), crop, sw, sh));
             }
-            if !item.text.is_empty() {
+            if vector || !item.text.is_empty() {
+                let doc = self.doc.clone();
                 node = node.child(
-                    div()
-                        .w_full()
-                        .px(px((width * 0.007).min(14.)))
-                        .text_size(px(size))
-                        .line_height(px(size * 1.18))
-                        .whitespace_normal()
-                        .text_color(gpui::rgb(item.color))
-                        .when(item.bold, |d| d.font_weight(FontWeight::BOLD))
-                        .when(item.align == Align::Center, |d| d.text_center())
-                        .when(item.align == Align::Right, |d| d.text_right())
-                        .child(item.text.clone()),
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            let Some(shape) = doc
+                                .book()
+                                .and_then(|b| b.layouts.get(layout_index))
+                                .and_then(|(_, page)| page.shapes.get(index))
+                            else {
+                                return;
+                            };
+                            if vector {
+                                drawing::path(shape, bounds, scale, window);
+                            }
+                            if !shape.text.is_empty() {
+                                text::paint(shape, bounds, scale, window, cx);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 );
             }
             stage = stage.child(node);
@@ -70,6 +125,14 @@ impl Reader {
             .and_then(|r| self.text().body.get(r.clone()));
         let reading = div()
             .id("slide-sheet")
+            // 点击画面后由预览接收查找和翻页键, 避免固定窗格将查询输入到主窗口筛选框
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, win, _| {
+                    win.prevent_default();
+                    v.focus.focus(win);
+                }),
+            )
             .size_full()
             .overflow_scroll()
             .track_scroll(&self.scroll)

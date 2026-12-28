@@ -483,7 +483,7 @@ impl Workspace {
     }
     pub fn close_filter(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = &mut self.panes[id.index()].tab_mut().analysis {
-            a.filter("");
+            a.filter("", cx);
             self.panes[id.index()].sync_filter(window, cx);
             self.pane(id).list_focus.focus(window);
             cx.notify();
@@ -534,7 +534,7 @@ impl Workspace {
     ) {
         let tab = self.panes[id.index()].tab_mut();
         if let Some(a) = &mut tab.analysis {
-            a.filter(value);
+            a.filter(value, cx);
             cx.notify();
             return;
         }

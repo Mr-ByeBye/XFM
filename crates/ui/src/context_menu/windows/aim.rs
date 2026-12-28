@@ -1,5 +1,12 @@
 use gpui::{Bounds, Pixels, Point, px};
 
+// 只看同一层内的跨行位移. 首次落点, 停留, 远离和越过目标均不预取
+pub(super) fn nearing(old: Option<(usize, usize)>, row: usize, target: usize) -> bool {
+    let Some((0, from)) = old else { return false };
+    (1..=8).contains(&row.abs_diff(target))
+        && ((from < row && row < target) || (from > row && row > target))
+}
+
 /// 用一小段实际位移判断方向, 避免高回报率鼠标在行边缘只有 1px 的采样差.
 #[derive(Default)]
 pub(super) struct Aim {
@@ -57,6 +64,27 @@ fn aiming_at(from: Point<Pixels>, to: Point<Pixels>, child: Bounds<Pixels>) -> b
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn prefetch_only_when_approaching_nearby_root_entry() {
+        assert!(nearing(Some((0, 4)), 5, 10));
+        assert!(nearing(Some((0, 15)), 12, 10));
+        for old in [
+            None,
+            Some((1, 4)),
+            Some((0, 6)),
+            Some((0, 5)),
+            Some((0, 12)),
+        ] {
+            assert!(!nearing(old, 5, 10));
+        }
+        assert!(nearing(Some((0, 1)), 4, 10));
+        assert!(nearing(Some((0, 1)), 2, 10));
+        assert!(!nearing(Some((0, 0)), 1, 10));
+        assert!(nearing(Some((0, 19)), 18, 10));
+        assert!(!nearing(Some((0, 20)), 19, 10));
+        assert!(!nearing(Some((0, 9)), 10, 10));
+    }
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))

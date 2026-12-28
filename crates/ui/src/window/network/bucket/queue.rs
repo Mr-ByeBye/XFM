@@ -105,6 +105,10 @@ impl Drop for Downloads {
     }
 }
 impl Workspace {
+    pub(crate) fn network_busy_for_restart(&self) -> bool {
+        let q = &self.browser.network.downloads;
+        q.checking || q.busy()
+    }
     pub(crate) fn confirm_bucket_exit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let q = &self.browser.network.downloads;
         if q.checking {

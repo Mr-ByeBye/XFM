@@ -6,17 +6,17 @@ use gpui::{
 };
 
 const PAD: f32 = 5.;
-const HEIGHT: f32 = 26.;
+const HEIGHT: f32 = 24.;
+const ICON_WIDTH: f32 = 16.;
+const ITEM_GAP: f32 = 8.;
 fn height(r: &Row) -> f32 {
     if r.line() { 9. } else { HEIGHT }
 }
-fn rect(
-    rows: &[Row],
-    at: Point<Pixels>,
-    w: &Window,
-    previous: Option<Bounds<Pixels>>,
-) -> Bounds<Pixels> {
-    let view = w.viewport_size();
+fn content_height(rows: &[Row]) -> Pixels {
+    px(rows.iter().map(height).sum::<f32>() + PAD * 2. + 2.)
+}
+
+fn menu_width(rows: &[Row], hide_icons: bool) -> f32 {
     let width = rows
         .iter()
         .map(|r| {
@@ -34,8 +34,23 @@ fn rect(
         })
         .fold(218., f32::max)
         .min(354.);
-    let width = px(width).min(view.width - px(12.));
-    let h = px(rows.iter().map(height).sum::<f32>() + PAD * 2. + 2.).min(view.height - px(16.));
+    if hide_icons {
+        width - ICON_WIDTH - ITEM_GAP
+    } else {
+        width
+    }
+}
+
+fn rect(
+    rows: &[Row],
+    at: Point<Pixels>,
+    w: &Window,
+    previous: Option<Bounds<Pixels>>,
+    hide_icons: bool,
+) -> Bounds<Pixels> {
+    let view = w.viewport_size();
+    let width = px(menu_width(rows, hide_icons)).min(view.width - px(12.));
+    let h = content_height(rows).min(view.height - px(16.));
     let left = if let Some(prev) = previous
         && at.x + width > view.width - px(6.)
     {
@@ -53,7 +68,13 @@ fn rect(
 }
 impl Popup {
     pub(super) fn push(&mut self, id: u32, at: Point<Pixels>, w: &Window) {
-        let bounds = rect(self.rows(id), at, w, self.levels.last().map(|l| l.bounds));
+        let bounds = rect(
+            self.rows(id),
+            at,
+            w,
+            self.levels.last().map(|l| l.bounds),
+            self.hide_icons,
+        );
         self.levels.push(Level {
             id,
             bounds,
@@ -81,31 +102,18 @@ impl Popup {
         for n in 0..self.levels.len() {
             let prev = n.checked_sub(1).map(|i| self.levels[i].bounds);
             let level = &self.levels[n];
-            let mut b = rect(self.rows(level.id), self.anchor(n), w, prev);
-            // Shift 展开的条目只向下补入, 不把原来的按钮移到指针下方.
-            if n == 0 && self.inline_start.is_some() && !self.drive {
-                b.origin = level.bounds.origin;
-                let view = w.viewport_size();
-                b.size.width = level.bounds.size.width.min(view.width - px(12.));
-                b.origin.x = b.left().min(view.width - b.size.width - px(6.)).max(px(6.));
-                b.origin.y = b
-                    .top()
-                    .min(view.height - level.bounds.size.height - px(8.))
-                    .max(px(8.));
-                b.size.height = b
-                    .size
-                    .height
-                    .min((w.viewport_size().height - b.top() - px(8.)).max(px(1.)));
+            if n == 0 && self.presented == Some(w.viewport_size()) {
+                continue;
             }
-            // 磁盘通常靠近窗口底部, Shell 返回后向上展开, 取消旧坐标的悬停与点击
-            if self.drive && n == 0 && level.bounds.origin != b.origin {
-                self.hover_task = None;
-                self.hover = None;
-                self.aim = aim::Aim::default();
-                self.compacted = Some((w.mouse_position(), std::time::Instant::now()));
-                if !self.keyboard {
-                    self.levels[n].selected = None;
-                }
+            let b = rect(
+                self.rows(level.id),
+                self.anchor(n),
+                w,
+                prev,
+                self.hide_icons,
+            );
+            if n == 0 && self.presented.is_some() {
+                self.presented = Some(w.viewport_size());
             }
             self.levels[n].bounds = b;
         }
@@ -129,19 +137,6 @@ impl Popup {
         self.levels.truncate(n + 1);
         self.levels[n].selected = Some(index);
         if let Some(id) = open {
-            let quick = self.quick.as_ref();
-            self.branches.entry(id).or_insert_with(|| {
-                let sent = if is_quick(id) {
-                    quick.is_some_and(|q| q.expand(id))
-                } else {
-                    !self.failed && self.send.try_send(id).is_ok()
-                };
-                if !sent {
-                    vec![Row::new(tr("无法读取扩展, 点击重试"), Action::Retry)]
-                } else {
-                    vec![Row::disabled(tr("正在读取 Windows 菜单..."))]
-                }
-            });
             self.push(id, self.anchor(n + 1), w);
         }
     }
@@ -207,6 +202,24 @@ impl Workspace {
         if !aiming {
             p.hover_task = None;
             p.select(n, i, true, w);
+            if p.levels.len() > n + 1 {
+                self.request_branch(w, cx);
+            } else if n == 0
+                && p.presented.is_some()
+                && p.pending.0.is_none()
+                && let Some(target) = p
+                    .root
+                    .iter()
+                    .position(|r| r.enabled && matches!(r.action, Action::Branch(0)))
+                && aim::nearing(old, i, target)
+                && let Some(bounds) = p.levels[0].scroll.bounds_for_item(target)
+                && p.levels[0]
+                    .scroll
+                    .bounds()
+                    .contains(&(bounds.center() + p.levels[0].scroll.offset()))
+            {
+                self.prepare_extensions(w, cx);
+            }
             gpui::App::notify(cx, layer);
             return;
         }
@@ -255,6 +268,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menus.cancel_press();
         if let Some(flag) = self.menus.native.take() {
             flag.store(true, Ordering::Release)
         }
@@ -264,9 +278,23 @@ impl Workspace {
         p.hover_task = None;
         p.hover = None;
         p.aim = super::aim::Aim::default();
+        p.present(w);
         p.keyboard = true;
         let key = event.keystroke.key.as_str();
         let n = p.levels.len() - 1;
+        if p.waiting(p.levels[n].id) {
+            cx.stop_propagation();
+            w.prevent_default();
+            match key {
+                "left" | "escape" if n != 0 => {
+                    p.levels.pop();
+                    cx.notify();
+                }
+                "tab" | "escape" => self.dismiss_menu(w, cx),
+                _ => {}
+            }
+            return;
+        }
         let l = &p.levels[n];
         let mods = event.keystroke.modifiers;
         let access = if !event.is_held && !mods.control && !mods.platform && key.len() == 1 {
@@ -298,7 +326,11 @@ impl Workspace {
                 if let Some((index, act)) = active {
                     if matches!(act, Action::Branch(_)) {
                         p.select(n, index, true, w);
-                        p.step(n + 1, "home", w)
+                        if let Some(next) = p.levels.get(n + 1)
+                            && !p.waiting(next.id)
+                        {
+                            p.step(n + 1, "home", w)
+                        }
                     } else if key != "right" {
                         self.run_menu(act, w, cx)
                     }
@@ -317,14 +349,15 @@ impl Workspace {
     ) -> Option<impl IntoElement + use<>> {
         let p = self.menus.open.as_mut()?;
         if self.privacy.active() || !p.focus.is_focused(w) || !w.is_window_active() {
-            p.cancel.store(true, Ordering::Release);
             self.menus.open = None;
             return None;
         }
+        self.request_branch(w, cx);
+        let p = self.menus.open.as_mut()?;
+        p.present(w);
         p.resize(w);
         let palette = self.palette;
         let gen_id = self.menus.generation;
-        let compacted = p.compacted.is_some();
         let issue = p.issue.map(|reason| {
             format!(
                 "{}{}\n{}",
@@ -333,7 +366,8 @@ impl Workspace {
                 tr("点击警告图标检测并屏蔽异常扩展")
             )
         });
-        let loading = p.loading;
+
+        let color_icons = self.desktop.view.menu_uses_color();
         let mut surface = div()
             .absolute()
             .inset_0()
@@ -345,8 +379,14 @@ impl Workspace {
                 cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| this.menu_key(event, w, cx)),
             )
             .key_context("XfmMenu");
-        for (n, l) in p.levels.iter().enumerate() {
+        for (n, l) in p
+            .levels
+            .iter()
+            .enumerate()
+            .take_while(|(_, level)| p.presented.is_some() && !p.waiting(level.id))
+        {
             let bounds = l.bounds;
+            let overflow = content_height(p.rows(l.id)) > bounds.size.height;
             let panel = div()
                 .absolute()
                 .left(bounds.left())
@@ -368,6 +408,7 @@ impl Workspace {
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&l.scroll)
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .children(p.rows(l.id).iter().enumerate().map(|(i, r)| {
                             if r.line() {
                                 return div()
@@ -388,10 +429,9 @@ impl Workspace {
                             let affected = matches!(
                                 r.action,
                                 Action::Branch(0) | Action::Native | Action::Retry
-                            ) || (r.binding.is_some() && !r.enabled)
-                                || (p.inline_start == Some(i)
-                                    && l.id == ROOT
-                                    && matches!(r.action, Action::Waiting));
+                            ) || (r.binding.is_some() && !r.enabled);
+                            let loading = selected
+                                && p.levels.get(n + 1).is_some_and(|next| p.waiting(next.id));
                             let id = l.id;
                             let icon = if r.icon == "menu-warning" {
                                 palette.folder
@@ -403,32 +443,56 @@ impl Workspace {
                                 palette.muted
                             };
                             div()
-                                .id(("xfm-menu-row", i * 2 + usize::from(compacted)))
+                                .id((
+                                    "xfm-menu-row",
+                                    i * 2 + usize::from(matches!(r.action, Action::Waiting)),
+                                ))
                                 .flex()
                                 .items_center()
                                 .h(px(HEIGHT))
                                 .px(px(8.))
-                                .gap(px(8.))
+                                .gap(px(ITEM_GAP))
                                 .rounded(theme::RADIUS)
                                 .text_size(theme::BODY_TEXT)
                                 .text_color(color)
                                 .when(selected, |d| d.bg(palette.selected))
-                                .child(div().w(px(16.)).flex_shrink_0().flex().items_center().when(
-                                    !r.icon.is_empty(),
-                                    |d| {
-                                        d.child(
-                                            icons::icon(r.icon)
-                                                .monochrome(true)
-                                                .text_color(if r.enabled { icon } else { color }),
-                                        )
-                                    },
-                                ))
+                                .when(!p.hide_icons, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(ICON_WIDTH))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .when(!r.icon.is_empty(), |d| {
+                                                d.when(!r.enabled && color_icons, |d| {
+                                                    d.opacity(0.45)
+                                                })
+                                                .child(
+                                                    icons::icon(r.icon)
+                                                        .colored(color_icons)
+                                                        .text_color(if r.enabled {
+                                                            icon
+                                                        } else {
+                                                            color
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+                                .when(p.hide_icons && r.checked, |d| {
+                                    d.child(
+                                        icons::icon("check")
+                                            .monochrome(true)
+                                            .size(px(13.))
+                                            .text_color(palette.accent),
+                                    )
+                                })
                                 .when_some(r.access.filter(|_| p.keyboard), |d, k| {
                                     d.child(hint(&k.to_string(), palette))
                                 })
                                 .when(!r.hint.is_empty(), |d| d.child(hint(&r.hint, palette)))
-                                .when(affected && (loading || issue.is_some()), |d| {
+                                .when(loading || (affected && issue.is_some()), |d| {
                                     let mark = div()
                                         .id(("menu-health", i))
                                         .flex_none()
@@ -442,9 +506,7 @@ impl Workspace {
                                             } else {
                                                 "history"
                                             })
-                                            .monochrome(
-                                                issue.is_none() || !self.desktop.view.color_icons,
-                                            )
+                                            .colored(color_icons)
                                             .size(px(15.))
                                             .text_color(if issue.is_some() {
                                                 palette.folder
@@ -516,8 +578,6 @@ impl Workspace {
                                                 if ws.menus.generation == gen_id
                                                     && ws.menus.open.as_ref().is_some_and(|p| {
                                                         p.levels.get(n).is_some_and(|l| l.id == id)
-                                                            && !p.stale_pointer(w)
-                                                            && compacted == p.compacted.is_some()
                                                     })
                                                 {
                                                     ws.edit_pin_menu(n, i, w, cx);
@@ -537,11 +597,7 @@ impl Workspace {
                                             .menus
                                             .open
                                             .as_ref()
-                                            .filter(|p| {
-                                                p.levels.get(n).is_some_and(|l| l.id == id)
-                                                    && compacted == p.compacted.is_some()
-                                                    && !p.stale_pointer(w)
-                                            })
+                                            .filter(|p| p.levels.get(n).is_some_and(|l| l.id == id))
                                             .and_then(|p| p.rows(id).get(i))
                                             .filter(|row| row.enabled)
                                         else {
@@ -561,7 +617,15 @@ impl Workspace {
                                 })
                                 .into_any_element()
                         })),
-                );
+                )
+                .when(overflow, |d| {
+                    d.child(
+                        div().absolute().inset_0().child(
+                            gpui_component::scroll::Scrollbar::vertical(&l.scroll)
+                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                        ),
+                    )
+                });
             surface = surface.child(panel);
         }
         Some(deferred(surface).with_priority(2))
@@ -574,4 +638,22 @@ fn hint(s: &str, p: theme::Palette) -> Div {
         .text_size(px(12.))
         .text_color(p.muted)
         .child(s.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_height_accounts_for_visible_rows_and_dividers() {
+        let rows = [
+            Row::new("A", Action::Open),
+            Row::separator(),
+            Row::new("B", Action::Shell(2)),
+        ];
+        assert_eq!(content_height(&rows), px(2. * HEIGHT + 9. + PAD * 2. + 2.));
+        assert_eq!(
+            menu_width(&rows, false) - menu_width(&rows, true),
+            ICON_WIDTH + ITEM_GAP
+        );
+    }
 }

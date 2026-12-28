@@ -152,6 +152,8 @@ pub(super) fn parse(
         enabled(child(root, "sheetFormatPr").and_then(|n| n.attribute("zeroHeight")));
     let mut merges = Merges::default();
     let mut arithmetic = super::arithmetic::Arithmetic::new(data);
+    let mut conditions =
+        super::conditional::Rules::parse(root, &book.differential, &mut sheet.partial, cancel)?;
     let mut remaining = MAX_TEXT;
     let mut row = 0;
     'rows: for node in data.children().filter(|n| n.tag_name().name() == "row") {
@@ -182,6 +184,7 @@ pub(super) fn parse(
                 .insert(row, (height * 4.0 / 3.0).round().clamp(16.0, 320.0));
         }
         merges.advance(&sheet.merges, row)?;
+        conditions.advance(row);
         let row_style = index(node, "s");
         let mut col = 0usize;
         let mut last = 0;
@@ -220,11 +223,12 @@ pub(super) fn parse(
                 .or(row_style)
                 .or_else(|| columns.get(col).copied())
                 .unwrap_or_default();
-            let style =
+            let mut style =
                 Appearance::get(book.appearance.get(id), cell.attribute("t").unwrap_or("n"));
             if merges.covered(pos, style.border, &mut sheet) {
                 continue;
             }
+            conditions.apply(cell, col, &mut style, &mut sheet.partial);
             sheet.partial |= id != 0 && id >= book.appearance.len();
             // 公式栏始终保留原文, 与单元格结果共用内存上限
             if let Some(expr) = child(cell, "f")

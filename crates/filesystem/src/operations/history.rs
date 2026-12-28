@@ -7,8 +7,8 @@ mod created;
 mod replay;
 pub(super) use created::CreatedPaths;
 
-const MAX_ROOTS: usize = 2048;
-const MAX_CHILDREN: usize = 8192;
+pub(super) const MAX_ROOTS: usize = 2048;
+pub(super) const MAX_CHILDREN: usize = 8192;
 type Tree = Vec<(PathBuf, FileStamp)>;
 type Proof<T> = std::result::Result<T, UndoIssue>;
 pub(super) type LocalTree = Proof<Tree>;
@@ -93,6 +93,8 @@ impl From<Vec<Undo>> for UndoBatch {
 
 #[derive(Clone, Debug)]
 enum Reverse {
+    RecycleShell,
+    RestoreShell(PathBuf, FileId),
     Recycle,
     Rename(PathBuf, FileId),
     Move {
@@ -488,6 +490,27 @@ impl TaskControl {
             if item.stamp != published || item.tree.as_slice() != children {
                 return Err(UndoIssue::Unverified);
             }
+            Ok(item)
+        })
+    }
+    pub(super) fn record_shell(
+        &self,
+        ops: &dyn FileOps,
+        src: &Path,
+        dst: Option<&Path>,
+        expected: FileStamp,
+    ) {
+        self.record(|| {
+            let dst = dst.ok_or(UndoIssue::Unsupported)?;
+            let action = Reverse::RestoreShell(src.to_owned(), parent_id(ops, src)?);
+            let mut item = Undo::capture(ops, dst, action, &TaskControl::default())?;
+            if item.stamp.id != expected.id
+                || item.stamp.kind != ObjectKind::Directory
+                || !item.tree.is_empty()
+            {
+                return Err(UndoIssue::Unverified);
+            }
+            item.prior_changed = Some(expected.changed);
             Ok(item)
         })
     }

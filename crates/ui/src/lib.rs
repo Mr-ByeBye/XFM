@@ -22,11 +22,14 @@ mod tab_strip;
 mod theme;
 #[cfg(windows)]
 mod title_bar;
+mod tool_window;
 mod tree;
 mod watch;
 mod window;
 
 pub use icons::XfmAssets;
+#[cfg(windows)]
+pub use session::ExitWrites;
 pub use session::{WindowSession, window_bounds};
 #[cfg(target_os = "macos")]
 pub use window::register_open_urls;

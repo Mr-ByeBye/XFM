@@ -22,7 +22,7 @@ fn excluded(path: &Path, base: &Path) -> bool {
 
 pub(super) fn prepare(mut session: WindowSession, measure: bool) -> Option<Launch> {
     let mut args = std::env::args_os().skip(1);
-    let first = args.next();
+    let first = args.next().filter(|s| s != "--xfm-restart-wait");
     if first.as_deref() == Some("--xfm-v1".as_ref()) {
         let Some(command) = xfm_platform_windows::Instance::navigation(&args.collect::<Vec<_>>())
         else {

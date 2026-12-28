@@ -129,6 +129,7 @@ mod revision;
 use revision::{Batch, Revision};
 
 struct Editor {
+    main: gpui::AnyWindowHandle,
     owner: WeakEntity<Workspace>,
     paths: Arc<Vec<PathBuf>>,
     field: Entity<InputState>,
@@ -240,57 +241,60 @@ impl Workspace {
         {
             return;
         }
-        let field = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索或新建标签")));
         let owner = cx.weak_entity();
-        let panel = cx.new(|cx| {
-            let watch = cx.subscribe_in(
-                &field,
-                w,
-                |this: &mut Editor, _, ev: &InputEvent, w, cx| match ev {
-                    InputEvent::Change => {
-                        this.error = None;
-                        this.deleting = false;
-                        if this.batch.is_some() {
-                            this.scroll.set_offset(Default::default());
-                        }
-                        cx.notify();
+        let main = w.window_handle();
+        let title = if paths.is_empty() {
+            "管理文件标签"
+        } else {
+            "文件标签"
+        };
+        crate::tool_window::open(
+            "file-tags",
+            title,
+            [590., 383.],
+            [510., 325.],
+            w,
+            cx,
+            move |w, cx| {
+                let field = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索或新建标签")));
+                let panel = cx.new(|cx| {
+                    let watch = cx.subscribe_in(
+                        &field,
+                        w,
+                        |this: &mut Editor, _, ev: &InputEvent, w, cx| match ev {
+                            InputEvent::Change => {
+                                this.error = None;
+                                this.deleting = false;
+                                if this.batch.is_some() {
+                                    this.scroll.set_offset(Default::default());
+                                }
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { secondary: false } => this.save(w, cx),
+                            _ => {}
+                        },
+                    );
+                    Editor {
+                        main,
+                        owner,
+                        paths,
+                        field: field.clone(),
+                        _watch: watch,
+                        error: None,
+                        color: 5,
+                        editing: None,
+                        scroll: Default::default(),
+                        deleting: false,
+                        batch: None,
                     }
-                    InputEvent::PressEnter { secondary: false } => this.save(w, cx),
-                    _ => {}
-                },
-            );
-            Editor {
-                owner,
-                paths,
-                field: field.clone(),
-                _watch: watch,
-                error: None,
-                color: 5,
-                editing: None,
-                scroll: Default::default(),
-                deleting: false,
-                batch: None,
-            }
-        });
-        if let Some((name, color)) = edit {
-            panel.update(cx, |editor, cx| editor.begin_edit(&name, color, w, cx));
-        }
-        let drag = DialogDrag::named("file-tags", true, cx);
-        w.open_dialog(cx, move |d, w, cx| {
-            drag.standard(
-                d,
-                w,
-                if panel.read(cx).paths.is_empty() {
-                    tr("管理文件标签")
-                } else {
-                    tr("文件标签")
-                },
-                556.,
-                436.,
-            )
-            .child(panel.clone())
-        });
-        field.update(cx, |s, cx| s.focus(w, cx));
+                });
+                if let Some((name, color)) = edit {
+                    panel.update(cx, |editor, cx| editor.begin_edit(&name, color, w, cx));
+                }
+                field.update(cx, |s, cx| s.focus(w, cx));
+                panel
+            },
+        );
     }
     fn changed_tags(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.remember(w);
@@ -422,7 +426,7 @@ impl Editor {
             cx.notify();
             return;
         };
-        let result = self.owner.update(cx, |ws, cx| {
+        let result = crate::tool_window::with_main(self.main, &self.owner, cx, |ws, w, cx| {
             if ws.desktop.quick_tools.disable_tags || ws.privacy.active() {
                 return false;
             }
@@ -473,7 +477,7 @@ impl Editor {
             cx.notify();
             true
         });
-        if matches!(result, Ok(true)) {
+        if matches!(result, Some(true)) {
             self.reset(w, cx);
         } else {
             self.error = Some(tr("标签名称重复或超过数量限制").to_owned());

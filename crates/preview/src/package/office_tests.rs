@@ -1,4 +1,89 @@
 use super::{tests::make, *};
+mod rendering;
+
+#[test]
+fn template_inherits_master_theme_and_places_grouped_content() {
+    let root = r#"<sld><cSld><spTree><grpSp>
+      <grpSpPr><xfrm><off x="1219200" y="685800"/><ext cx="6096000" cy="3429000"/>
+      <chOff x="0" y="0"/><chExt cx="1000" cy="1000"/></xfrm></grpSpPr>
+      <sp><spPr><xfrm><off x="200" y="200"/><ext cx="600" cy="600"/></xfrm>
+      <prstGeom prst="roundRect"/><solidFill><schemeClr val="accent1"/></solidFill></spPr>
+      <txBody><p><r><rPr b="1" sz="3200"><solidFill><schemeClr val="lt1"/></solidFill></rPr><t>封面</t></r></p></txBody></sp>
+      </grpSp></spTree></cSld></sld>"#;
+    let master = r#"<sldMaster><cSld><bg><bgPr><solidFill><schemeClr val="dk1"/></solidFill></bgPr></bg>
+      <spTree><sp><spPr><xfrm><off x="0" y="0"/><ext cx="609600" cy="342900"/></xfrm>
+      <solidFill><schemeClr val="accent1"/></solidFill></spPr></sp>
+      <sp><nvSpPr><nvPr><ph type="title"/></nvPr></nvSpPr><spPr/><txBody><p><r><t>不要显示占位文字</t></r></p></txBody></sp>
+      </spTree></cSld></sldMaster>"#;
+    let bytes = make(&[
+        ("ppt/slides/slide1.xml", root),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            r#"<Relationships><Relationship Id="l" Type="r/slideLayout" Target="../slideLayouts/l.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/slideLayouts/l.xml",
+            "<sldLayout><cSld><spTree/></cSld></sldLayout>",
+        ),
+        (
+            "ppt/slideLayouts/_rels/l.xml.rels",
+            r#"<Relationships><Relationship Id="m" Type="r/slideMaster" Target="../slideMasters/m.xml"/></Relationships>"#,
+        ),
+        ("ppt/slideMasters/m.xml", master),
+        (
+            "ppt/slideMasters/_rels/m.xml.rels",
+            r#"<Relationships><Relationship Id="t" Type="r/theme" Target="../theme/t.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/theme/t.xml",
+            r#"<theme><themeElements><clrScheme><dk1><sysClr val="windowText" lastClr="142536"/></dk1><lt1><srgbClr val="FFFFFF"/></lt1><accent1><srgbClr val="23ADFC"/></accent1></clrScheme></themeElements></theme>"#,
+        ),
+    ]);
+    for ext in ["potx", "pptx", "ppsx", "pptm", "potm", "ppsm"] {
+        let doc = parse(ext, bytes.clone(), || false).unwrap();
+        let slide = &doc.book().unwrap().layouts[0].1;
+        assert_eq!(slide.background, 0x142536);
+        assert_eq!(slide.shapes.len(), 2);
+        let shape = &slide.shapes[1];
+        assert_eq!(shape.text, "封面");
+        assert_eq!(shape.paragraphs[0].runs[0].color, 0xffffff);
+        assert_eq!(shape.background, Some(0x23adfc));
+        assert!(shape.rounded && shape.paragraphs[0].runs[0].bold);
+        for (value, expected) in shape.rect.iter().zip([0.2, 0.2, 0.3, 0.3]) {
+            assert!((value - expected).abs() < 0.00001);
+        }
+    }
+    let mut f = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut f, &bytes).unwrap();
+    assert!(parse_file("potx", &mut f, || true).is_none());
+    let doc = parse_file("potx", &mut f, || false).unwrap();
+    assert_eq!(doc.book().unwrap().layouts[0].1.shapes[1].text, "封面");
+}
+
+#[test]
+fn office_templates_keep_table_proportions_and_cached_values() {
+    let body = r#"<document><body><tbl><tr>
+    <tc><tcPr><tcW type="dxa" w="1500"/><shd fill="7392CC"/></tcPr><p><t>甲</t></p></tc>
+    <tc><tcPr><tcW type="dxa" w="4500"/></tcPr><p><t>乙</t></p></tc></tr></tbl></body></document>"#;
+    for ext in ["docx", "dotx", "docm", "dotm"] {
+        let doc = parse(ext, make(&[("word/document.xml", body)]), || false).unwrap();
+        let book = doc.book().unwrap();
+        assert_eq!(
+            book.cell_styles,
+            [(0, 1500., Some(0x7392cc)), (7, 4500., None)]
+        );
+    }
+    for ext in ["xlsx", "xltx", "xlsm", "xltm"] {
+        let bytes = make(&[("xl/worksheets/sheet1.xml", SIMPLE)]);
+        assert!(
+            parse(ext, bytes, || false)
+                .unwrap()
+                .text(false)
+                .body
+                .contains("样本")
+        );
+    }
+}
 mod grid;
 
 #[test]
@@ -88,8 +173,8 @@ fn presentation_restores_visible_shapes_and_falls_back_for_charts() {
     assert_eq!(page.shapes.len(), 1);
     let item = &page.shapes[0];
     assert_eq!(item.text, "演示");
-    assert!(item.bold);
-    assert_eq!(item.font_size, 24.);
+    assert!(item.paragraphs[0].runs[0].bold);
+    assert_eq!(item.paragraphs[0].runs[0].font_size, 24.);
     assert_eq!(item.rect, [0.05, 0., 0.5, 0.5]);
 }
 

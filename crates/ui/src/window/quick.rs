@@ -88,55 +88,72 @@ impl Workspace {
         if w.has_active_dialog(cx) || self.privacy.active() {
             return;
         }
-        let drag = operations::dialog_drag::DialogDrag::named("guide", true, cx);
+        let parent = w.window_handle();
         let owner = cx.weak_entity();
         let p = self.palette;
         let tags = !self.desktop.quick_tools.disable_tags;
-        w.open_dialog(cx, move |d, w, _| {
-            let mut list = div().flex().flex_col().gap_1();
-            for i in [1, 3, 2, 0, 4, 5] {
-                if i == 1 && !tags {
-                    continue;
-                }
-                let (title, symbol, hint) = ITEMS.get(i).copied().unwrap_or((
-                    "工具栏与底栏",
-                    "settings",
-                    "选择底栏按钮和文字显示方式",
-                ));
-                let owner = owner.clone();
-                list = list.child(
-                    div()
-                        .id(("guide", i))
-                        .flex()
-                        .items_center()
-                        .p_2()
-                        .gap_2()
-                        .rounded(theme::RADIUS)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.hover))
-                        .child(icon(symbol).size(px(18.)).text_color(p.accent))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .flex_1()
-                                .child(tr(title))
-                                .child(
-                                    div().text_size(px(12.)).text_color(p.muted).child(tr(hint)),
-                                ),
-                        )
-                        .child(icon("chevron").size(px(14.)).text_color(p.muted))
-                        .on_click(move |_, w, cx| {
-                            w.close_dialog(cx);
+        crate::tool_window::open(
+            "guide",
+            "功能指引",
+            [540., 415.],
+            [410., 290.],
+            w,
+            cx,
+            move |_, cx| {
+                crate::tool_window::content(
+                    move |_, _| {
+                        let mut list = div().flex().flex_col().gap_1();
+                        for i in [1, 3, 2, 0, 4, 5] {
+                            if i == 1 && !tags {
+                                continue;
+                            }
+                            let (title, symbol, hint) = ITEMS.get(i).copied().unwrap_or((
+                                "工具栏与底栏",
+                                "settings",
+                                "选择底栏按钮和文字显示方式",
+                            ));
                             let owner = owner.clone();
-                            w.defer(cx, move |w, cx| {
-                                let _ = owner.update(cx, |main, cx| main.show_quick(i, w, cx));
-                            });
-                        }),
-                );
-            }
-            drag.standard(d, w, tr("功能指引"), 510., 466.).child(list)
-        });
+                            list = list.child(
+                                div()
+                                    .id(("guide", i))
+                                    .flex()
+                                    .items_center()
+                                    .p_2()
+                                    .gap_2()
+                                    .rounded(theme::RADIUS)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(icon(symbol).size(px(18.)).text_color(p.accent))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(tr(title))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.muted)
+                                                    .child(tr(hint)),
+                                            ),
+                                    )
+                                    .child(icon("chevron").size(px(14.)).text_color(p.muted))
+                                    .on_click(move |_, w, cx| {
+                                        w.remove_window();
+                                        let owner = owner.clone();
+                                        let _ = parent.update(cx, move |_, w, cx| {
+                                            let _ = owner
+                                                .update(cx, |main, cx| main.show_quick(i, w, cx));
+                                        });
+                                    }),
+                            );
+                        }
+                        list
+                    },
+                    cx,
+                )
+            },
+        );
     }
 }

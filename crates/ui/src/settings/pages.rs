@@ -69,7 +69,13 @@ impl Settings {
             Category::Menu => self.menu(main, p, cx),
             Category::Integration => self.integration_controls(p, cx),
             Category::Keys => self.key_controls(p, cx),
-            Category::Backup => self.backup_controls(p, cx),
+            Category::Backup => {
+                let rows = self.backup_controls(p, cx);
+                #[cfg(windows)]
+                let rows = rows
+                    .child(self.section(Group::Storage, p, cx, || self.profile_rows(main, p, cx)));
+                rows
+            }
             Category::About => self.about(p, cx),
         }
     }
@@ -740,9 +746,16 @@ impl Settings {
                                     .whitespace_normal()
                                     .text_size(theme::SMALL_TEXT)
                                     .text_color(p.muted)
-                                    .child(if cfg!(windows) {xfm_core::tr("适用于 Delete 键, 工具栏和右键菜单\n永久删除和快速删除都会跳过回收站, 执行前需要确认")} else {xfm_core::tr("适用于 Command + Delete, 工具栏和右键菜单\n永久删除和快速删除都会跳过废纸篓, 执行前需要确认")}),
+                                    .child(xfm_core::tr("远程删除始终确认, 无法回收时不会自动永久删除")),
                             );
                         let rows = rows.child(group).child(divider(p));
+                        let flags=owner.read(cx).desktop.skip_delete_prompt;
+                        let rows=rows.child(setting_group(xfm_core::tr("删除前确认")).child(div().flex().flex_wrap().gap_4().children(modes.map(|mode|{
+                            div().flex().items_center().gap_2().child(Switch::new(("delete-before",mode as usize)).small().checked(!flags[mode as usize]).on_click(cx.listener(move|s,on:&bool,w,cx|{
+                                if !*on && mode!=xfm_core::DeleteMode::Recycle {s.ask(Confirm::Skip(mode),cx)} else {s.apply(Change::SkipPrompt(mode,!*on),w,cx)}
+                            }))).child(mode.label())
+                        })))).child(divider(p));
+                        let rows = rows.child(setting_row(xfm_core::tr("回收非空文件夹时确认"),xfm_core::tr("永久或快速删除非空文件夹, 以及无法判断是否为空时始终确认"),p,Switch::new("protect-folder").small().checked(!owner.read(cx).desktop.allow_nonempty_without_prompt).on_click(cx.listener(|s,on:&bool,w,cx|s.apply(Change::ProtectFolders(*on),w,cx))))).child(divider(p));
                         let rows = rows.child(setting_row(
                             xfm_core::tr("删除确认键"),
                             xfm_core::tr("适用于全部三种删除方式, Esc 取消"),
@@ -784,83 +797,88 @@ impl Settings {
     }
     fn menu(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
         let macos = main.macos_settings;
-        div()
-            .child(self.section(Group::SystemMenu, p, cx, || {
-                div()
-                    .when(cfg!(target_os = "macos"), |rows| {
-                        rows.child(setting_row(
-                            xfm_core::tr("使用 macOS 原生右键菜单"),
-                            xfm_core::tr("使用 AppKit 菜单和系统外观"),
-                            p,
-                            Switch::new("mac-context-menu")
-                                .small()
-                                .checked(macos.native_menu)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::MacNativeMenu(*checked), window, cx);
-                                })),
-                        ))
-                        .child(divider(p))
-                        .child(setting_row(
-                            xfm_core::tr("在右键菜单显示终端"),
-                            xfm_core::tr("在所选目录打开 macOS 终端"),
-                            p,
-                            Switch::new("mac-menu-terminal")
-                                .small()
-                                .checked(macos.show_terminal)
-                                .disabled(!macos.native_menu)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::MacTerminal(*checked), window, cx);
-                                })),
-                        ))
-                        .child(divider(p))
-                    })
-                    .when(cfg!(windows), |rows| {
-                        rows.child(setting_row(
-                            xfm_core::tr("使用 Windows 原生右键菜单"),
-                            xfm_core::tr("默认使用 XFM 菜单, 固定和分组仅在 XFM 菜单生效"),
-                            p,
-                            Switch::new("windows-native-menu")
-                                .small()
-                                .checked(main.windows_native_menu)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::WindowsNativeMenu(*checked), window, cx)
-                                })),
-                        ))
-                        .child(divider(p))
-                        .child(setting_row(
-                            xfm_core::tr("完整 Windows 菜单跟随 XFM 主题"),
-                            xfm_core::tr("仅影响原生菜单, 包括手动打开的完整 Windows 菜单"),
-                            p,
-                            Switch::new("shell-menu-theme")
-                                .small()
-                                .checked(main.windows_shell_menu_follows_theme)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::ShellMenuTheme(*checked), window, cx);
-                                })),
-                        ))
-                        .child(divider(p))
-                        .child(setting_row(
-                            xfm_core::tr("在右键菜单显示终端"),
-                            xfm_core::tr("可在当前目录打开 CMD 或 PowerShell"),
-                            p,
-                            Switch::new("shell-terminals")
-                                .small()
-                                .checked(main.windows_shell_terminals)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::ShellTerminals(*checked), window, cx);
-                                })),
-                        ))
-                        .child(divider(p))
-                    })
-            }))
-            .map(|d| {
-                #[cfg(windows)]
-                let d = d.child(
-                    self.section(Group::MenuHealth, p, cx, || self.menu_health(main, p, cx)),
-                );
-                d
-            })
-            .child(self.section(Group::MenuItems, p, cx, || self.menu_controls(p, cx)))
+        let page = div();
+        #[cfg(windows)]
+        let page = page.child(self.section(Group::MenuItems, p, cx, || self.menu_controls(p, cx)));
+        page.child(self.section(Group::SystemMenu, p, cx, || {
+            div()
+                .when(cfg!(target_os = "macos"), |rows| {
+                    rows.child(setting_row(
+                        xfm_core::tr("使用 macOS 原生右键菜单"),
+                        xfm_core::tr("使用 AppKit 菜单和系统外观"),
+                        p,
+                        Switch::new("mac-context-menu")
+                            .small()
+                            .checked(macos.native_menu)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.apply(Change::MacNativeMenu(*checked), window, cx);
+                                #[cfg(target_os = "macos")]
+                                this.load_catalog(cx);
+                            })),
+                    ))
+                    .child(divider(p))
+                    .child(setting_row(
+                        xfm_core::tr("在右键菜单显示终端"),
+                        xfm_core::tr("在所选目录打开 macOS 终端"),
+                        p,
+                        Switch::new("mac-menu-terminal")
+                            .small()
+                            .checked(macos.show_terminal)
+                            .disabled(!macos.native_menu)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.apply(Change::MacTerminal(*checked), window, cx);
+                            })),
+                    ))
+                    .child(divider(p))
+                })
+                .when(cfg!(windows), |rows| {
+                    rows.child(setting_row(
+                        xfm_core::tr("使用 Windows 原生右键菜单"),
+                        xfm_core::tr("启用后由 Windows 排列菜单, 关闭后使用上方布局"),
+                        p,
+                        Switch::new("windows-native-menu")
+                            .small()
+                            .checked(main.windows_native_menu)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.apply(Change::WindowsNativeMenu(*checked), window, cx)
+                            })),
+                    ))
+                    .child(divider(p))
+                    .child(setting_row(
+                        xfm_core::tr("完整 Windows 菜单跟随 XFM 主题"),
+                        xfm_core::tr("仅影响原生菜单, 包括手动打开的完整 Windows 菜单"),
+                        p,
+                        Switch::new("shell-menu-theme")
+                            .small()
+                            .checked(main.windows_shell_menu_follows_theme)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.apply(Change::ShellMenuTheme(*checked), window, cx);
+                            })),
+                    ))
+                    .child(divider(p))
+                    .child(setting_row(
+                        xfm_core::tr("在右键菜单显示终端"),
+                        xfm_core::tr("可在当前目录打开 CMD 或 PowerShell"),
+                        p,
+                        Switch::new("shell-terminals")
+                            .small()
+                            .checked(main.windows_shell_terminals)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.apply(Change::ShellTerminals(*checked), window, cx);
+                            })),
+                    ))
+                    .child(divider(p))
+                })
+        }))
+        .map(|d| {
+            #[cfg(windows)]
+            let d =
+                d.child(self.section(Group::MenuHealth, p, cx, || self.menu_health(main, p, cx)));
+            d
+        })
+        .when(cfg!(target_os = "macos"), |page| {
+            page.child(self.section(Group::MenuItems, p, cx, || self.menu_controls(p, cx)))
+        })
     }
     fn result_settings(&self, t: &ToolbarSettings, p: Palette, cx: &Context<Self>) -> Div {
         div()

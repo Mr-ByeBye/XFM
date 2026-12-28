@@ -1,188 +1,87 @@
-//! 每个弹窗最多抢先查询一个可识别的处理器, 其余项由普通会话优先回传.
-//! 两个 STA 的编号互不通用. 快速路径既不复用旧命令, 也不在失败后重放点击.
+//! 菜单只在右键按下或实际展开时查询. 编号只在本次弹窗对应的宿主中有效
 use super::*;
 use xfm_platform::PinnedHandler;
 
 pub(super) const QUICK: u32 = 0x2_0000;
+pub(super) const END: u32 = QUICK * 4;
 pub(super) fn is_quick(id: u32) -> bool {
-    (QUICK..2 * QUICK).contains(&id)
+    (QUICK..END).contains(&id)
+}
+pub(super) fn base(id: u32) -> u32 {
+    id / QUICK * QUICK
+}
+pub(super) fn source(base: u32) -> Option<PinnedHandler> {
+    match base / QUICK {
+        1 => Some(PinnedHandler::Bandizip),
+        2 => Some(PinnedHandler::SevenZip),
+        3 => Some(PinnedHandler::WinRar),
+        _ => None,
+    }
+}
+pub(super) fn slot(source: PinnedHandler) -> Option<u32> {
+    match source {
+        PinnedHandler::Bandizip => Some(QUICK),
+        PinnedHandler::SevenZip => Some(2 * QUICK),
+        PinnedHandler::WinRar => Some(3 * QUICK),
+        PinnedHandler::SendTo => None,
+    }
 }
 
-pub(super) struct Quick {
-    send: mpsc::SyncSender<u32>,
-    cancel: Option<Arc<AtomicBool>>,
+// 仅使用同一层明确固定的提供者作为候选. 模板本身不含软件名称,
+// 混合来源, 未知来源和单独的模板都交给 Shell 做一次完整查询
+pub(super) fn plan<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    direct: bool,
+    scope: layout::PinScope,
+) -> Option<u32> {
+    let mut route = None;
+    let mut template = false;
+    for id in ids {
+        if id == "win:inline" {
+            return Some(0);
+        }
+        let Some(name) = id.strip_prefix("ext:") else {
+            continue;
+        };
+        if !matches!(scope.action(id), Some(Action::Waiting)) {
+            continue;
+        }
+        if !direct {
+            return Some(0);
+        }
+        if xfm_platform::archive_template(name).is_some() {
+            template = true;
+            continue;
+        }
+        let Some(handler) = PinnedHandler::for_label(name).and_then(slot) else {
+            return Some(0);
+        };
+        if route.is_some_and(|r| r != handler) {
+            return Some(0);
+        }
+        route = Some(handler);
+    }
+    route.or(template.then_some(0))
 }
 
-impl Drop for Quick {
+pub(super) struct Session {
+    pub send: mpsc::SyncSender<u32>,
+    pub cancel: Arc<AtomicBool>,
+    pub ready: bool,
+}
+impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(flag) = self.cancel.take() {
-            flag.store(true, Ordering::Release);
+        // 已返回的会话断开命令通道即可, 允许监督线程短暂复用空闲宿主
+        if !self.ready {
+            self.cancel.store(true, Ordering::Release);
         }
     }
 }
 
-impl Quick {
-    pub(super) fn expand(&self, id: u32) -> bool {
-        self.send.try_send(id - QUICK).is_ok()
-    }
-    pub(super) fn invoke(&mut self, id: u32) -> bool {
-        if !self.expand(id) {
-            return false;
-        }
-        // 已提交的外部命令继续走宿主的授权握手, 菜单析构不能撤销它.
-        self.cancel.take();
-        true
-    }
-}
-
-impl Popup {
-    // 完整结果与提前展开交错时, 保留正在使用的有效子菜单. 处理器未能
-    // 单独填充的动态菜单由普通会话接管, 旧的子项编号绝不跨会话使用.
-    pub(super) fn reconcile_priority(&mut self, w: &Window) {
-        let Some(n) = self
-            .levels
-            .iter()
-            .position(|l| is_quick(l.id))
-            .and_then(|n| n.checked_sub(1))
-        else {
-            return;
-        };
-        let child = self.levels[n + 1].id;
-        let selected = self.levels[n].selected;
-        let branch = selected.filter(|i| {
-            self.rows(self.levels[n].id)
-                .get(*i)
-                .is_some_and(|r| r.enabled && matches!(r.action, Action::Branch(_)))
-        });
-        if branch.is_some()
-            && self
-                .branches
-                .get(&child)
-                .is_some_and(|rows| rows.iter().any(|r| r.enabled))
-        {
-            return;
-        }
-        self.finish_priority();
-        if let Some(i) = branch {
-            self.select(n, i, true, w);
-        }
-    }
-    pub(in crate::context_menu) fn finish_priority(&mut self) {
-        self.quick = None;
-        if let Some(n) = self
-            .levels
-            .iter()
-            .position(|l| is_quick(l.id))
-            .and_then(|n| n.checked_sub(1))
-        {
-            self.levels.truncate(n + 1);
-            self.hover_task = None;
-            self.hover = None;
-            self.levels[n].selected = None;
-        }
-        self.branches.retain(|id, _| !is_quick(*id));
-        for row in self.pins_mut() {
-            if matches!(row.action,Action::Shell(id)|Action::Branch(id) if is_quick(id)) {
-                row.action = Action::Waiting;
-                row.enabled = false;
-            }
-        }
-        self.refresh_groups();
-    }
-}
-
-impl Workspace {
-    pub(super) fn start_priority(
-        &mut self,
-        source: PinnedHandler,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let generation = self.menus.generation;
-        let Some(p) = self.menus.open.as_mut() else {
-            return;
-        };
-        if p.paths.len() > 64 {
-            return;
-        }
-        let (send, choice) = mpsc::sync_channel(12);
-        let (tx, rx) = async_channel::bounded(16);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let bridge = ShellBridge {
-            priority: Some(source),
-            pins: Vec::new(),
-            choice,
-            rows: Box::new(move |parent, rows| tx.try_send((parent, rows)).is_ok()),
-        };
-        p.quick = Some(Quick {
-            send,
-            cancel: Some(cancel.clone()),
-        });
-        let req = ShellInteraction {
-            bridge: Some(bridge),
-            cancel,
-            extended: p.extended,
-        };
-        let (pane, at, hit) = (p.pane, p.at, p.hit.clone());
-        if !self.open_shell_menu(pane, at, MenuTarget::Listing(hit.as_ref()), req, w, cx) {
-            if let Some(p) = self.menus.open.as_mut() {
-                p.finish_priority()
-            }
-            return;
-        }
-        cx.spawn_in(w, async move |weak, cx| {
-            while let Ok((parent, mut rows)) = rx.recv().await {
-                let keep = weak.update_in(cx, |ws, w, cx| {
-                    if ws.menus.generation != generation {
-                        return false;
-                    }
-                    let Some(p) = ws.menus.open.as_mut() else {
-                        return false;
-                    };
-                    if p.quick.is_none() {
-                        return false;
-                    }
-                    if parent == 0 {
-                        if p.complete {
-                            p.finish_priority();
-                            return false;
-                        }
-                        rows.retain(|r| PinnedHandler::for_label(&r.label) == Some(source));
-                    }
-                    if rows.iter().all(|r| r.label.is_empty()) {
-                        if parent == 0 {
-                            p.finish_priority();
-                            return false;
-                        }
-                        // 等完整会话确认, 不展示暂时的空菜单.
-                        if !p.complete && !p.failed {
-                            return true;
-                        }
-                    }
-                    for row in &mut rows {
-                        if row.id == 0 || row.id >= QUICK {
-                            return false;
-                        }
-                        row.id += QUICK;
-                    }
-                    p.receive(
-                        if parent == 0 {
-                            xfm_platform::EARLY_PINS
-                        } else {
-                            parent + QUICK
-                        },
-                        rows,
-                    );
-                    p.resize(w);
-                    cx.notify();
-                    true
-                });
-                if !matches!(keep, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
+impl Session {
+    pub(super) fn dispatch(&self, id: u32) -> bool {
+        let raw = id % QUICK;
+        raw != 0 && self.ready && self.send.try_send(raw).is_ok()
     }
 }
 
@@ -190,7 +89,6 @@ impl Workspace {
 mod tests {
     use super::*;
     use xfm_platform::PinnedHandler::*;
-
     #[test]
     fn unknown_pins_never_select_a_provider_by_partial_brand_name() {
         assert_eq!(PinnedHandler::for_label("发送到(&N)"), Some(SendTo));
@@ -205,36 +103,74 @@ mod tests {
     }
 
     #[test]
-    fn leaving_priority_menu_cancels_uncommitted_work_only() {
-        for selected in [false, true] {
-            let (send, receive) = mpsc::sync_channel(1);
-            let flag = Arc::new(AtomicBool::new(false));
-            let mut quick = Quick {
-                send,
-                cancel: Some(flag.clone()),
-            };
-            assert!(quick.expand(QUICK + 0x10008));
-            assert_eq!(receive.recv().unwrap(), 0x10008);
-            if selected {
-                assert!(quick.invoke(QUICK + 9));
-                assert_eq!(receive.recv().unwrap(), 9);
-            }
-            drop(quick);
-            assert_eq!(flag.load(Ordering::Acquire), !selected);
+    fn redundant_windows_pins_never_start_or_widen_a_selection_query() {
+        let plan =
+            |ids: &[&str]| super::plan(ids.iter().copied(), true, layout::PinScope::Selection);
+        let props = format!("ext:{}(&R)", layout::title("properties"));
+        let copy = format!("ext:{}", layout::title("copy"));
+        assert_eq!(plan(&["more", &props, "properties"]), None);
+        assert_eq!(plan(&[&copy, &props, "ext:7-Zip"]), slot(SevenZip));
+        assert_eq!(plan(&[&props, "ext:Other"]), Some(0));
+        assert_eq!(plan(&[&props, "win:inline"]), Some(0));
+        for scope in [layout::PinScope::Drive, layout::PinScope::Background] {
+            assert_eq!(
+                super::plan([props.as_str()].into_iter(), false, scope),
+                None
+            );
         }
+        assert_eq!(
+            super::plan([copy.as_str()].into_iter(), false, layout::PinScope::Drive),
+            Some(0)
+        );
     }
 
     #[test]
-    fn a_full_command_queue_never_disarms_cancellation() {
-        let (send, _receive) = mpsc::sync_channel(1);
-        let flag = Arc::new(AtomicBool::new(false));
-        let mut quick = Quick {
+    fn plans_only_query_visible_sources() {
+        let plan =
+            |ids: &[&str]| super::plan(ids.iter().copied(), true, layout::PinScope::Selection);
+        assert_eq!(plan(&["open", "source:7zip", "more", "native"]), None);
+        assert_eq!(plan(&["win:inline"]), Some(0));
+        assert_eq!(plan(&["ext:Other"]), Some(0));
+        assert_eq!(plan(&["ext:7-Zip", "ext:WinRAR"]), Some(0));
+        assert_eq!(plan(&["ext:发送到"]), Some(0));
+        let zip = "ext:压缩为\"文件名.zip\"";
+        assert_eq!(plan(&[zip]), Some(0));
+        for (name, handler) in [
+            ("ext:Bandizip", Bandizip),
+            ("ext:7-Zip", SevenZip),
+            ("ext:WinRAR", WinRar),
+        ] {
+            assert_eq!(plan(&[zip, name, name]), slot(handler));
+            assert_eq!(
+                super::plan([name].into_iter(), false, layout::PinScope::Selection),
+                Some(0)
+            );
+            assert_eq!(slot(handler).and_then(source), Some(handler));
+        }
+    }
+    #[test]
+    fn a_session_cannot_send_a_command_before_binding_or_replay_on_a_full_queue() {
+        let (send, rx) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = Session {
             send,
-            cancel: Some(flag.clone()),
+            cancel: cancel.clone(),
+            ready: false,
         };
-        assert!(quick.expand(QUICK + 0x10003));
-        assert!(!quick.invoke(QUICK + 1));
-        drop(quick);
-        assert!(flag.load(Ordering::Acquire));
+        assert!(!session.dispatch(QUICK + 7));
+        session.ready = true;
+        assert!(!session.dispatch(QUICK));
+        assert!(session.dispatch(QUICK * 2 + 0x10003));
+        assert!(!session.dispatch(QUICK * 2 + 5));
+        assert_eq!(rx.try_recv().unwrap(), 0x10003);
+        drop(session);
+        assert!(!cancel.load(Ordering::Acquire));
+        let (send, _) = mpsc::sync_channel(1);
+        drop(Session {
+            send,
+            cancel: cancel.clone(),
+            ready: false,
+        });
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

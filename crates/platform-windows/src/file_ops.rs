@@ -37,7 +37,57 @@ mod storage;
 mod streams;
 pub(super) use storage::search_storage;
 
+// 仅限已选择永久删除的普通只读目录. 不改 ACL 或属性, 由系统在同一句柄上检查删除权和目录为空
+fn remove_readonly_dir(path: &Path, expected: FileStamp) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES, FileDispositionInfoEx,
+        SetFileInformationByHandle,
+    };
+    let file = File::options()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let now = Windows.inspect_open_file(&file)?.stamp;
+    if now.id != expected.id
+        || now.kind != ObjectKind::Directory
+        || now.attributes != expected.attributes
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    // file 持有句柄, 同步调用只读取当前栈帧中固定大小的 info
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            (&info as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )?;
+    }
+    Ok(())
+}
+
 impl FileOps for Windows {
+    fn local_delete_volume(&self, path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        if !path.is_absolute()
+            || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return false;
+        }
+        matches!(
+            crate::drive_kind(&path.components().take(2).collect::<std::path::PathBuf>()),
+            xfm_platform::DriveKind::Fixed | xfm_platform::DriveKind::Removable
+        )
+    }
     fn preview_session(
         &self,
         device: &str,
@@ -61,6 +111,9 @@ impl FileOps for Windows {
     fn remove_child(&self, _parent: &File, path: &Path, expected: FileStamp) -> io::Result<()> {
         match expected.kind {
             ObjectKind::File | ObjectKind::Link(LinkKind::File) => std::fs::remove_file(path),
+            ObjectKind::Directory if expected.attributes & 1 != 0 => {
+                remove_readonly_dir(path, expected)
+            }
             ObjectKind::Directory | ObjectKind::Link(LinkKind::Directory) => {
                 std::fs::remove_dir(path)
             }

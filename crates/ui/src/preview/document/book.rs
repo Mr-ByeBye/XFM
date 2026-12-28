@@ -1,4 +1,5 @@
 use super::*;
+mod photos;
 mod slide;
 mod word;
 use gpui::{ObjectFit, img};
@@ -7,6 +8,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
+pub(super) use photos::Photos;
 use xfm_preview::document::Book;
 
 use xfm_preview::{document::WordStyle, table::Align};
@@ -223,6 +225,20 @@ impl Reader {
                 });
             let i = book.cells.partition_point(|&c| c < at);
             let cells = &book.cells[i..book.cells.partition_point(|&c| c < end)];
+            let cell_style = |pos| {
+                book.cell_styles
+                    .binary_search_by_key(&pos, |s| s.0)
+                    .ok()
+                    .map(|i| book.cell_styles[i])
+            };
+            let total = cells
+                .iter()
+                .map(|&pos| cell_style(pos).map_or(0., |s| s.1))
+                .sum::<f32>();
+            let all_sized = total > 0.
+                && cells
+                    .iter()
+                    .all(|&pos| cell_style(pos).is_some_and(|s| s.1 > 0.));
             let mut start = at;
             for stop in cells
                 .iter()
@@ -238,6 +254,19 @@ impl Reader {
                     .when(!cells.is_empty(), |d| {
                         d.border_1().border_color(p.border).p(px(4.))
                     });
+                let mut cell_palette = p;
+                if let Some((_, weight, background)) = cell_style(start) {
+                    if all_sized && cells.first() == Some(&at) {
+                        cell = cell
+                            .flex_none()
+                            .flex_basis(gpui::relative(weight / total))
+                            .flex_shrink();
+                    }
+                    if let Some(color) = background {
+                        cell_palette.canvas = gpui::rgb(color).into();
+                        cell = cell.bg(gpui::rgb(color));
+                    }
+                }
                 let mut mixed = None;
                 let para = book.paragraphs.partition_point(|(i, _)| *i <= start);
                 if let Some((begin, format)) =
@@ -274,6 +303,7 @@ impl Reader {
                     let left = format.left.unwrap_or_default().max(0.);
                     let indent = indent.max(-left);
                     if indent != 0.
+                        || format.tabs.is_some()
                         || book.runs[first..]
                             .iter()
                             .take_while(|(r, _)| r.start < stop)
@@ -298,17 +328,27 @@ impl Reader {
                 for part in value.split('\u{fffc}') {
                     if pos > start
                         && let Ok(f) = book.figures.binary_search_by_key(&(pos - 3), |f| f.0)
-                        && let Some(pic) = self.pictures.get(book.figures[f].1)
                     {
+                        let size = book
+                            .figure_sizes
+                            .binary_search_by_key(&(pos - 3), |v| v.0)
+                            .ok()
+                            .map(|i| book.figure_sizes[i].1);
                         cell = cell.child(
-                            img(pic.clone())
+                            self.picture(book.figures[f].1, [false; 2], cx)
                                 .w_full()
                                 .h(px(200. * scale))
+                                .when_some(size, |d, [w, h]| {
+                                    d.w(px(w.min(1500.) * scale))
+                                        .max_w_full()
+                                        .h(px(h.min(1500.) * scale))
+                                })
                                 .object_fit(ObjectFit::Contain),
                         );
                     }
                     if !part.is_empty() {
-                        let runs = word_text(part, pos, book, &selected, level.is_some(), p);
+                        let runs =
+                            word_text(part, pos, book, &selected, level.is_some(), cell_palette);
                         if let Some((format, indent, size)) = mixed {
                             let text = word::Paragraph {
                                 text: part.to_owned(),
@@ -319,6 +359,7 @@ impl Reader {
                                 align: format.align.unwrap_or_default(),
                                 indent: px(if pos == start { indent * scale } else { 0. }),
                                 spacing: format.line,
+                                tabs: format.tabs.clone(),
                                 scale,
                                 layout: Default::default(),
                             };
@@ -456,8 +497,15 @@ impl Reader {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .when(book.paper.is_some(), |v| v.bg(p.chrome))
-                    .child(reading),
+                    .child(reading)
+                    .child(
+                        div().absolute().inset_0().child(
+                            gpui_component::scroll::Scrollbar::vertical(&self.scroll)
+                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                        ),
+                    ),
             )
             .into_any_element()
     }

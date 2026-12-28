@@ -199,6 +199,15 @@ impl Settings {
                         p,
                         cx,
                     ))
+                    .child(divider(p))
+                    .child(self.view_switch(
+                        tr("十六进制显示行号"),
+                        tr("在偏移地址左侧显示行号, 每行字节数随窗口宽度调整"),
+                        visibility::OptionKey::HexNumbers,
+                        prefs.view.hex_line_numbers,
+                        p,
+                        cx,
+                    ))
             }))
     }
     #[cfg(target_os = "macos")]

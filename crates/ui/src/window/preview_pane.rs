@@ -212,6 +212,7 @@ impl Workspace {
         let state = &self.preview_pane;
         let p = self.palette;
         let locked = state.locked;
+        let album_switch = self.pane_preview_item(cx).and_then(|v| v.album_switch());
         let source = match state.origin() {
             _ if self
                 .pane_preview_item(cx)
@@ -284,10 +285,21 @@ impl Workspace {
                         })
                     }),
             )
+            .when_some(album_switch, |d, (tip, glyph)| {
+                d.child(
+                    tool("preview-album-view", glyph, Some(tr(tip)))
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, win, cx| {
+                            if let Some(viewer) = &this.preview_pane.viewer {
+                                viewer.update(cx, |v, cx| v.toggle_album_view(win, cx));
+                            }
+                        })),
+                )
+            })
             .child(
                 tool(
                     "preview-lock",
-                    crate::icons::pin_symbol(locked),
+                    if locked { "lock" } else { "unlock" },
                     Some(if locked {
                         tr("解锁预览")
                     } else {

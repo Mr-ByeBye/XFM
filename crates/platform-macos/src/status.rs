@@ -24,9 +24,9 @@ define_class!(
             if app.currentEvent().is_some_and(|e| e.r#type() == NSEventType::RightMouseUp) {
                 let view: &NSView = sender;
                 let items = [
-                    MacMenuItem::Command { id: 0, title: xfm_core::tr("显示 XFM").into(), enabled: true },
+                    MacMenuItem::Command { system: false, id: 0, title: xfm_core::tr("显示 XFM").into(), enabled: true },
                     MacMenuItem::Separator,
-                    MacMenuItem::Command { id: 1, title: xfm_core::tr("退出 XFM").into(), enabled: true }
+                    MacMenuItem::Command { system: false, id: 1, title: xfm_core::tr("退出 XFM").into(), enabled: true }
                 ];
                 // sender 是当前主线程事件的按钮, 原生菜单追踪期间另持有该视图
                 let action = unsafe {
@@ -34,6 +34,7 @@ define_class!(
                         std::ptr::NonNull::from(view).cast(),
                         (0., view.bounds().size.height),
                         &items,
+                        None,
                     )
                 };
                 match action {

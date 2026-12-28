@@ -7,6 +7,15 @@ use gpui_component::{
 };
 use inspect::{Scan, Totals, Usage};
 use xfm_core::Intent;
+mod picker;
+pub(super) use picker::command_target;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+const BACKGROUND_ROWS: usize = 4096;
+const CACHE_LIMIT: usize = 8 * 1024 * 1024;
+const CACHE_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
@@ -16,10 +25,16 @@ enum Order {
 }
 
 pub(crate) struct Analysis {
+    cache: VecDeque<(PathBuf, Box<Analysis>)>,
+    finished: Option<Instant>,
+    cached: bool,
+    bytes: usize,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     totals: Totals,
-    rows: Vec<Usage>,
+    rows: Arc<Vec<Usage>>,
+    pending: Option<Arc<AtomicBool>>,
+    queued: Vec<Usage>,
     shown: Vec<usize>,
     pub(crate) query: String,
     sort: Order,
@@ -32,10 +47,16 @@ pub(crate) struct Analysis {
 impl Default for Analysis {
     fn default() -> Self {
         Self {
+            cache: Default::default(),
+            finished: None,
+            cached: false,
+            bytes: 0,
             stop: Arc::default(),
             paused: Arc::default(),
             totals: Totals::default(),
-            rows: vec![],
+            rows: Arc::default(),
+            pending: None,
+            queued: Vec::new(),
             shown: vec![],
             query: String::new(),
             sort: Order::Size,
@@ -50,6 +71,9 @@ impl Default for Analysis {
 impl Drop for Analysis {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(active) = &self.pending {
+            active.store(true, Ordering::Release);
+        }
     }
 }
 fn by_name(a: &Usage, b: &Usage) -> std::cmp::Ordering {
@@ -59,50 +83,164 @@ fn by_name(a: &Usage, b: &Usage) -> std::cmp::Ordering {
     )
 }
 impl Analysis {
+    // 缓存只属于当前标签. 移出旧页的缓存后再保存旧页, 避免递归持有历史
+    fn navigate(previous: Option<Box<Self>>, from: PathBuf, to: &Path, refresh: bool) -> Box<Self> {
+        let mut page = Box::<Self>::default();
+        let Some(mut old) = previous else {
+            return page;
+        };
+        page.sort = old.sort;
+        page.reverse = old.reverse;
+        if refresh {
+            page.query = std::mem::take(&mut old.query);
+            return page;
+        }
+        let mut cache = std::mem::take(&mut old.cache);
+        let fresh = |p: &Self| {
+            p.finished.is_some_and(|at| at.elapsed() < CACHE_AGE)
+                && !p.busy
+                && p.pending.is_none()
+                && p.error.is_empty()
+                && p.totals.denied == 0
+                && !p.stop.load(Ordering::Acquire)
+        };
+        cache.retain(|(path, p)| path != &from && fresh(p));
+        if let Some(i) = cache.iter().position(|(path, _)| path == to)
+            && let Some((_, mut hit)) = cache.remove(i)
+        {
+            hit.cached = true;
+            page = hit;
+        }
+        if fresh(&old) && from != to && old.bytes <= CACHE_LIMIT {
+            cache.push_back((from, old));
+        }
+        while cache.len() > 8 || cache.iter().map(|(_, p)| p.bytes).sum::<usize>() > CACHE_LIMIT {
+            cache.pop_front();
+        }
+        page.cache = cache;
+        page
+    }
     fn sort(&mut self) {
-        let rows = &self.rows;
-        self.shown.sort_unstable_by(|i, j| {
+        Self::sort_rows(&self.rows, &mut self.shown, self.sort, self.reverse)
+    }
+    fn sort_rows(rows: &[Usage], shown: &mut [usize], sort: Order, reverse: bool) {
+        shown.sort_unstable_by(|i, j| {
             let (a, b) = (&rows[*i], &rows[*j]);
-            let order = if self.sort == Order::Name {
+            let order = if sort == Order::Name {
                 by_name(a, b)
             } else {
                 a.totals.bytes.cmp(&b.totals.bytes)
             };
-            (if self.reverse { order.reverse() } else { order }).then_with(|| by_name(a, b))
+            (if reverse { order.reverse() } else { order }).then_with(|| by_name(a, b))
         })
     }
     fn append(&mut self, rows: Vec<Usage>) {
+        // 排序期间只暂存新一批, 避免写时复制整份路径列表
+        if self.pending.is_some() {
+            self.queued.extend(rows);
+            return;
+        }
         let base = self.rows.len();
-        self.rows.extend(rows);
+        self.bytes += rows
+            .iter()
+            .map(|r| r.path.capacity() + std::mem::size_of::<Usage>() * 2 + 16)
+            .sum::<usize>();
+        Arc::make_mut(&mut self.rows).extend(rows);
         self.include_from(base);
     }
     fn include_from(&mut self, base: usize) {
-        let q = self.query.to_lowercase();
-        self.shown.extend(
-            (base..self.rows.len()).filter(|i| {
-                q.is_empty() || basename(&self.rows[*i].path).to_lowercase().contains(&q)
-            }),
-        );
+        if self.query.is_empty() {
+            self.shown.extend(base..self.rows.len());
+        } else {
+            let q = self.query.to_lowercase();
+            self.shown.extend(
+                (base..self.rows.len())
+                    .filter(|&i| basename(&self.rows[i].path).to_lowercase().contains(&q)),
+            );
+        }
     }
-    pub(crate) fn filter(&mut self, q: &str) {
+    fn finish_rebuild(&mut self, shown: Vec<usize>) -> bool {
+        let stale = self
+            .pending
+            .take()
+            .is_some_and(|v| v.load(Ordering::Acquire));
+        if !stale {
+            self.shown = shown;
+        }
+        if !self.queued.is_empty() {
+            let queued = std::mem::take(&mut self.queued);
+            self.append(queued);
+        }
+        stale
+    }
+    fn rebuild(&mut self, cx: &mut Context<Workspace>) {
+        if let Some(active) = &self.pending {
+            // 同一标签只运行一个排序任务, 结束后合并处理最新筛选和排序
+            active.store(true, Ordering::Release);
+            return;
+        }
+        if self.rows.len() < BACKGROUND_ROWS {
+            self.shown.clear();
+            self.include_from(0);
+            self.sort();
+            return;
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        self.pending = Some(token.clone());
+        let rows = self.rows.clone();
+        let (sort, reverse) = (self.sort, self.reverse);
+        let q = self.query.to_lowercase();
+        let job = cx.background_spawn(async move {
+            let mut shown = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                if i % 256 == 0 && token.load(Ordering::Acquire) {
+                    break;
+                }
+                if q.is_empty() || basename(&row.path).to_lowercase().contains(&q) {
+                    shown.push(i);
+                }
+            }
+            if !token.load(Ordering::Acquire) {
+                Self::sort_rows(&rows, &mut shown, sort, reverse);
+            }
+            (token, shown)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (token, shown) = job.await;
+            let _ = weak.update(cx, |ws, cx| {
+                if let Some(page) = ws
+                    .panes
+                    .iter_mut()
+                    .flat_map(|p| p.tabs.iter_mut())
+                    .filter_map(|t| t.analysis.as_mut())
+                    .find(|p| p.pending.as_ref().is_some_and(|v| Arc::ptr_eq(v, &token)))
+                {
+                    if page.finish_rebuild(shown) {
+                        page.rebuild(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn filter(&mut self, q: &str, cx: &mut Context<Workspace>) {
         if self.query == q {
             return;
         }
         self.query = q.into();
         self.selected = None;
-        self.shown.clear();
-        self.include_from(0);
-        self.sort();
+        self.rebuild(cx);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
-    fn sort_by(&mut self, order: Order) {
+    fn sort_by(&mut self, order: Order, cx: &mut Context<Workspace>) {
         self.reverse = if self.sort == order {
             !self.reverse
         } else {
             order != Order::Name
         };
         self.sort = order;
-        self.sort();
+        self.rebuild(cx);
     }
 }
 impl Workspace {
@@ -110,7 +248,9 @@ impl Workspace {
         if self.privacy.active() {
             return;
         }
-        let id = self.active;
+        self.open_usage_in(self.active, path, w, cx);
+    }
+    fn open_usage_in(&mut self, id: PaneId, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self
             .pane(id)
             .tabs
@@ -142,18 +282,13 @@ impl Workspace {
         let pane = &mut self.panes[id.index()];
         let tab = pane.tab_mut();
         let refresh = matches!(intent, Intent::Refresh);
+        let from = tab.path().to_owned();
         let Some(req) = tab.navigation.begin(intent) else {
             return;
         };
         tab.navigation.complete(req.id, true);
-        let mut page = Box::<Analysis>::default();
-        if let Some(old) = &tab.analysis {
-            page.sort = old.sort;
-            page.reverse = old.reverse;
-            if refresh {
-                page.query = old.query.clone()
-            }
-        }
+        let page = Analysis::navigate(tab.analysis.take(), from, &req.path, refresh);
+        let cached = page.cached;
         let stop = page.stop.clone();
         let paused = page.paused.clone();
         tab.analysis = Some(page);
@@ -163,6 +298,9 @@ impl Workspace {
         self.sync_watch(id, w, cx);
         self.remember(w);
         cx.notify();
+        if cached {
+            return;
+        }
         let api = self.browser.platform.clone();
         let start = cx.background_spawn(async move { Scan::open(api.as_ref(), &req.path) });
         cx.spawn(async move |weak, cx| {
@@ -205,9 +343,20 @@ impl Workspace {
                     page.busy = !done;
                     match &state {
                         Ok(scan) => {
+                            if done {
+                                page.finished = Some(Instant::now());
+                            }
                             page.totals = scan.totals();
-                            page.append(rows);
-                            if done || page.shown.len() < 4096 {
+                            let changed = !rows.is_empty();
+                            if changed {
+                                page.append(rows);
+                            }
+                            if done && page.rows.len() >= BACKGROUND_ROWS {
+                                page.rebuild(cx);
+                            } else if changed
+                                && page.pending.is_none()
+                                && page.shown.len() < BACKGROUND_ROWS
+                            {
                                 page.sort()
                             }
                         }
@@ -307,6 +456,53 @@ impl Workspace {
                     .text_color(p.accent)
                     .child(format!("{}  {}", tr("逻辑大小"), format_size(totals.bytes))),
             );
+        if let Some(parent) = self.pane(id).tab().path().parent().map(Path::to_owned) {
+            let (history, i) = self.pane(id).tab().navigation.history();
+            let back = i > 0 && history[i - 1] == parent;
+            actions = actions.child(
+                div()
+                    .id(("usage-up", id.index()))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .rounded(theme::RADIUS)
+                    .p(px(4.))
+                    .hover(move |d| d.bg(p.hover))
+                    .child(icon("up").size(px(16.)))
+                    .when(width > 550., |d| d.child(tr("返回上级")))
+                    .tooltip(|w, cx| Tooltip::new(tr("返回上级")).build(w, cx))
+                    .on_click(cx.listener(move |ws, _, w, cx| {
+                        ws.run_usage(
+                            id,
+                            if back {
+                                Intent::Back
+                            } else {
+                                Intent::Open(parent.clone())
+                            },
+                            w,
+                            cx,
+                        )
+                    })),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id(("usage-picker", id.index()))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .rounded(theme::RADIUS)
+                .p(px(4.))
+                .hover(move |d| d.bg(p.hover))
+                .child(icon("folder").size(px(16.)))
+                .when(width > 650., |d| d.child(tr("切换位置")))
+                .tooltip(|w, cx| Tooltip::new(tr("选择磁盘或文件夹")).build(w, cx))
+                .on_click(cx.listener(move |ws, _, w, cx| ws.choose_usage(id, w, cx))),
+        );
         if page.busy {
             actions = actions
                 .child(
@@ -324,7 +520,7 @@ impl Workspace {
                         if let Some(a) = &mut ws.panes[id.index()].tab_mut().analysis {
                             a.stop.store(true, Ordering::Release);
                             a.busy = false;
-                            a.sort();
+                            a.rebuild(cx);
                             cx.notify()
                         }
                     })),
@@ -373,7 +569,7 @@ impl Workspace {
                     .child(format!("{}{arrow}", tr(label)))
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         if let Some(page) = &mut ws.panes[id.index()].tab_mut().analysis {
-                            page.sort_by(order);
+                            page.sort_by(order, cx);
                             cx.notify()
                         }
                     })),
@@ -381,6 +577,8 @@ impl Workspace {
         }
         let status = if !page.error.is_empty() {
             page.error.clone()
+        } else if page.pending.is_some() {
+            tr("正在处理...").into()
         } else if stopped {
             tr("已取消, 仅显示已统计部分").into()
         } else if paused && page.busy {
@@ -409,6 +607,9 @@ impl Workspace {
                     .pb_2()
                     .text_color(p.muted)
                     .child(details_count(totals))
+                    .when(page.cached, |d| {
+                        d.child(div().text_color(p.muted).child(tr("缓存结果")))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -427,11 +628,19 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_color(p.muted)
-                    .child(if page.busy || stopped || !page.error.is_empty() {
-                        status.clone()
-                    } else {
-                        tr("没有匹配项目").into()
-                    }),
+                    .child(
+                        if page.busy || stopped || page.pending.is_some() || !page.error.is_empty()
+                        {
+                            status.clone()
+                        } else if page.rows.is_empty() && totals.denied == 0 && totals.skipped == 0
+                        {
+                            tr("此文件夹为空").into()
+                        } else if page.query.is_empty() {
+                            tr("没有可显示的项目").into()
+                        } else {
+                            tr("没有匹配项目").into()
+                        },
+                    ),
             );
         } else {
             let scroll = page.scroll.clone();
@@ -592,5 +801,85 @@ impl Workspace {
                         .child(tr("按文件长度统计, 非实际磁盘占用")),
                 ),
         )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{Analysis, CACHE_AGE, CACHE_LIMIT, Instant, Ordering, Path};
+    fn complete() -> Box<Analysis> {
+        let mut a = Box::<Analysis>::default();
+        a.finished = Some(Instant::now());
+        a.busy = false;
+        a
+    }
+    #[test]
+    fn usage_navigation_reuses_only_finished_snapshots_and_refresh_invalidates() {
+        let mut old = complete();
+        old.sort = super::Order::Name;
+        old.reverse = false;
+        old.query = "match".into();
+        let mut child = Analysis::navigate(Some(old), "a".into(), Path::new("a/b"), false);
+        assert!(child.busy && child.sort == super::Order::Name && !child.reverse);
+        child.finished = Some(Instant::now());
+        child.busy = false;
+        let back = Analysis::navigate(Some(child), "a/b".into(), Path::new("a"), false);
+        assert!(back.cached && !back.busy && back.sort == super::Order::Name && !back.reverse);
+        assert_eq!(back.query, "match");
+        let new = Analysis::navigate(Some(back), "a".into(), Path::new("a"), true);
+        assert!(new.busy && !new.cached && new.cache.is_empty());
+        for case in 0..7 {
+            let mut a = complete();
+            match case {
+                0 => a.finished = Instant::now().checked_sub(CACHE_AGE),
+                1 => a.error = "error".into(),
+                2 => a.stop.store(true, Ordering::Release),
+                3 => a.bytes = CACHE_LIMIT + 1,
+                4 => a.totals.denied = 1,
+                5 => a.pending = Some(Default::default()),
+                _ => a.busy = true,
+            }
+            let next = Analysis::navigate(Some(a), "a".into(), Path::new("b"), false);
+            assert!(next.cache.is_empty());
+        }
+    }
+    #[test]
+    fn active_sort_keeps_rows_shared_and_rejects_obsolete_filters() {
+        let mut page = complete();
+        let item = |name: &str| super::Usage {
+            path: name.into(),
+            folder: false,
+            totals: Default::default(),
+        };
+        page.append(vec![item("a"), item("b")]);
+        let snapshot = page.rows.clone();
+        page.pending = Some(Default::default());
+        page.append(vec![item("c")]);
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &page.rows));
+        drop(snapshot);
+        assert!(!page.finish_rebuild(vec![1, 0]));
+        assert_eq!(page.shown, vec![1, 0, 2]);
+        page.pending = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert!(page.finish_rebuild(vec![0]));
+        assert_eq!(page.shown, vec![1, 0, 2]);
+        assert!(page.pending.is_none());
+        assert!(page.queued.is_empty());
+    }
+    #[test]
+    fn bounded_history_has_no_nested_caches() {
+        let mut a = complete();
+        for i in 0..12 {
+            a.busy = false;
+            a.finished = Some(Instant::now());
+            a = Analysis::navigate(
+                Some(a),
+                i.to_string().into(),
+                Path::new(&(i + 1).to_string()),
+                false,
+            );
+        }
+        assert_eq!(a.cache.len(), 8);
+        assert!(a.cache.iter().all(|(_, p)| p.cache.is_empty()));
     }
 }

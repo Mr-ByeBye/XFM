@@ -1,9 +1,9 @@
 //! 只读取 OOXML 内部的属性表, 不展开正文或跟随关系链接
 use super::{File, Path, SortKey, SortKey::*, checked};
-use crate::zip_format::{Directory, Record, word};
+use crate::zip_format::{Directory, Record};
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek},
 };
 
 const LIMIT: u64 = 128 * 1024;
@@ -29,9 +29,7 @@ pub fn office_properties(path: &Path, keys: &[SortKey], out: &mut HashMap<SortKe
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return;
     };
-    if !["docx", "xlsx", "pptx"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
+    if xfm_core::office_family(&ext.to_ascii_lowercase()).is_none()
         || !CORE.iter().chain(APP).any(|(k, _)| keys.contains(k))
         || !checked(path).is_ok_and(|m| m.is_file())
     {
@@ -88,7 +86,9 @@ fn read(
             if !keys.contains(&key) {
                 continue;
             }
-            let tag = if key == Pages && ext.eq_ignore_ascii_case("pptx") {
+            let tag = if key == Pages
+                && xfm_core::office_family(&ext.to_ascii_lowercase()) == Some("pptx")
+            {
                 "Slides"
             } else {
                 tag
@@ -123,41 +123,7 @@ fn read(
 }
 
 fn member(file: &mut (impl Read + Seek), r: &Record, end: u64) -> Option<String> {
-    if r.flags() & 1 != 0 || r.size > LIMIT || r.packed > LIMIT || r.offset >= end {
-        return None;
-    }
-    file.seek(SeekFrom::Start(r.offset)).ok()?;
-    let mut h = [0; 30];
-    file.read_exact(&mut h).ok()?;
-    if &h[..4] != b"PK\x03\x04"
-        || word(&h, 6).ok()? != r.flags()
-        || word(&h, 8).ok()? != r.method()
-        || usize::from(word(&h, 26).ok()?) != r.name.len()
-    {
-        return None;
-    }
-    let mut name = vec![0; r.name.len()];
-    file.read_exact(&mut name).ok()?;
-    let offset = file
-        .seek(SeekFrom::Current(i64::from(word(&h, 28).ok()?)))
-        .ok()?;
-    if name != r.name || offset.checked_add(r.packed)? > end {
-        return None;
-    }
-    let mut src = file.take(r.packed);
-    let mut data = Vec::with_capacity(r.size as usize);
-    match r.method() {
-        0 if r.size == r.packed => src.read_to_end(&mut data).ok()?,
-        8 => flate2::read::DeflateDecoder::new(src)
-            .take(r.size + 1)
-            .read_to_end(&mut data)
-            .ok()?,
-        _ => return None,
-    };
-    if data.len() as u64 != r.size || crc32fast::hash(&data) != r.crc() {
-        return None;
-    }
-    String::from_utf8(data).ok()
+    String::from_utf8(crate::zip_format::member(file, r, end, LIMIT)?).ok()
 }
 
 #[cfg(test)]

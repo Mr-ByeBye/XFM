@@ -6,6 +6,70 @@ use xfm_core::{
 };
 use xfm_filesystem::SessionStore;
 
+#[test]
+fn each_backup_group_survives_reopening_without_touching_other_groups() {
+    use xfm_core::{DetailColumn, SortKey, TabGroup, rename};
+    use xfm_filesystem::snapshots::{self, Kind};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().to_owned();
+    let current = Session::default();
+    let mut source = current.clone();
+    source.desktop.language = "ja-JP".into();
+    source.desktop.view.hide_column_button = !current.desktop.view.hide_column_button;
+    source.sidebar_visible = !current.sidebar_visible;
+    source.desktop.view.detail_columns[0] = vec![DetailColumn {
+        key: SortKey::Name,
+        width: Some(145),
+    }];
+    source.home_directory = Some(root.clone());
+    let tabs = vec![TabState {
+        path: root.clone(),
+        ..Default::default()
+    }];
+    source.tab_groups.push(TabGroup {
+        tabs: tabs.clone(),
+        color: Default::default(),
+        name: "group".into(),
+        current: 0,
+    });
+    source.panes[0].tabs = tabs;
+    source.desktop.quick_tools.tags.push(("tag".into(), 1));
+    source.rename_presets.push(rename::Preset {
+        title: "preset".into(),
+        rule: Default::default(),
+    });
+    source.desktop.network_locations.push(root.join("location"));
+    source.desktop.quick_tools.recent.push("recent".into());
+    let import =
+        snapshots::inspect(&snapshots::export(&source, &root, Kind::Manual).unwrap()).unwrap();
+    for bit in 0..snapshots::LABELS.len() {
+        let dir = root.join(bit.to_string());
+        fs::create_dir(&dir).unwrap();
+        let next = import.apply(&current, 1 << bit).unwrap();
+        let (store, _) = SessionStore::open(&dir).unwrap();
+        store.save(&next).unwrap();
+        drop(store);
+        let (_store, after) = SessionStore::open(&dir).unwrap();
+        let s = after.session;
+        let different = [
+            s.desktop.language != current.desktop.language,
+            s.desktop.view.hide_column_button != current.desktop.view.hide_column_button,
+            s.sidebar_visible != current.sidebar_visible,
+            s.desktop.view.detail_columns != current.desktop.view.detail_columns,
+            s.home_directory != current.home_directory,
+            s.tab_groups != current.tab_groups,
+            s.panes != current.panes,
+            s.desktop.quick_tools.tags != current.desktop.quick_tools.tags,
+            !s.rename_presets.is_empty(),
+            s.desktop.network_locations != current.desktop.network_locations,
+            s.desktop.quick_tools.recent != current.desktop.quick_tools.recent,
+        ];
+        for (i, changed) in different.iter().enumerate() {
+            assert_eq!(*changed, bit == i, "selected group {bit}, field {i}");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn search_scope_and_hint_survive_a_profile_restart() {
@@ -198,7 +262,12 @@ fn clean_session_uses_preview_defaults() {
     assert!(desktop.show_capacity && view.compact_drives);
     assert!(!desktop.direct_folder && !view.drive_one_line && view.capacity_total.is_none());
     assert!(!view.capacity_inside && !view.capacity_used && !view.capacity_percent);
-    assert!(desktop.quick_preview && view.document_line_numbers && view.code_line_numbers);
+    assert!(
+        desktop.quick_preview
+            && view.document_line_numbers
+            && view.code_line_numbers
+            && view.hex_line_numbers
+    );
     assert_eq!(desktop.delete_mode, xfm_core::DeleteMode::Recycle);
     assert!(!desktop.confirm_move);
     assert!(s.windows_shell_menu_follows_theme && !s.windows_shell_terminals);
@@ -379,6 +448,7 @@ fn older_sessions_get_default_preferences_and_new_choices_round_trip() {
         windows.color_icons = false;
         windows.document_line_numbers = false;
         windows.code_line_numbers = false;
+        windows.hex_line_numbers = false;
         windows.collection_in_tools = true;
         windows.station_height = Some(238);
         for (i, key) in [

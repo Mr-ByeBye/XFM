@@ -178,6 +178,37 @@ fn swap(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 impl MacInstall {
+    // 先交换应用包再按原路径启动, 避免 Launch Services 将请求转发给即将退出的旧进程
+    pub fn install_and_launch<T>(
+        self,
+        launch: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let app = self.app.clone();
+        let candidate = self.stage.path().join("XFM.app");
+        let next = identity(&candidate)?;
+        let old = self.previous;
+        let backup = self.install()?;
+        let unchanged = |path: &Path, expected: [Stamp; 2]| -> io::Result<bool> {
+            let actual = identity(path)?;
+            // 交换目录会改变包根目录的 ctime
+            Ok(actual[0].0 == expected[0].0
+                && actual[0].1 == expected[0].1
+                && actual[1] == expected[1])
+        };
+        if !unchanged(&app, next)? {
+            return Err(invalid());
+        }
+        match launch(&app.join(EXE)) {
+            Ok(child) => Ok(child),
+            Err(e) => {
+                if !unchanged(&app, next)? || !unchanged(&backup, old)? {
+                    return Err(invalid());
+                }
+                swap(&app, &backup)?;
+                Err(e)
+            }
+        }
+    }
     pub fn install(self) -> io::Result<PathBuf> {
         let candidate = self.stage.path().join("XFM.app");
         if identity(&self.app)? != self.previous || inventory(&candidate)? != self.verified {
@@ -214,11 +245,68 @@ mod tests {
         fs::write(plan.stage.path().join("XFM.app/extra"), b"changed").unwrap();
         assert!(plan.install().is_err());
         assert_eq!(old, identity(&app).unwrap());
+        let failed = stage(&r, &image, &app).unwrap().install_and_launch(|exe| {
+            assert_eq!(exe, app.join(EXE));
+            assert_ne!(identity(&app)?[0].1, old[0].1);
+            Err::<(), _>(io::Error::other("test launch failure"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "test launch failure");
+        assert_eq!(identity(&app).unwrap()[0].1, old[0].1);
         let backup = stage(&r, &image, &app).unwrap().install().unwrap();
         assert_ne!(identity(&app).unwrap()[0].1, old[0].1);
         check_bundle(&app, &version()).unwrap();
         swap(&app, &backup).unwrap();
         assert_eq!(identity(&app).unwrap()[0].1, old[0].1);
+        // 启动真实的签名程序, 发送取消字节以在读取配置和打开窗口之前结束
+        let mut child = stage(&r, &image, &app)
+            .unwrap()
+            .install_and_launch(|exe| {
+                Command::new(exe)
+                    .arg("--xfm-restart-wait")
+                    .stdin(Stdio::piped())
+                    .spawn()
+            })
+            .unwrap();
+        assert_ne!(identity(&app).unwrap()[0].1, old[0].1);
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert!(child.wait().unwrap().success());
+        // 通过关闭管道模拟旧进程正常退出, 只启动隔离测试目录内的副本
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("restart.log");
+        let home = root.join("Home");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("example.txt"), b"test").unwrap();
+        let mut child = stage(&r, &image, &app)
+            .unwrap()
+            .install_and_launch(|exe| {
+                Command::new(exe)
+                    .arg("--xfm-restart-wait")
+                    .env("XFM_BROWSE_PROBE", "1")
+                    .env("HOME", &home)
+                    .env("XFM_SESSION_DIR", root.join("session"))
+                    .stdin(Stdio::piped())
+                    .stderr(fs::File::create(&log)?)
+                    .spawn()
+            })
+            .unwrap();
+        let first_frame =
+            || fs::read_to_string(&log).is_ok_and(|s| s.contains("XFM_START first_frame_ms="));
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let premature = first_frame() || child.try_wait().unwrap().is_some();
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while !first_frame()
+            && child.try_wait().unwrap().is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let opened = first_frame();
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
+        assert!(!premature && opened);
         r.digest = "0".repeat(64);
         assert!(stage(&r, &image, &app).is_err());
     }

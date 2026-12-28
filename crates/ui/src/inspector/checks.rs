@@ -400,7 +400,13 @@ impl Render for Checks {
                     .text_color(p.muted)
                     .child(status),
             )
-            .when(batch, |d| d.child(close_button()));
+            .when(batch, |d| {
+                d.child(
+                    button("close-report", "关闭")
+                        .primary()
+                        .on_click(|_, w, _| w.remove_window()),
+                )
+            });
         div()
             .flex()
             .flex_col()

@@ -22,7 +22,7 @@ struct Row {
     height: Pixels,
     ascent: Pixels,
     descent: Pixels,
-    pieces: Vec<(usize, ShapedLine)>,
+    pieces: Vec<(usize, Pixels, ShapedLine)>,
 }
 pub(super) enum Hit {
     Plain(TextLayout),
@@ -50,16 +50,15 @@ impl Hit {
         else {
             return 0;
         };
-        let mut x = p.x - row.x;
         let mut end = 0;
-        for (i, g) in &row.pieces {
+        for (i, offset, g) in &row.pieces {
+            let x = p.x - row.x - *offset;
             if x <= px(0.) {
                 return *i;
             }
             if x < g.width {
                 return i + g.closest_index_for_x(x);
             }
-            x -= g.width;
             end = i + g.text.len();
         }
         end
@@ -71,6 +70,7 @@ pub(super) struct Paragraph {
     pub align: Align,
     pub indent: Pixels,
     pub spacing: Option<f32>,
+    pub tabs: Option<std::sync::Arc<[f32]>>,
     pub scale: f32,
     pub layout: Rc<RefCell<Lines>>,
 }
@@ -93,7 +93,27 @@ impl Paragraph {
             while start < end {
                 // 每次只对有限的字符做宽度探测, 避免在窄窗中反复塑形整段剩余正文.
                 let stop = self.text.floor_char_boundary((start + 512).min(end));
-                let part = &self.text[start..stop];
+                let mut part = &self.text[start..stop];
+                if let Some(tabs) = &self.tabs
+                    && let Some(index) = part.find('\t')
+                {
+                    if index == 0 {
+                        let cursor = row.x + row.width;
+                        let next = tabs
+                            .iter()
+                            .map(|x| px(x * self.scale))
+                            .find(|x| *x > cursor)
+                            .unwrap_or(cursor + size);
+                        if next + size > width && !row.pieces.is_empty() {
+                            l.rows.push(std::mem::take(&mut row));
+                        } else {
+                            row.width = (next - row.x).min(width * 0.95);
+                        }
+                        start += 1;
+                        continue;
+                    }
+                    part = &part[..index];
+                }
                 let shape = |s: &str| {
                     w.text_system().shape_line(
                         s.to_owned().into(),
@@ -132,6 +152,7 @@ impl Paragraph {
                     } else {
                         shape(&part[..n])
                     };
+                    let offset = row.width;
                     row.width += glyphs.width;
                     row.ascent = row.ascent.max(glyphs.ascent);
                     row.descent = row.descent.max(glyphs.descent);
@@ -141,7 +162,7 @@ impl Paragraph {
                         None => size * 1.45,
                     };
                     row.height = row.height.max(line).max(row.ascent + row.descent);
-                    row.pieces.push((start, glyphs));
+                    row.pieces.push((start, offset, glyphs));
                     start += n;
                 }
                 if n < part.len() {
@@ -197,6 +218,7 @@ impl Element for Paragraph {
             align: self.align,
             indent: self.indent,
             spacing: self.spacing,
+            tabs: self.tabs.clone(),
             scale: self.scale,
             layout: self.layout.clone(),
         });
@@ -238,8 +260,8 @@ impl Element for Paragraph {
             if y + row.height < mask.top() || y > mask.bottom() {
                 continue;
             }
-            let mut x = b.left() + row.x;
-            for (_, g) in &row.pieces {
+            for (_, offset, g) in &row.pieces {
+                let x = b.left() + row.x + *offset;
                 let dy = (row.ascent - row.descent - g.ascent + g.descent) / 2.;
                 let origin = point(x.round(), (y + dy).round());
                 if let Err(err) = g
@@ -248,7 +270,6 @@ impl Element for Paragraph {
                 {
                     eprintln!("文档预览绘制失败: {err}");
                 }
-                x += g.width;
             }
         }
     }

@@ -37,7 +37,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const REPLY: i32 = 0x58460000;
 const MAX_PATH_UNITS: usize = 32_766;
 
-fn encode(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn encode(path: &Path) -> io::Result<Vec<u8>> {
     let name: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -51,7 +51,7 @@ fn encode(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(mut input: impl Read) -> io::Result<Vec<u16>> {
+pub(super) fn decode(mut input: impl Read) -> io::Result<Vec<u16>> {
     let mut len = [0; 2];
     input.read_exact(&mut len)?;
     let len = u16::from_le_bytes(len) as usize;

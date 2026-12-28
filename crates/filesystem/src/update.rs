@@ -128,7 +128,12 @@ fn latest(bytes: &[u8], current: &str) -> io::Result<Option<Release>> {
     )
     .map(Some)
 }
-fn fetch(url: &str, limit: u64, seconds: &str) -> io::Result<Vec<u8>> {
+fn fetch(
+    url: &str,
+    limit: u64,
+    seconds: &str,
+    mut progress: impl FnMut(u8),
+) -> io::Result<Vec<u8>> {
     #[cfg(windows)]
     let mut curl = {
         use std::os::windows::process::CommandExt;
@@ -171,22 +176,34 @@ fn fetch(url: &str, limit: u64, seconds: &str) -> io::Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .spawn()?;
     let mut bytes = vec![];
-    let read = child
-        .stdout
-        .take()
-        .ok_or_else(invalid)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes);
+    let read = (|| -> io::Result<u64> {
+        let mut stream = child.stdout.take().ok_or_else(invalid)?.take(limit + 1);
+        let mut buf = [0u8; 32768];
+        let mut last = 0;
+        loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            let percent = (bytes.len() as u64 * 100 / limit).min(99) as u8;
+            if percent != last {
+                progress(percent);
+                last = percent;
+            }
+        }
+        Ok(bytes.len() as u64)
+    })();
     if !child.wait()?.success() {
         return Err(io::Error::other("GitHub"));
     }
-    if read? as u64 > limit {
+    if read? > limit {
         return Err(invalid());
     }
     Ok(bytes)
 }
 pub fn check() -> io::Result<Option<Release>> {
-    latest(&fetch(API, 4 * 1024 * 1024, "20")?, &version())
+    latest(&fetch(API, 4 * 1024 * 1024, "20", |_| {})?, &version())
 }
 fn load(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
@@ -209,6 +226,13 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 pub fn download(r: &Release, root: &Path) -> io::Result<PathBuf> {
+    download_with_progress(r, root, |_| {})
+}
+pub fn download_with_progress(
+    r: &Release,
+    root: &Path,
+    progress: impl FnMut(u8),
+) -> io::Result<PathBuf> {
     let dir = root.join("updates");
     fs::create_dir_all(&dir)?;
     if !dir.symlink_metadata()?.is_dir() {
@@ -222,7 +246,7 @@ pub fn download(r: &Release, root: &Path) -> io::Result<PathBuf> {
             "https://github.com/Mr-ByeBye/XFM/releases/download/{}/{}",
             r.tag, r.name
         );
-        let bytes = fetch(&url, r.size, "180")?;
+        let bytes = fetch(&url, r.size, "180", progress)?;
         r.verify(&bytes)?;
         save(&path, &bytes)?;
     }

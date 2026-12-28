@@ -66,6 +66,8 @@ color_assets!(
     "folder-path-lock",
     "font",
     "forward",
+    "git-branch",
+    "grip",
     "hidden",
     "hidden-off",
     "history",
@@ -80,7 +82,9 @@ color_assets!(
     "list",
     "lock",
     "menu-color",
+    "menu-complete",
     "menu-cut",
+    "menu-mac",
     "menu-more",
     "menu-share",
     "menu-warning",
@@ -108,6 +112,8 @@ color_assets!(
     "sidebar-right",
     "single",
     "slides",
+    "space-free",
+    "space-used",
     "stacked",
     "star",
     "sun",
@@ -122,7 +128,9 @@ color_assets!(
     "theme",
     "trash",
     "tree",
+    "unlock",
     "up",
+    "update-alert",
     "view-details",
     "view-large",
     "view-list",
@@ -170,6 +178,14 @@ const ICONS: &[(&str, &str)] = &[
     ("menu-color", "M3 20l4-1L20 6l-3-3L4 16zM14 6l3 3M12 21h9"),
     ("menu-share", "M12 15V3m-4 4 4-4 4 4M7 10H4v11h16V10h-3"),
     ("menu-more", "M3 12h2m6 0h2m6 0h2"),
+    (
+        "menu-complete",
+        "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM3 8h18M7 12h1m3 0h6M7 16h1m3 0h6",
+    ),
+    (
+        "menu-mac",
+        "M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9z",
+    ),
     ("menu-windows", "M3 4l18-2v20L3 20zM11 3v18M3 12h18"),
     (
         "disc",
@@ -275,6 +291,7 @@ const ICONS: &[(&str, &str)] = &[
     ("plus", "M12 5v14M5 12h14"),
     ("close", "m6 6 12 12M18 6 6 18"),
     ("lock", "M6 10h12v10H6zM8 10V7a4 4 0 0 1 8 0v3m-4 4v2"),
+    ("unlock", "M4 10h12v10H4zM13 10V7a4 4 0 0 1 8 0M10 14v2"),
     ("window-minimize", "M5 12h14"),
     ("window-maximize", "M5 5h14v14H5z"),
     ("window-restore", "M5 8h11v11H5zM8 8V5h11v11h-3"),
@@ -289,6 +306,10 @@ const ICONS: &[(&str, &str)] = &[
         "M2 4h20v16H2zM9 4v16m6-16v16M4.5 8h2m-2 4h2m5-2h1m5 4h2",
     ),
     ("down", "m6 9 6 6 6-6"),
+    (
+        "git-branch",
+        "M6 8v8m0-2c0-4 12 0 12-6M3 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 19a3 3 0 1 0 6 0a3 3 0 1 0-6 0M15 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+    ),
     ("check", "m5 12 4 4L19 6"),
     (
         "folder",
@@ -347,6 +368,14 @@ const ICONS: &[(&str, &str)] = &[
         "link-browse",
         "M2 19V5h7v14H2Zm13 0V5h7v14h-7ZM6 12h12M4 12l2-2m-2 2 2 2m14-2-2-2m2 2-2 2",
     ),
+    (
+        "space-free",
+        "M10 3a9 9 0 1 0 11 11H10zM14 3v7h7a8 8 0 0 0-7-7zM16 6l2 2",
+    ),
+    (
+        "space-used",
+        "M10 3a9 9 0 1 0 11 11H10zM14 3v7h7a8 8 0 0 0-7-7zM7.5 7v9m-2-6v4m4 2.5v2m2.5-2h4",
+    ),
     ("stacked", "M3 5h18v14H3zm0 7h18"),
     (
         "compare-panes",
@@ -373,6 +402,11 @@ const ICONS: &[(&str, &str)] = &[
         "tag",
         "M3 4h9l9 9-8 8-10-10zM7 8a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
     ),
+    (
+        "update-alert",
+        "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 5v6m0 4h.01",
+    ),
+    ("grip", "M8 5h1m6 0h1M8 12h1m6 0h1M8 19h1m6 0h1"),
     ("info", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 8v5m0-8h.01"),
     (
         "preview-video",
@@ -463,7 +497,7 @@ pub(crate) struct Glyph {
     name: &'static str,
     style: gpui::StyleRefinement,
     tint: Option<gpui::Hsla>,
-    monochrome: bool,
+    color_override: Option<bool>,
 }
 
 pub fn icon(name: &'static str) -> Glyph {
@@ -471,7 +505,7 @@ pub fn icon(name: &'static str) -> Glyph {
         name,
         style: Default::default(),
         tint: None,
-        monochrome: false,
+        color_override: None,
     }
     .size(px(15.))
     .flex_shrink_0()
@@ -479,7 +513,12 @@ pub fn icon(name: &'static str) -> Glyph {
 
 impl Glyph {
     pub fn monochrome(mut self, value: bool) -> Self {
-        self.monochrome = value;
+        self.color_override = value.then_some(false);
+        self
+    }
+
+    pub(crate) fn colored(mut self, value: bool) -> Self {
+        self.color_override = Some(value);
         self
     }
 }
@@ -501,8 +540,7 @@ impl gpui::RenderOnce for Glyph {
         } else {
             self.name
         };
-        if !self.monochrome
-            && color_enabled(cx)
+        if self.color_override.unwrap_or_else(|| color_enabled(cx))
             && let Ok(i) = COLORS.binary_search_by_key(&color_name, |(name, _, _)| *name)
         {
             // img 保留 SVG 原色, 按固定资源名复用 GPUI 图片缓存

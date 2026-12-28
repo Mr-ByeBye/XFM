@@ -238,8 +238,9 @@ impl Platform for Mac {
         view: std::ptr::NonNull<std::ffi::c_void>,
         point: (f64, f64),
         items: &[xfm_platform::MacMenuItem],
+        color_icons: Option<bool>,
     ) -> io::Result<Option<usize>> {
-        unsafe { context_menu::show(view, point, items) }
+        unsafe { context_menu::show(view, point, items, color_icons) }
     }
 
     unsafe fn mac_window_directory(

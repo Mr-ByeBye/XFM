@@ -86,12 +86,15 @@ impl Baseline {
         Ok(())
     }
 
-    fn checked(&self, path: &Path) -> io::Result<Checked> {
-        let id = match self {
+    fn identity(&self) -> u128 {
+        match self {
             Self::Full(hash) => hash.id,
             #[cfg(windows)]
             Self::Watched { id, .. } => *id,
-        };
+        }
+    }
+    fn checked(&self, path: &Path) -> io::Result<Checked> {
+        let id = self.identity();
         // 先阻止新写入, 再判断从编辑开始至今是否一直有效, 消除交接窗口.
         let input = Checked::open(path, id)?;
         self.check_watch()?;
@@ -110,7 +113,7 @@ impl Baseline {
 }
 
 #[cfg(windows)]
-fn identity(file: &File) -> io::Result<u128> {
+pub(super) fn identity(file: &File) -> io::Result<u128> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
@@ -124,7 +127,7 @@ fn identity(file: &File) -> io::Result<u128> {
         | u128::from(info.nFileIndexLow))
 }
 #[cfg(unix)]
-fn identity(file: &File) -> io::Result<u128> {
+pub(super) fn identity(file: &File) -> io::Result<u128> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     Ok((u128::from(meta.dev()) << 64) | u128::from(meta.ino()))
@@ -244,8 +247,15 @@ impl<'a> Pump<'a> {
 pub(super) fn fingerprint(file: &mut File, stop: &AtomicBool) -> io::Result<(u64, Signature)> {
     tracked(file, stop, None)
 }
-pub(super) fn import(path: &Path, progress: &Progress) -> io::Result<(u64, Signature)> {
+pub(super) fn import(
+    path: &Path,
+    progress: &Progress,
+    archive: &Baseline,
+) -> io::Result<(u64, Signature)> {
     let mut file = source(path)?;
+    if identity(&file)? == archive.identity() {
+        return Err(InvalidInput.into());
+    }
     progress.stage(Phase::Importing, file.metadata()?.len());
     tracked(&mut file, &progress.stop, Some(progress))
 }
@@ -383,6 +393,7 @@ impl Plan {
                 input.confirm(&self.path)?;
                 self.baseline.check_watch()?;
             }
+            Source::Folder(_) => return Err(InvalidInput.into()),
             Source::Local(path, expected) => {
                 let mut file = source(path)?;
                 if identity(&file)? != expected.id
@@ -510,6 +521,20 @@ fn write(
                     Expected {
                         local: digest(&entry.local),
                         payload: Verify::Raw(hash),
+                    },
+                )
+            }
+            Source::Folder(folder) => {
+                if !item.name.ends_with('/') || item.size != 0 {
+                    return Err(InvalidData.into());
+                }
+                let (local, r) = metadata::added(&item.name, 0, 0, 0, None, folder.modified)?;
+                output.write_all(&local)?;
+                (
+                    r,
+                    Expected {
+                        local: digest(&local),
+                        payload: Verify::Raw(digest(&[])),
                     },
                 )
             }
@@ -716,6 +741,8 @@ pub(super) fn save(
             recheck(path, *id, stop, progress)?;
         }
     }
+    // 文件内容回读结束后再核对目录, 包括空目录, 避免保存时静默漏收
+    folders::verify_directories(&plan.items, stop)?;
     let original = replace::Original {
         guard: input,
         baseline: &plan.baseline,

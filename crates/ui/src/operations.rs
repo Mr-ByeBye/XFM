@@ -2,6 +2,7 @@ mod batch;
 mod creation;
 mod delete_dialog;
 pub(crate) mod dialog_drag;
+mod dissolve;
 mod history;
 mod notice;
 mod parallel_rename;
@@ -80,6 +81,30 @@ fn brief_error(error: &OperationError) -> String {
     }
 }
 
+fn delete_details(title: &str, error: &OperationError, progress: &str) -> String {
+    let path = xfm_filesystem::operation_display_path(&error.path);
+    let hint = if error.in_use() {
+        xfm_core::tr("项目正在使用, 请关闭相关程序后重试")
+    } else if error.access_denied() {
+        xfm_core::tr("没有删除权限或系统拒绝了操作, 请检查文件夹权限和只读属性")
+    } else if error.kind() == io::ErrorKind::DirectoryNotEmpty {
+        xfm_core::tr("文件夹中仍有内容, 请刷新后检查")
+    } else {
+        error.action
+    };
+    let mut text = format!("{title} | {hint}\n{path}\n{progress}");
+    if let Some(code) = error.reason.raw_os_error() {
+        text.push_str(&format!(
+            "\n{} | {} {code}",
+            error.action,
+            xfm_core::tr("错误代码")
+        ));
+    } else {
+        text.push_str(&format!("\n{} | {}", error.action, error.reason));
+    }
+    text
+}
+
 fn paste_to_entry(tree: bool, hit: Option<&Entry>) -> bool {
     tree || (cfg!(windows) && hit.is_some_and(|row| row.kind == Kind::Directory))
 }
@@ -141,6 +166,8 @@ struct Running {
     deferred_conflict: Option<Conflict>,
     cancelling: bool,
     deleting: bool,
+    recursive_delete: bool,
+    dissolving: bool,
     recycling: bool,
     replay: Option<history::Replay>,
     creation_draft: Option<CreationDraft>,
@@ -800,6 +827,8 @@ impl Workspace {
             original.clone()
         };
         let platform = self.browser.platform.clone();
+        let protect = !self.desktop.allow_nonempty_without_prompt;
+        let skip = self.desktop.skip_delete_prompt[mode as usize];
         self.operations.checking_delete = true;
         let prepare = cx.background_spawn(async move {
             paths.sort_unstable();
@@ -813,10 +842,12 @@ impl Workspace {
                     )
                 })
                 .and_then(|ops| xfm_filesystem::prepare_delete(ops, &parent, &paths, mode));
-            (result, parent, paths)
+            let mut result = result;
+            let eligible = skip && result.as_mut().is_ok_and(|p| p.can_skip_prompt(protect));
+            (result, parent, paths, eligible)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, parent, paths) = prepare.await;
+            let (result, parent, paths, eligible) = prepare.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.operations.checking_delete = false;
                 let tab = this.pane(pane).tab();
@@ -827,7 +858,7 @@ impl Workspace {
                 {
                     return;
                 }
-                let plan = match result {
+                let mut plan = match result {
                     Ok(plan) => plan,
                     Err(error) => {
                         this.show_file_error_details(
@@ -853,6 +884,20 @@ impl Workspace {
                         crate::browser::drive_for(&this.browser.places, &parent),
                         Some(xfm_platform::DriveKind::Removable)
                     );
+                let local = matches!(
+                    crate::browser::drive_for(&this.browser.places, &parent),
+                    Some(xfm_platform::DriveKind::Fixed | xfm_platform::DriveKind::Removable)
+                );
+                if local
+                    && !cloud
+                    && this.desktop.skip_delete_prompt[mode as usize]
+                    && eligible
+                    && (protect || this.desktop.allow_nonempty_without_prompt)
+                {
+                    this.start_file_task(Operation::Delete(plan), mode.label().into(), window, cx);
+                    return;
+                }
+                plan.require_confirmation();
                 delete_dialog::open(
                     plan,
                     mode,
@@ -1391,6 +1436,9 @@ impl Workspace {
             None
         };
         let deleting = matches!(operation, Operation::Delete(_));
+        let dissolving = matches!(operation, Operation::Dissolve(_));
+        let recursive_delete =
+            matches!(&operation,Operation::Delete(plan) if plan.recursive_delete());
         let recycling = matches!(&operation, Operation::Delete(plan) if plan.recycling());
         let creation_draft = match &operation {
             Operation::CreatePaths { plan, .. } => Some(CreationDraft {
@@ -1444,6 +1492,8 @@ impl Workspace {
             deferred_conflict: None,
             cancelling: false,
             deleting,
+            recursive_delete,
+            dissolving,
             recycling,
             replay: None,
             creation_draft,
@@ -1680,6 +1730,10 @@ impl Workspace {
     }
 
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.operations.saving_files() {
+            self.shell_menu_feedback(xfm_core::tr("请等待当前文件操作结束"), cx);
+            return false;
+        }
         if self.confirm_bucket_exit(window, cx) {
             return false;
         }
@@ -1690,7 +1744,7 @@ impl Workspace {
         }) {
             return false;
         }
-        if self.protect_settings_drafts(cx) {
+        if self.protect_settings_drafts(window, cx) {
             return false;
         }
         if self.privacy.active()
@@ -1721,9 +1775,13 @@ impl Workspace {
     }
 
     fn finish_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.protect_tool_writes(cx) {
+            return false;
+        }
         if let Some(h) = self.operations.batch.take() {
             let _ = h.update(cx, |_, w, _| w.remove_window());
         }
+        self.close_tools(cx);
         self.close_preview(cx);
         self.remember(window);
         if self.operations.running.is_none() {
@@ -1769,7 +1827,12 @@ impl Workspace {
             return;
         }
         let moving = self.operations.queue.moving();
-        let done = running.task.progress().processed_files;
+        let progress = running.task.progress();
+        let done = if running.dissolving {
+            progress.completed_roots as u64
+        } else {
+            progress.processed_files
+        };
         if result.is_ok()
             && running.rename_editor.as_ref().is_some_and(|editor| {
                 self.operations
@@ -1786,6 +1849,11 @@ impl Workspace {
                     "已处理 {done} 项, 已创建的项目会保留",
                     &[format!("{}", done)],
                 )
+            } else if running.dissolving {
+                xfm_core::i18n::render(
+                    "解散已完成 {done} 项, 已提交的操作会保留",
+                    &[done.to_string()],
+                )
             } else if moving {
                 xfm_core::i18n::render(
                     "已处理 {done} 项, 已提交的移动会保留",
@@ -1793,11 +1861,13 @@ impl Workspace {
                 )
             } else if running.recycling {
                 xfm_core::i18n::render("已回收 {done} 项, 未自动转为永久删除", &[done.to_string()])
-            } else if running.deleting {
+            } else if running.recursive_delete {
                 xfm_core::i18n::render(
                     "已完成 {done} 个所选项, 未完成的文件夹可能已删除部分内容",
                     &[format!("{}", done)],
                 )
+            } else if running.deleting {
+                xfm_core::i18n::render("已删除 {done} 项", &[done.to_string()])
             } else {
                 xfm_core::i18n::render("已提交 {done} 个文件", &[format!("{}", done)])
             }
@@ -1877,15 +1947,21 @@ impl Workspace {
                 } else {
                     let progress = completed();
                     // 部分删除与恢复风险放在长文件名之前, 防止窄窗口省略警告
-                    if running.deleting {
+                    if running.deleting
+                        && (running.recursive_delete || running.recycling || done > 0)
+                    {
                         summary = format!("{title} | {progress} | {reason}");
                     } else if done > 0 {
                         summary.push_str(&format!(" | {progress}"));
                     }
-                    xfm_core::i18n::render(
-                        "{}未全部完成 | {error} | {}",
-                        &[title.clone(), error.to_string(), progress],
-                    )
+                    if running.deleting && error.recovery.is_none() {
+                        delete_details(title, error, &progress)
+                    } else {
+                        xfm_core::i18n::render(
+                            "{}未全部完成 | {error} | {}",
+                            &[title.clone(), error.to_string(), progress],
+                        )
+                    }
                 };
                 if error.recovery.is_some() {
                     summary = format!("{} | {summary}", xfm_core::tr("需要恢复原文件, 请查看详情"));

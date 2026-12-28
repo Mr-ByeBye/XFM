@@ -148,7 +148,7 @@ fn request_timing() {
             let rx = provider.request(other.clone(), 1536, None, false);
             assert!(matches!(
                 rx.recv_blocking(),
-                Ok(Output::Document(_) | Output::Text(..))
+                Ok(Output::Document(_, None) | Output::Text(..))
             ));
         }
         let start = Instant::now();
@@ -160,8 +160,8 @@ fn request_timing() {
             Output::Archive(a) => a.listing.as_bytes(),
             Output::Info(_, reason) => panic!("{name}: {reason}"),
             Output::Text(slice, _) => slice.doc.text(false).body.as_bytes(),
-            Output::Document(_) => {
-                let Output::Document(doc) = output else {
+            Output::Document(..) => {
+                let Output::Document(doc, _) = output else {
                     unreachable!()
                 };
                 reader = Reader::new(doc);
@@ -215,12 +215,17 @@ fn unknown_local_text_in_window_and_pane_keeps_binary_and_link_fallbacks() {
     }
     let path = dir.path().join("data.unknown");
     fs::write(&path, b"abc\0def").unwrap();
-    assert!(matches!(
-        provider
-            .request(entry(&path), 512, None, false)
-            .recv_blocking(),
-        Ok(Output::Info(..))
-    ));
+    for pane in [false, true] {
+        let rx = if pane {
+            provider.request_pane(entry(&path), 512, false)
+        } else {
+            provider.request(entry(&path), 512, None, false)
+        };
+        let Output::Binary(stamp) = rx.recv_blocking().unwrap() else {
+            panic!("missing binary preview")
+        };
+        assert_eq!(stamp.bytes, 7);
+    }
     fs::write(&path, b"caf\xe9").unwrap();
     let Output::TextOffer(stamp) = provider
         .request(entry(&path), 512, None, false)

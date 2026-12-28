@@ -17,6 +17,8 @@ use crate::{
     window::{Workspace, tool},
 };
 
+mod common;
+
 impl Workspace {
     pub(crate) fn sidebar_right(&self) -> bool {
         self.desktop.sidebar_right
@@ -36,6 +38,9 @@ pub(crate) struct Volumes {
 }
 
 impl Volumes {
+    pub(crate) fn cached_space(&self, path: &std::path::Path) -> Option<xfm_platform::VolumeSpace> {
+        self.values.get(path).copied()
+    }
     pub(crate) fn mounts_changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.started = None;
@@ -146,55 +151,20 @@ impl Workspace {
     }
 }
 
-const VOLUME_HEADING: &str = "volume-heading";
-
-fn capacity_switch(used: bool, p: Palette, cx: &Context<Workspace>) -> gpui::Stateful<Div> {
-    let label = if used {
-        xfm_core::tr("已用")
+fn capacity_switch(used: bool, cx: &Context<Workspace>) -> impl IntoElement {
+    let (symbol, tip) = if used {
+        ("space-used", "当前显示已用空间, 点击切换为剩余空间")
     } else {
-        xfm_core::tr("剩余")
+        ("space-free", "当前显示剩余空间, 点击切换为已用空间")
     };
-    div()
-        .id("space-mode")
-        .whitespace_nowrap()
-        .relative()
-        .flex()
-        .flex_none()
-        .h_full()
-        .items_center()
-        .pr(px(4.))
-        .font_weight(FontWeight::NORMAL)
-        .cursor_default()
-        // GPUI 在布局时确定字色. 悬停只改变两层的可见性, 保持标题和点击范围不动
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_color(p.accent)
-                .opacity(0.)
-                .group_hover(VOLUME_HEADING, |d| d.opacity(1.))
-                .child(icon("swap").size(px(14.)).text_color(p.accent))
-                .child(label),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .justify_end()
-                .items_center()
-                .pr(px(4.))
-                .text_color(p.muted)
-                .group_hover(VOLUME_HEADING, |d| d.opacity(0.))
-                .child(label),
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
+    tool("space-mode", symbol, Some(xfm_core::tr(tip))).on_click(cx.listener(
+        |this, _, window, cx| {
             let view = &mut this.desktop.view;
             view.capacity_used = !view.capacity_used;
             this.remember(window);
             cx.notify();
-        }))
+        },
+    ))
 }
 
 fn capacity_text(
@@ -423,6 +393,8 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
     let allow_tips = true;
     let opts = &workspace.desktop.view;
     let tips = allow_tips && opts.sidebar_layout.tips;
+    let favorite_hover = workspace.dragging_to_favorites();
+    workspace.favorite_bounds.set(None);
     workspace.marks.targets.borrow_mut().clear();
     let p = workspace.palette;
     let current = workspace.pane(workspace.active).tab().path();
@@ -482,6 +454,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                         place.path.clone()
                     };
                     let selected = current == location;
+                    let menu_location = location.clone();
                     let item = location_row(symbol, label.clone(), selected, p)
                         .when(columns > 1 && !dual, layout::compact);
                     let mut tip = location.display().to_string();
@@ -534,22 +507,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                     if let Some(key) = preference_key(place.kind) {
                         let view = cx.weak_entity();
                         item.context_menu(move |menu, _, _| {
-                            let view = view.clone();
-                            menu.item(PopupMenuItem::new(xfm_core::tr("从常用目录移除")).on_click(
-                                move |_, window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        if !this
-                                            .hidden_common_places
-                                            .iter()
-                                            .any(|saved| saved == key)
-                                        {
-                                            this.hidden_common_places.push(key.into());
-                                            this.remember(window);
-                                            cx.notify();
-                                        }
-                                    });
-                                },
-                            ))
+                            common::menu(menu, view.clone(), key, Some(&menu_location))
                         })
                         .into_any_element()
                     } else {
@@ -668,12 +626,41 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                 });
             div()
                 .id(("sidebar-section", group))
+                .when(key == "favorites", |section| {
+                    let bounds = workspace.favorite_bounds.clone();
+                    let section = section
+                        .relative()
+                        .when(favorite_hover, |section| section.bg(p.selected))
+                        .child(
+                            gpui::canvas(
+                                move |b, w, _| {
+                                    let clipped = b.intersect(&w.content_mask().bounds);
+                                    if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
+                                        bounds.set(Some(clipped));
+                                    }
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        );
+                    #[cfg(target_os = "macos")]
+                    let section = section
+                        .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                            style.bg(p.selected)
+                        })
+                        .on_drop(cx.listener(|ws, files: &gpui::ExternalPaths, w, cx| {
+                            if ws.over_favorites(w.mouse_position()) {
+                                ws.favorite_external(files.paths().to_vec(), w, cx);
+                            }
+                        }));
+                    section
+                })
                 .pb(px(if collapsed { 2. } else { 10. }))
                 .child(
                     div()
                         .px(theme::GAP)
                         .h(theme::ROW)
-                        .when(show_switch, |heading| heading.group(VOLUME_HEADING))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -740,11 +727,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                             },
                         )
                         .when(show_switch, |heading| {
-                            heading.child(capacity_switch(
-                                workspace.desktop.view.capacity_used,
-                                p,
-                                cx,
-                            ))
+                            heading.child(capacity_switch(workspace.desktop.view.capacity_used, cx))
                         })
                         .when(group == 0, |heading| {
                             heading.child(
@@ -877,26 +860,7 @@ pub fn render(workspace: &Workspace, width: f32, cx: &mut Context<Workspace>) ->
                                         }))
                                         .context_menu(
                                             move |menu, _, _| {
-                                                let view = view.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new(xfm_core::tr(
-                                                        "从常用目录移除",
-                                                    ))
-                                                    .on_click(move |_, w, cx| {
-                                                        let _ = view.update(cx, |this, cx| {
-                                                            if !this
-                                                                .hidden_common_places
-                                                                .iter()
-                                                                .any(|old| old == key)
-                                                            {
-                                                                this.hidden_common_places
-                                                                    .push(key.into());
-                                                                this.remember(w);
-                                                                cx.notify()
-                                                            }
-                                                        });
-                                                    }),
-                                                )
+                                                common::menu(menu, view.clone(), key, None)
                                             },
                                         ),
                                     )

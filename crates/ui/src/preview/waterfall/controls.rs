@@ -16,6 +16,31 @@ enum Action {
 }
 
 impl Preview {
+    pub(crate) fn album_switch(&self) -> Option<(&'static str, &'static str)> {
+        let wall = self.wall.as_ref()?;
+        if wall.album.remote || wall.single.is_some() {
+            return None;
+        }
+        Some(if wall.tree {
+            (
+                if wall.fonts {
+                    "缩略图"
+                } else {
+                    "图片瀑布流"
+                },
+                "view-medium",
+            )
+        } else {
+            ("目录树", "tree")
+        })
+    }
+
+    pub(crate) fn toggle_album_view(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.album_switch().is_some() {
+            self.wall_action(Action::Tree, win, cx);
+        }
+    }
+
     fn wall_action(&mut self, action: Action, win: &mut Window, cx: &mut Context<Self>) {
         let Some(wall) = self.wall.as_mut() else {
             return;
@@ -66,7 +91,7 @@ impl Preview {
             xfm_core::i18n::render("已选 {} 项", &[wall.picks.set.len().to_string()])
         } else {
             xfm_core::i18n::render(
-                if wall.videos {
+                if wall.videos || wall.fonts {
                     "{} 项"
                 } else {
                     "{} 张图片"
@@ -168,12 +193,9 @@ impl Preview {
                     "1:1".into(),
                 ));
         } else {
-            if !wall.album.remote {
-                let (tip, glyph) = if wall.tree {
-                    ("图片瀑布流", "view-medium")
-                } else {
-                    ("目录树", "tree")
-                };
+            if self.pane.is_none()
+                && let Some((tip, glyph)) = self.album_switch()
+            {
                 row = row.child(button("album-view", Tree, tip, Some(glyph), String::new()));
             }
             let message = if let Some((notice, _)) = &self.notice {

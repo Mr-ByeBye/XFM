@@ -1,4 +1,5 @@
 pub mod compare;
+pub mod duplicates;
 pub mod inspect;
 pub mod zip_edit;
 mod zip_format;
@@ -19,6 +20,7 @@ mod directory_windows;
 mod startup_read;
 pub use startup_read::StartupRead;
 pub mod folder_size;
+pub mod git_status;
 mod operations;
 pub mod preview;
 #[cfg(target_os = "macos")]

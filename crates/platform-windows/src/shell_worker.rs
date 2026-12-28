@@ -6,7 +6,7 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
 };
-use xfm_platform::{FileIcon, FileIconKind, PortableDevice, PreviewImage};
+use xfm_platform::{FileIcon, FileIconKind, PortableDevice, PreviewImage, ShellLabel};
 
 pub(super) mod bin;
 mod process;
@@ -24,6 +24,9 @@ const BOTH: u8 = 5;
 const TASKBAR: u8 = 6;
 const PORTABLE: u8 = 7;
 const CATALOG: u8 = 8;
+// 设置采样只传一级菜单, 沿用菜单宿主的行数和回包上限
+pub(super) const MAX_CATALOG_LABELS: usize = 512;
+const MAX_CATALOG_BYTES: usize = 512 * 1024;
 
 fn write_frame(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     if data.len() > MAX_FRAME {
@@ -271,11 +274,11 @@ fn respond(data: &[u8]) -> Option<Vec<u8>> {
         [PROBE, raw @ ..] => super::shell_menu::probe::handle(raw).ok(),
         [CATALOG, raw @ ..] => {
             let mut raw = raw;
-            let blocked: Vec<String> = serde_json::from_slice(&read_frame(&mut raw).ok()?).ok()?;
+            let (blocked, background, drive): (Vec<String>, bool, bool) =
+                serde_json::from_slice(&read_frame(&mut raw).ok()?).ok()?;
             let paths = sample_paths(raw)?;
-            let labels = super::shell_menu::labels(paths, &blocked).ok()?;
-            let result = labels.join("\0");
-            (result.len() <= MAX_FRAME).then(|| result.into_bytes())
+            let labels = super::shell_menu::labels(paths, &blocked, background, drive).ok()?;
+            encode_labels(&labels)
         }
         _ => {
             let icon = super::icons::file_icon(&icon_kind(data)?)?;
@@ -286,10 +289,36 @@ fn respond(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn encode_labels(labels: &[ShellLabel]) -> Option<Vec<u8>> {
+    if labels.len() > MAX_CATALOG_LABELS
+        || labels.iter().map(|l| l.name.len()).sum::<usize>() > MAX_CATALOG_BYTES
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(labels).ok()?;
+    (bytes.len() <= MAX_CATALOG_BYTES).then_some(bytes)
+}
+
+fn decode_labels(data: &[u8]) -> io::Result<Vec<ShellLabel>> {
+    if data.len() > MAX_CATALOG_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let labels: Vec<ShellLabel> =
+        serde_json::from_slice(data).map_err(|_| ErrorKind::InvalidData)?;
+    if labels.len() > MAX_CATALOG_LABELS
+        || labels
+            .iter()
+            .any(|l| l.name.is_empty() || l.name.contains('\0'))
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(labels)
+}
+
 fn sample_paths(mut data: &[u8]) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     while !data.is_empty() {
-        if paths.len() >= 4 {
+        if paths.len() >= 64 {
             return None;
         }
         let path = PathBuf::from(wide(&read_frame(&mut data).ok()?)?);
@@ -302,17 +331,28 @@ fn sample_paths(mut data: &[u8]) -> Option<Vec<PathBuf>> {
 }
 
 // 设置页采样也会触发 QueryContextMenu, 不能放在窗口进程的后台线程
-pub(super) fn labels(samples: Vec<PathBuf>, blocked: Vec<String>) -> io::Result<Vec<String>> {
+pub(super) fn labels(
+    samples: Vec<PathBuf>,
+    blocked: Vec<String>,
+    background: bool,
+    drive: bool,
+) -> io::Result<Vec<ShellLabel>> {
     let mut request = vec![CATALOG];
-    write_frame(&mut request, &serde_json::to_vec(&blocked)?)?;
-    for path in samples.into_iter().take(4) {
+    if samples.is_empty() || samples.len() > 64 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    write_frame(
+        &mut request,
+        &serde_json::to_vec(&(blocked, background, drive))?,
+    )?;
+    for path in samples {
         let data: Vec<_> = path
             .as_os_str()
             .encode_wide()
             .flat_map(u16::to_le_bytes)
             .collect();
         if request.len() + 4 + data.len() > MAX_FRAME {
-            break;
+            return Err(ErrorKind::InvalidInput.into());
         }
         write_frame(&mut request, &data)?;
     }
@@ -321,8 +361,7 @@ pub(super) fn labels(samples: Vec<PathBuf>, blocked: Vec<String>) -> io::Result<
         request,
         std::time::Instant::now() + std::time::Duration::from_secs(5),
     )?;
-    let names = std::str::from_utf8(&data).map_err(|_| ErrorKind::InvalidData)?;
-    Ok(names.split_terminator('\0').map(str::to_owned).collect())
+    decode_labels(&data)
 }
 
 pub fn run_if_requested() -> bool {
@@ -372,6 +411,24 @@ pub(super) fn devices() -> io::Result<Vec<PortableDevice>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_catalog_preserves_submenus_and_rejects_invalid_frames() {
+        let labels = [false, true].map(|submenu| ShellLabel {
+            name: "示例 \"ABC\"".into(),
+            submenu,
+        });
+        let data = encode_labels(&labels).unwrap();
+        assert_eq!(decode_labels(&data).unwrap(), labels);
+        assert!(decode_labels(&data[..data.len() - 1]).is_err());
+        assert!(decode_labels(b"").is_err());
+        assert!(decode_labels(b"[]").unwrap().is_empty());
+        assert!(decode_labels(br#"[{"name":"Example"}]"#).is_err());
+        let many = vec![labels[0].clone(); MAX_CATALOG_LABELS + 1];
+        assert!(encode_labels(&many).is_none());
+        assert!(decode_labels(&serde_json::to_vec(&many).unwrap()).is_err());
+        assert!(decode_labels(&vec![b' '; MAX_CATALOG_BYTES + 1]).is_err());
+    }
+
     #[test]
     fn protocol_preserves_native_names_and_rejects_truncated_replies() {
         for kind in [

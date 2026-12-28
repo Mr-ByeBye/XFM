@@ -254,8 +254,6 @@ impl Workspace {
             self.watch_clouds(window, cx);
 
             self.watch_bucket_profiles(window, cx);
-            #[cfg(windows)]
-            self.prepare_native_menu(window);
         }
         if initial.is_some() {
             self.active = PaneId::Left;
@@ -420,10 +418,6 @@ impl Workspace {
                 }
             }
             self.reset_search(pane, window, cx);
-            #[cfg(windows)]
-            if !self.browser.measure_initial && window.is_window_active() {
-                self.prepare_native_menu(window);
-            }
         }
         if matches!(intent, Intent::Refresh) && !self.browser.measure_initial {
             self.refresh_space(cx);
@@ -902,6 +896,7 @@ impl Workspace {
                             tab.retain_column(&previous);
                         }
                         {
+                            tab.dashboard_exclusive = None;
                             tab.bin = None;
                         }
                         if tab.columns.is_some() {
@@ -945,7 +940,7 @@ impl Workspace {
                                 cx,
                             );
                         }
-                        tab.finish_read(listing, previous == tab.path());
+                        tab.finish_navigation(listing, &previous);
                         #[cfg(target_os = "macos")]
                         if tab.restore_transfer() {
                             let api = self.browser.platform.clone();

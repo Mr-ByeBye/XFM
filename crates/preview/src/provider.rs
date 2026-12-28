@@ -102,7 +102,7 @@ pub enum Output<I> {
     Archive(Box<super::archive::Archive>),
     Workbook(Arc<crate::table::Xlsx>),
     Delimited(Document, Arc<crate::table::Sheet>),
-    Document(Document),
+    Document(Document, Option<document::Cover<I>>),
     Text(document::stream::Slice, document::stream::Port),
     TextUpdate(u64, document::stream::Update),
     Icon {
@@ -120,6 +120,7 @@ pub enum Output<I> {
     /// 文件来源已确认为网络位置, 还没有实际内容, 不能解除首帧超时.
     NetworkSource,
     TextOffer(xfm_platform::FileStamp),
+    Binary(xfm_platform::FileStamp),
     Info(Option<I>, &'static str),
 }
 
@@ -485,6 +486,17 @@ impl<I: Clone + Send + 'static> Request<I> {
         } else if ext.is_none() {
             use document::stream::{Probe, probe};
             match probe(&mut file, stamp.bytes)? {
+                Probe::Binary
+                    if stamp.bytes > 0
+                        || self
+                            .file
+                            .path
+                            .extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("bin")) =>
+                {
+                    let _ = self.out.send_blocking(Output::Binary(stamp));
+                    return Ok(());
+                }
                 Probe::Binary => return Err("文件信息"),
                 Probe::Ambiguous => {
                     let _ = self.out.send_blocking(Output::TextOffer(stamp));
@@ -654,7 +666,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                     {
                         let doc =
                             Document::plain(text.to_owned(), xfm_core::tr("剪贴板 UTF-8").into());
-                        let _ = self.out.send_blocking(Output::Document(doc));
+                        let _ = self.out.send_blocking(Output::Document(doc, None));
                         return;
                     }
                     xfm_core::tr("无法读取文本或超过 2 MiB")
@@ -821,6 +833,31 @@ impl<I: Clone + Send + 'static> Request<I> {
             }
         } else if entry.kind == Kind::File && super::package::supports(&ext) {
             let listing = super::package::listing(&ext);
+            if access == PreviewAccess::Local
+                && matches!(xfm_core::office_family(&ext), Some("pptx" | "docx"))
+                && platform.preview_summary_access(&entry.path) == PreviewAccess::Local
+            {
+                let cancel = || self.out.is_closed();
+                if let Ok(Some(doc)) = xfm_filesystem::preview::with_checked_file(
+                    platform,
+                    &entry.path,
+                    expected,
+                    read_limit,
+                    &cancel,
+                    |file, _| Ok(super::package::parse_file(&ext, file, cancel)),
+                ) {
+                    if !cancel() {
+                        let cover = doc.book().and_then(|b| b.cover(platform, self.render));
+                        let _ = self.out.send_blocking(Output::Document(doc, cover));
+                    }
+                    return;
+                }
+                let _ = self.out.send_blocking(Output::Info(
+                    None,
+                    xfm_core::tr("无法读取目录或文档, 文件可能已加密, 损坏或超出预览限制"),
+                ));
+                return;
+            }
             let result = if listing {
                 xfm_filesystem::preview::zip_directory_checked(
                     platform,
@@ -842,12 +879,12 @@ impl<I: Clone + Send + 'static> Request<I> {
                 && let Some(output) = if listing {
                     super::package::directory(&ext, bytes, || self.out.is_closed())
                         .map(|a| Output::Archive(Box::new(a)))
-                } else if ext == "xlsx" {
+                } else if xfm_core::office_family(&ext) == Some("xlsx") {
                     super::table::Xlsx::open(bytes, || self.out.is_closed())
                         .map(|book| Output::Workbook(Arc::new(book)))
                 } else {
                     super::package::parse(&ext, bytes, || self.out.is_closed())
-                        .map(Output::Document)
+                        .map(|doc| Output::Document(doc, None))
                 }
             {
                 let _ = self.out.send_blocking(output);
@@ -909,7 +946,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                     }
                     let key = Key::document(local, &ext, &bytes);
                     if let Some(Payload::Document(doc)) = lookup(cache, key.as_ref()) {
-                        let _ = self.out.send_blocking(Output::Document(doc));
+                        let _ = self.out.send_blocking(Output::Document(doc, None));
                         return;
                     }
                     if let Some(doc) = Document::parse_owned(&ext, bytes) {
@@ -921,7 +958,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                         {
                             cache.insert(key, Payload::Document(doc.clone()));
                         }
-                        let _ = self.out.send_blocking(Output::Document(doc));
+                        let _ = self.out.send_blocking(Output::Document(doc, None));
                         return;
                     }
                     xfm_core::tr("无法识别文本编码或文件含二进制内容")
@@ -1389,6 +1426,45 @@ mod tests {
     }
 
     #[test]
+    fn small_slide_cover_preserves_its_transform_and_skips_later_pages() {
+        use crate::document::{Book, Shape, Slide};
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&[80; 24], 4, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut book = Book::default();
+        book.pictures.push(bytes);
+        let slide = Slide {
+            image: None,
+            crop: [0.; 4],
+            size: [1600., 900.],
+            background: 0xffffff,
+            shapes: vec![Shape {
+                picture: Some(0),
+                rect: [0., 0., 1., 1.],
+                flip: [true, false],
+                ..Default::default()
+            }],
+        };
+        book.layouts.push((0, slide));
+        let load = |b: &Book| b.cover(&MemoryOnly, |frame| frame.dimensions());
+        let cover = load(&book).unwrap();
+        assert_eq!(
+            (cover.index, cover.flip, cover.frame),
+            (0, [true, false], (4, 2))
+        );
+        book.layouts[0].0 = 22;
+        assert!(load(&book).is_none());
+        book.layouts[0].0 = 0;
+        book.layouts[0].1.shapes[0].rect[2] = 0.1;
+        assert!(load(&book).is_none());
+        book.layouts[0].1.image = Some(0);
+        assert_eq!(load(&book).unwrap().flip, [false; 2]);
+        book.pictures[0].resize(512 * 1024 + 1, 0);
+        assert!(load(&book).is_none());
+    }
+
+    #[test]
     fn compressed_size_is_not_the_full_decode_budget() {
         // 只改测试 BMP 的尺寸字段, 必须在尝试分配完整像素之前拒绝.
         let mut data = Cursor::new(Vec::new());
@@ -1476,7 +1552,7 @@ mod tests {
             };
             assert!(matches!(
                 request("txt", Arc::from("中文".as_bytes())),
-                Output::Document(_)
+                Output::Document(_, None)
             ));
             assert!(matches!(
                 request("png", Arc::from(png.get_ref().as_slice())),

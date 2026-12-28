@@ -101,7 +101,7 @@ impl Preview {
                 |bar, r| {
                     bar.child(button(
                         "office-layout",
-                        tr(if r.reading_slides {
+                        tr(if r.reading_slides || r.selected() {
                             "幻灯片"
                         } else {
                             "阅读"

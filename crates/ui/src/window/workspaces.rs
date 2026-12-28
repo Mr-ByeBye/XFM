@@ -74,6 +74,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.privacy.active()
+            || self.protect_tool_writes(cx)
             || !self.operations.can_switch_workspace(cx)
             || self.station_pending()
         {
@@ -90,6 +91,7 @@ impl Workspace {
         let Some(layout) = Arc::make_mut(&mut self.workspaces).switch(index, current) else {
             return;
         };
+        self.close_tools(cx);
         self.close_preview(cx);
         self.reset_search(PaneId::Results, w, cx);
         self.tools.forget(tools::ToolPage::Results);

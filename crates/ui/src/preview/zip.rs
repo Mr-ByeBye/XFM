@@ -16,6 +16,7 @@ use pending::Prompt;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Action {
     Add,
+    AddFolder,
     Replace,
     Rename,
     Remove,
@@ -81,7 +82,7 @@ pub(super) struct RenameField {
 pub(super) struct Editor {
     plan: Option<Arc<Plan>>,
     base: Option<Arc<Plan>>,
-    undo: VecDeque<Arc<Plan>>,
+    undo: VecDeque<(Arc<Plan>, usize)>,
     changes: Vec<String>,
     removed: usize,
     prompt: Option<Prompt>,
@@ -132,7 +133,7 @@ impl Editor {
             }
             Undo => !self.undo.is_empty(),
             Save => self.dirty(),
-            Add | SaveCopy => true,
+            Add | AddFolder | SaveCopy => true,
             _ => false,
         }
     }
@@ -144,26 +145,31 @@ impl Editor {
         self.plan = Some(plan);
         self.msg.clear();
     }
-    fn record(&mut self, plan: Arc<Plan>, undo: bool) {
+    fn record(&mut self, plan: Arc<Plan>, undo: bool, cost: usize, summary: (Vec<String>, usize)) {
         if undo {
             self.undo.pop_back();
         } else if let Some(old) = self.plan.take() {
-            self.undo.push_back(old);
-            while self.undo.len() > 16
-                || self.undo.iter().map(|p| p.history_bytes()).sum::<usize>() > 64 << 20
-            {
+            self.undo.push_back((old, cost));
+            while self.undo.len() > 16 || self.undo.iter().map(|p| p.1).sum::<usize>() > 64 << 20 {
                 self.undo.pop_front();
             }
         }
-        self.removed = 0;
-        self.changes = plan
+        (self.changes, self.removed) = summary;
+        self.plan = Some(plan);
+        if !self.dirty() {
+            self.undo.clear();
+        }
+    }
+    fn describe(plan: &Plan) -> (Vec<String>, usize) {
+        let mut removed = 0;
+        let changes = plan
             .changes()
             .into_iter()
             .map(|change| {
                 let (op, path) = match change {
                     Change::Added(n) => ("添加", n.to_owned()),
                     Change::Removed(n) => {
-                        self.removed += 1;
+                        removed += 1;
                         ("移除", n.to_owned())
                     }
                     Change::Renamed(from, to) => ("重命名", format!("{from} -> {to}")),
@@ -179,10 +185,7 @@ impl Editor {
                 format!("{}  {path}", tr(op))
             })
             .collect();
-        self.plan = Some(plan);
-        if !self.dirty() {
-            self.undo.clear();
-        }
+        (changes, removed)
     }
 }
 impl Preview {
@@ -438,7 +441,7 @@ impl Preview {
             }
             Undo => self.edit_members(Edit::Undo, w, cx),
             Remove => self.edit_members(Edit::Remove(a.file_indices()), w, cx),
-            Add | Replace => {
+            Add | AddFolder | Replace => {
                 let serial = self.serial;
                 let replace = if op == Replace {
                     a.selected_member().map(|x| x.0)
@@ -447,10 +450,17 @@ impl Preview {
                 };
                 let folder = a.anchor_folder();
                 let picker = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: op == Add,
-                    prompt: Some(tr("选择文件").into()),
+                    files: op != AddFolder,
+                    directories: op == AddFolder,
+                    multiple: op != Replace,
+                    prompt: Some(
+                        tr(if op == AddFolder {
+                            "选择文件夹"
+                        } else {
+                            "选择文件"
+                        })
+                        .into(),
+                    ),
                 });
                 z.busy = true;
                 cx.spawn_in(w, async move |weak, cx| {
@@ -534,7 +544,12 @@ impl Preview {
             return;
         }
         let undo = matches!(edit, Edit::Undo);
-        let Some(plan) = (if undo { z.undo.back() } else { z.plan.as_ref() }).cloned() else {
+        let Some(plan) = (if undo {
+            z.undo.back().map(|p| &p.0)
+        } else {
+            z.plan.as_ref()
+        })
+        .cloned() else {
             return;
         };
         let api = self.platform.clone();
@@ -544,6 +559,7 @@ impl Preview {
         z.busy = true;
         z.msg.clear();
         let job = cx.background_spawn(async move {
+            let cost = if undo { 0 } else { plan.history_bytes() };
             let (next, focus) = if undo {
                 (plan, None)
             } else {
@@ -555,12 +571,13 @@ impl Preview {
                     return Err(io::ErrorKind::Unsupported.into());
                 }
                 let mut draft = (*plan).clone();
-                let focus = edit.apply(&mut draft, &stop)?;
+                let focus = edit.apply(&mut draft, &stop, api.as_ref())?;
                 (Arc::new(draft), focus)
             };
             let tree =
                 Archive::staged(next.clone(), opened, focus).ok_or(io::ErrorKind::InvalidInput)?;
-            Ok::<_, io::Error>((next, tree))
+            let summary = Editor::describe(&next);
+            Ok::<_, io::Error>((next, tree, cost, summary))
         });
         cx.spawn_in(w, async move |weak, cx| {
             let result = job.await;
@@ -572,9 +589,9 @@ impl Preview {
                 z.busy = false;
                 z.job = None;
                 match result {
-                    Ok((next, tree)) => {
+                    Ok((next, tree, cost, summary)) => {
                         z.rename = None;
-                        z.record(next, undo);
+                        z.record(next, undo, cost, summary);
                         v.archive = Some(tree);
                         v.serial = v.serial.wrapping_add(1);
                         v.focus.focus(w);
@@ -789,7 +806,12 @@ enum Edit {
     Undo,
 }
 impl Edit {
-    fn apply(self, plan: &mut Plan, stop: &Progress) -> io::Result<Option<usize>> {
+    fn apply(
+        self,
+        plan: &mut Plan,
+        stop: &Progress,
+        api: &dyn xfm_platform::Platform,
+    ) -> io::Result<Option<usize>> {
         use io::ErrorKind::InvalidInput;
         match self {
             Self::Undo => Err(InvalidInput.into()),
@@ -817,7 +839,7 @@ impl Edit {
                     plan.change_checked(Some(i), name, paths.into_iter().next(), stop)?;
                     Ok(Some(i))
                 } else {
-                    plan.add_checked(&folder, paths, stop)?;
+                    plan.import_local(api, &folder, paths, stop)?;
                     Ok(plan.items.len().checked_sub(1))
                 }
             }

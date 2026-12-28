@@ -82,20 +82,6 @@ impl DialogDrag {
         )
     }
 
-    // 属性浮窗从右下方调整大小时保持左上角不动, 接近边缘时仍受视口限制.
-    pub(crate) fn anchor_resize(
-        &self,
-        viewport: Size<Pixels>,
-        from: Size<Pixels>,
-        to: Size<Pixels>,
-    ) {
-        let pos = self.clamped(viewport, from.width, from.height);
-        self.offset.set(point(
-            pos.x + (to.width - from.width) / 2.,
-            pos.y - self.base_y(viewport.height, to.height),
-        ));
-    }
-
     /// 普通浮窗与文件操作对话框使用相同的定位, 拖动和位置记忆.
     pub(crate) fn standard(
         self: &Rc<Self>,

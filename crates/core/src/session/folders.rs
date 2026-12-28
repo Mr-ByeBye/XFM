@@ -36,6 +36,9 @@ pub struct FolderRule {
 pub struct FolderViews {
     pub rules: Vec<FolderRule>,
     pub templates: Vec<FolderRule>,
+    // 右键列头组合独立于各目录实际显示的列, 按名称引用避免删除后切换到其他组合
+    pub header_sets: Vec<(String, Vec<DetailColumn>)>,
+    pub header_set: Option<String>,
     // 旧内置预设曾写入关闭标签列, 完成一次兼容后保留用户手动设置
     #[serde(default)]
     pub tag_column_migrated: bool,
@@ -50,6 +53,8 @@ impl Default for FolderViews {
         Self {
             rules: vec![],
             templates: vec![],
+            header_sets: Vec::new(),
+            header_set: None,
             tag_column_migrated: true,
             recommend: true,
             auto: false,
@@ -65,9 +70,29 @@ fn tag_preset_upgrade_runs_only_for_older_saved_views() {
     let encoded = serde_json::to_string(&FolderViews::default()).unwrap();
     let current: FolderViews = serde_json::from_str(&encoded).unwrap();
     assert!(current.tag_column_migrated);
+    assert!(old.header_columns().is_none());
+    let mut custom = current;
+    custom.header_sets.push((
+        "daily".to_owned(),
+        vec![DetailColumn {
+            key: SortKey::Size,
+            width: None,
+        }],
+    ));
+    custom.header_set = Some("daily".to_owned());
+    let reloaded: FolderViews =
+        serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+    assert_eq!(reloaded.header_columns(), custom.header_columns());
 }
 
 impl FolderViews {
+    pub fn header_index(&self) -> Option<usize> {
+        let name = self.header_set.as_ref()?;
+        self.header_sets.iter().position(|(label, _)| label == name)
+    }
+    pub fn header_columns(&self) -> Option<&[DetailColumn]> {
+        Some(&self.header_sets[self.header_index()?].1)
+    }
     pub fn rule(&self, path: &Path) -> Option<&FolderRule> {
         if !path.is_absolute() && !crate::is_virtual_location(path) {
             return None;

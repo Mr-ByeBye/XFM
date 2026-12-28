@@ -7297,7 +7297,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xfm"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "gpui",
  "gpui-component",
@@ -7312,11 +7312,11 @@ dependencies = [
 
 [[package]]
 name = "xfm-copy-engine"
-version = "2026.1226.17"
+version = "2026.1228.19"
 
 [[package]]
 name = "xfm-core"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "chrono",
  "regex",
@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-filesystem"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7369,7 +7369,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "serde",
  "xfm-copy-engine",
@@ -7377,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-macos"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "block2",
  "libc",
@@ -7394,7 +7394,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-platform-windows"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "image",
  "resvg",
@@ -7414,7 +7414,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-preview"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7430,6 +7430,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "ttf-parser 0.25.1",
  "vuio-media-info",
  "xfm-core",
  "xfm-filesystem",
@@ -7439,7 +7440,7 @@ dependencies = [
 
 [[package]]
 name = "xfm-ui"
-version = "2026.1226.17"
+version = "2026.1228.19"
 dependencies = [
  "async-channel 2.5.0",
  "async_zip",
@@ -7453,6 +7454,8 @@ dependencies = [
  "resvg",
  "sha2 0.11.3",
  "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
  "vt100",
  "windows 0.61.3",
  "xfm-core",

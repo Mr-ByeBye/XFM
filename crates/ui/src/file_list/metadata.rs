@@ -1,4 +1,5 @@
 use super::*;
+mod git;
 mod jobs;
 mod properties;
 use properties::read;
@@ -11,6 +12,8 @@ pub(crate) struct Cache {
     cloud: [HashMap<PathBuf, Value>; 3],
     busy: bool,
     jobs: [Option<jobs::Job>; 3],
+    git: [Option<git::Slot>; 3],
+    git_worker: Option<git::Worker>,
 }
 #[derive(Default)]
 struct Value {

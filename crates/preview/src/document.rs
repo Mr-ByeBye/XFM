@@ -1,6 +1,8 @@
 //! 文档预览的解码,样式和分页均在交付阅读器之前完成
+mod search;
 pub mod stream;
 use markdown::mdast::Node;
+pub use search::BookMatches;
 use std::{
     ops::Range,
     sync::{Arc, OnceLock},
@@ -253,6 +255,7 @@ fn utf16(data: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
+pub mod compare;
 fn decode(data: Vec<u8>) -> Option<(String, &'static str)> {
     use encoding_rs::{Encoding, GB18030, UTF_8, WINDOWS_1252};
     let (value, label) = if let Some((encoding, skip)) =
@@ -322,6 +325,7 @@ pub struct WordStyle {
     pub right: Option<f32>,
     pub first: Option<f32>,
     pub line: Option<f32>,
+    pub tabs: Option<Arc<[f32]>>,
 }
 
 #[derive(Clone, Copy)]
@@ -330,20 +334,87 @@ pub struct Paper {
     pub margins: [f32; 4],
 }
 pub struct Slide {
+    pub image: Option<usize>,
+    pub crop: [f32; 4],
     pub size: [f32; 2],
     pub background: u32,
     pub shapes: Vec<Shape>,
 }
-pub struct Shape {
-    pub rect: [f32; 4],
-    pub background: Option<u32>,
+#[derive(Clone, Copy)]
+pub enum Outline {
+    Move([f32; 2]),
+    Line([f32; 2]),
+    Curve([[f32; 2]; 3]),
+    Close,
+}
+
+#[derive(Clone, Copy)]
+pub struct Gradient {
+    pub angle: f32,
+    pub stops: [(u32, f32, f32); 2],
+}
+#[derive(Clone)]
+pub struct SlideRun {
+    pub range: Range<usize>,
+    pub font: Option<Arc<str>>,
     pub color: u32,
     pub font_size: f32,
     pub bold: bool,
+    pub italic: bool,
+    pub tracking: f32,
+}
+#[derive(Clone, Default)]
+pub struct SlideParagraph {
+    pub runs: Vec<SlideRun>,
     pub align: crate::table::Align,
+    pub distributed: bool,
+    pub spacing: f32,
+    pub before: f32,
+    pub after: f32,
+}
+#[derive(Clone, Default)]
+pub struct Shape {
+    pub crop: [f32; 4],
+    pub ellipse: bool,
+    pub rounded: bool,
+    pub diagonal_corners: bool,
+    pub dashed: bool,
+    pub round_cap: bool,
+    pub rect: [f32; 4],
+    pub background: Option<u32>,
+    pub gradient: Option<Gradient>,
+    pub opacity: f32,
+    pub outline: Arc<[Outline]>,
+    pub flip: [bool; 2],
+    pub rotation: f32,
+    pub radius: f32,
+    pub border: Option<(u32, f32)>,
+    pub insets: [f32; 4],
+    pub nowrap: bool,
     pub middle: bool,
+    pub bottom: bool,
     pub picture: Option<usize>,
     pub text: String,
+    pub paragraphs: Vec<SlideParagraph>,
+}
+impl Shape {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.text.capacity()
+            + std::mem::size_of_val(self.outline.as_ref())
+            + self.paragraphs.capacity() * size_of::<SlideParagraph>()
+            + self
+                .paragraphs
+                .iter()
+                .map(|p| {
+                    p.runs.capacity() * size_of::<SlideRun>()
+                        + p.runs
+                            .iter()
+                            .filter_map(|r| r.font.as_ref())
+                            .map(|f| f.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 #[derive(Default)]
 pub struct Book {
@@ -356,8 +427,113 @@ pub struct Book {
     pub headings: Vec<(usize, u8)>,
     pub breaks: Vec<usize>,
     pub cells: Vec<usize>,
+    pub cell_styles: Vec<(usize, f32, Option<u32>)>,
+    pub figure_sizes: Vec<(usize, [f32; 2])>,
     pub figures: Vec<(usize, usize)>,
     pub pictures: Vec<Vec<u8>>,
+}
+pub struct Cover<I> {
+    pub index: usize,
+    pub flip: [bool; 2],
+    pub frame: I,
+}
+
+impl Book {
+    // 小封面和正文一起送达, 避免纯图片背景上的浅色标题先在白底上闪现
+    // 大图片及后续页仍按可见范围独立调度, 不延迟正文
+    pub(crate) fn cover<I>(
+        &self,
+        platform: &dyn xfm_platform::Platform,
+        render: fn(image::RgbaImage) -> I,
+    ) -> Option<Cover<I>> {
+        let (0, slide) = self.layouts.first()? else {
+            return None;
+        };
+        let (index, flip) = slide.image.map(|i| (i, [false; 2])).or_else(|| {
+            slide.shapes.iter().find_map(|s| {
+                let [_, _, w, h] = s.rect;
+                (w * h >= 0.4).then_some((s.picture?, s.flip))
+            })
+        })?;
+        let data = self.pictures.get(index)?;
+        if data.len() > 512 * 1024 || !data.starts_with(&[0xff, 0xd8]) {
+            return None;
+        }
+        let (w, h) =
+            image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Jpeg)
+                .into_dimensions()
+                .ok()?;
+        if w.saturating_mul(h) > 1_200_000 {
+            return None;
+        }
+        let frame = render(self.decode_picture(index, flip, Some(platform))?);
+        Some(Cover { index, flip, frame })
+    }
+
+    // 只解码预览器已校验的内嵌 PNG/JPEG. 按图片数和翻转版本分摊像素预算
+    pub fn decode_picture(
+        &self,
+        index: usize,
+        flip: [bool; 2],
+        platform: Option<&dyn xfm_platform::Platform>,
+    ) -> Option<image::RgbaImage> {
+        let data = self.pictures.get(index)?;
+        let format = match image::guess_format(data).ok()? {
+            f @ (image::ImageFormat::Jpeg | image::ImageFormat::Png) => f,
+            _ => return None,
+        };
+        let reader = || image::ImageReader::with_format(std::io::Cursor::new(data), format);
+        let (w, h) = reader().into_dimensions().ok()?;
+        let pixels = w.checked_mul(h)?;
+        if pixels == 0 || pixels > 16_000_000 || w.max(h) > 16384 {
+            return None;
+        }
+        let variants = self
+            .layouts
+            .iter()
+            .flat_map(|(_, s)| &s.shapes)
+            .filter(|s| s.picture.is_some() && s.flip != [false; 2])
+            .map(|s| (s.picture, s.flip))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let budget = (16_000_000 / (self.pictures.len() + variants).max(1)).min(4_000_000);
+        let scale = (budget as f32 / pixels as f32)
+            .sqrt()
+            .min(3200. / w.max(h) as f32)
+            .min(1.);
+        let edge = ((w.max(h) as f32 * scale) as u32).max(1);
+        // 复用已安装的平台解码器处理内嵌 JPEG, 大图可直接缩小解码
+        let native = platform
+            .filter(|_| format == image::ImageFormat::Jpeg)
+            .and_then(|p| p.decode_preview(data, edge))
+            .filter(|b| {
+                b.source == (w, h) && b.width.max(b.height) <= edge && b.width.min(b.height) > 0
+            })
+            .and_then(|b| image::RgbaImage::from_raw(b.width, b.height, b.bgra));
+        let mut frame = if let Some(frame) = native {
+            frame
+        } else {
+            let mut image = reader().decode().ok()?;
+            if scale < 1. {
+                image = image.thumbnail(
+                    (w as f32 * scale).max(1.) as u32,
+                    (h as f32 * scale).max(1.) as u32,
+                );
+            }
+            let mut frame = image.into_rgba8();
+            for p in frame.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            frame
+        };
+        if flip[0] {
+            image::imageops::flip_horizontal_in_place(&mut frame);
+        }
+        if flip[1] {
+            image::imageops::flip_vertical_in_place(&mut frame);
+        }
+        Some(frame)
+    }
 }
 struct Content {
     book: Option<Book>,
@@ -551,13 +727,7 @@ impl Document {
                 .ok_or("行号超出范围")?;
             return Ok(at..at + body[at..].find('\n').unwrap_or(body.len() - at));
         }
-        if query.is_empty() {
-            return Err("未找到匹配内容");
-        }
-        let re = regex::RegexBuilder::new(&regex::escape(query))
-            .case_insensitive(true)
-            .build()
-            .map_err(|_| "未找到匹配内容")?;
+        let re = search::literal(query)?;
         let from = body.floor_char_boundary(from.min(body.len()));
         if backwards {
             re.find_iter(&body[..from])
@@ -593,11 +763,13 @@ impl Document {
             + self.book().map_or(0, |b| {
                 b.pictures.iter().map(Vec::capacity).sum::<usize>()
                     + b.layouts.capacity() * size_of::<(usize, Slide)>()
+                    + b.cell_styles.capacity() * size_of::<(usize, f32, Option<u32>)>()
+                    + b.figure_sizes.capacity() * size_of::<(usize, [f32; 2])>()
                     + b.layouts
                         .iter()
                         .map(|(_, s)| {
                             s.shapes.capacity() * size_of::<Shape>()
-                                + s.shapes.iter().map(|v| v.text.capacity()).sum::<usize>()
+                                + s.shapes.iter().map(Shape::retained_bytes).sum::<usize>()
                         })
                         .sum::<usize>()
                     + b.runs.capacity() * size_of::<(Range<usize>, WordStyle)>()

@@ -310,7 +310,15 @@ pub(super) fn added(
     head[..4].copy_from_slice(b"PK\x01\x02");
     put16(&mut head, 6, if wide { 45 } else { 20 });
     put16(&mut head, 8, flags);
-    put16(&mut head, 10, 8);
+    if name.ends_with('/') {
+        if size != 0 || packed != 0 || original.is_some() {
+            return Err(InvalidData.into());
+        }
+        put16(&mut head, 10, 0);
+        put32(&mut head, 38, 0x10);
+    } else {
+        put16(&mut head, 10, 8);
+    }
     put32(&mut head, 16, crc);
     put32(&mut head, 20, if wide { u32::MAX } else { packed as u32 });
     put32(&mut head, 24, if wide { u32::MAX } else { size as u32 });

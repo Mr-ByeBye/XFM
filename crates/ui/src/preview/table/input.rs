@@ -1,40 +1,28 @@
 use super::*;
 use gpui::{Entity, Focusable};
 use gpui_component::input::{InputEvent, InputState};
+use search::{Matches, Query};
 
 pub(super) struct Prompt {
     pub jump: bool,
     pub field: Entity<InputState>,
     _events: Subscription,
     search: Option<Arc<()>>,
-    hits: Option<Vec<Pos>>,
-    current: usize,
+    pub matches: Option<Matches>,
+    pub workbook: bool,
 }
 
 impl Prompt {
     pub fn count(&self) -> String {
-        match &self.hits {
-            Some(v) if v.is_empty() => "0/0".into(),
-            Some(v) => format!("{}/{}", self.current + 1, v.len()),
+        match &self.matches {
+            Some(v) => v.count(),
             None if self.search.is_some() => "...".into(),
             None => String::new(),
         }
     }
-    fn advance(&mut self, grid: &mut Grid, reverse: bool, initial: bool) {
-        let Some(hits) = self.hits.as_ref().filter(|h| !h.is_empty()) else {
-            return;
-        };
-        self.current = hit_index(hits, grid.state.cursor, reverse, initial);
-        select(grid, hits[self.current], false);
-    }
-}
-
-fn hit_index(hits: &[Pos], cursor: Pos, reverse: bool, initial: bool) -> usize {
-    if reverse {
-        let end = hits.partition_point(|&p| p < cursor || (initial && p == cursor));
-        end.checked_sub(1).unwrap_or(hits.len() - 1)
-    } else {
-        hits.partition_point(|&p| p < cursor || (!initial && p == cursor)) % hits.len()
+    fn reset(&mut self) {
+        self.matches = None;
+        self.search = None;
     }
 }
 
@@ -101,8 +89,7 @@ impl Preview {
             InputEvent::PressEnter { secondary } => this.table_submit(*secondary, win, cx),
             InputEvent::Change => {
                 if let Some(p) = this.table.as_mut().and_then(|t| t.prompt.as_mut()) {
-                    p.hits = None;
-                    p.search = None;
+                    p.reset();
                     cx.notify();
                 }
             }
@@ -113,11 +100,20 @@ impl Preview {
             jump,
             field,
             _events: events,
-            hits: None,
-            current: 0,
+            matches: None,
+            workbook: false,
             search: None,
         });
         cx.notify();
+    }
+
+    pub(super) fn table_scope(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.table.as_mut().and_then(|t| t.prompt.as_mut()) {
+            p.reset();
+            p.workbook = !p.workbook;
+            p.field.update(cx, |field, cx| field.focus(win, cx));
+            self.table_submit(false, win, cx);
+        }
     }
 
     pub(super) fn table_submit(&mut self, reverse: bool, win: &mut Window, cx: &mut Context<Self>) {
@@ -136,27 +132,55 @@ impl Preview {
             select(grid, pos, false);
             t.prompt = None;
             self.focus.focus(win);
-        } else if prompt.hits.is_some() {
-            prompt.advance(grid, reverse, false);
         } else if !query.is_empty() && prompt.search.is_none() {
+            if let Some(found) = &mut prompt.matches {
+                if let Some(pos) = found.advance(grid.state.cursor, reverse, false) {
+                    select(grid, pos, false);
+                    cx.notify();
+                    return;
+                }
+                if !prompt.workbook || found.position().is_none() {
+                    if let Some(pos) = found.wrap(reverse) {
+                        select(grid, pos, false);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
             let token = Arc::new(());
             let weak = Arc::downgrade(&token);
             prompt.search = Some(token);
-            let sheet = grid.sheet.clone();
+            let request = Query {
+                book: t.book.clone().filter(|_| prompt.workbook),
+                digit_width: t.digit_width,
+                index: t.pos.index,
+                sheet: grid.sheet.clone(),
+                cursor: grid.state.cursor,
+                reverse,
+                text: query,
+                previous: prompt.matches.take(),
+            };
             let job = cx.background_spawn(async move {
-                let hits = sheet.matches(&query, || weak.strong_count() == 0);
-                (weak, hits)
+                let answer = request.run(|| weak.strong_count() == 0);
+                (weak, answer)
             });
             cx.spawn(async move |view, cx| {
-                let (weak, hits) = job.await;
-                if weak.strong_count() != 0 {
+                let (weak, answer) = job.await;
+                if let Some(answer) = answer
+                    && weak.strong_count() != 0
+                {
                     let _ = view.update(cx, |this, cx| {
-                        if let Some(t) = &mut this.table
-                            && let (Some(p), Some(grid)) = (&mut t.prompt, &mut t.grid)
-                        {
+                        let Some(t) = &mut this.table else { return };
+                        if let Some((index, sheet)) = answer.switch {
+                            t.leave_sheet(index);
+                            t.display(Arc::new(sheet));
+                        }
+                        if let (Some(p), Some(grid)) = (&mut t.prompt, &mut t.grid) {
                             p.search = None;
-                            p.hits = Some(hits);
-                            p.advance(grid, reverse, true);
+                            if let Some(pos) = answer.matches.position() {
+                                select(grid, pos, false);
+                            }
+                            p.matches = Some(answer.matches);
                             cx.notify();
                         }
                     });
@@ -202,6 +226,7 @@ impl Preview {
             }
             "escape" if t.pos.expanded => t.pos.expanded = false,
             "f3" if t.prompt.is_some() => self.table_submit(mods.shift, win, cx),
+            "enter" if editing && mods.shift && !primary => self.table_submit(true, win, cx),
             _ if editing => return true,
             "c" if primary => self.copy_cells(win, cx),
             "pageup" | "pagedown" if primary => {
@@ -272,15 +297,5 @@ mod tests {
         assert_eq!(navigate(&s, (1, 2), "end", true, 1), Some((520, 27)));
         assert_eq!(navigate(&s, (520, 27), "home", true, 1), Some((1, 2)));
         assert_eq!(navigate(&s, (1, 2), "left", false, 1), None);
-    }
-
-    #[test]
-    fn search_wraps_in_both_directions() {
-        let hits = [(2, 3), (7, 9), (7, 10)];
-        assert_eq!(hit_index(&hits, (2, 3), false, true), 0);
-        assert_eq!(hit_index(&hits, (2, 3), false, false), 1);
-        assert_eq!(hit_index(&hits, (2, 3), true, false), 2);
-        assert_eq!(hit_index(&hits, (7, 10), false, false), 0);
-        assert_eq!(hit_index(&hits, (7, 9), true, true), 1);
     }
 }

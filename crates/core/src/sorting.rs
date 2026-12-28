@@ -20,6 +20,7 @@ pub enum SortKey {
     Duration,
     LinkTarget,
     Tags,
+    GitStatus,
     Owner,
     Rating,
     Comment,
@@ -312,14 +313,27 @@ impl Directory {
     }
 
     pub fn filtered_order(&self, sort: Sort, filter: &NameFilter) -> Vec<usize> {
-        let mut indices = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                ((sort.show_hidden || !entry.hidden) && filter.matches(&entry.name)).then_some(i)
-            })
-            .collect::<Vec<_>>();
+        self.filtered_order_with(sort, filter, |_| {})
+    }
+
+    // 一次顺序访问完成筛选和可见项统计, 避免排序后再按离散下标回读大目录
+    pub fn filtered_order_with(
+        &self,
+        sort: Sort,
+        filter: &NameFilter,
+        mut visible: impl FnMut(&Entry),
+    ) -> Vec<usize> {
+        let mut indices = Vec::with_capacity(if filter.is_empty() {
+            self.entries.len()
+        } else {
+            0
+        });
+        for (i, entry) in self.entries.iter().enumerate() {
+            if (sort.show_hidden || !entry.hidden) && filter.matches(&entry.name) {
+                visible(entry);
+                indices.push(i);
+            }
+        }
         self.sort_indices(&mut indices, sort, |_| None);
         indices
     }

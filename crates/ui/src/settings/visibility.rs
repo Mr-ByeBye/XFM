@@ -21,6 +21,7 @@ pub(super) enum OptionKey {
     AddressCompletion,
     AddressNavigation,
     ColumnButton,
+    TabDisplay,
     TreeButton,
     DoubleClickClose,
     HiddenCount,
@@ -38,6 +39,7 @@ pub(super) enum OptionKey {
     CapacityPercent,
     DocumentNumbers,
     CodeNumbers,
+    HexNumbers,
     NetworkGroup,
     Sidebar(String),
     Common(&'static str),
@@ -69,6 +71,16 @@ impl OptionKey {
             Self::ComputerExclusive => opts.computer_exclusive = checked,
             Self::CheckUpdates => {
                 opts.check_updates = checked;
+                if checked
+                    && workspace.session_writer.is_some()
+                    && matches!(
+                        workspace.update,
+                        update::State::Ready | update::State::Failed(_)
+                    )
+                {
+                    workspace.check_update(true, cx);
+                    return;
+                }
                 if !checked {
                     opts.auto_install = false;
                     #[cfg(target_os = "macos")]
@@ -80,6 +92,17 @@ impl OptionKey {
             }
             Self::AutoInstall => {
                 opts.auto_install = checked && opts.check_updates;
+                if opts.auto_install
+                    && workspace.session_writer.is_some()
+                    && matches!(
+                        workspace.update,
+                        update::State::Available(_)
+                            | update::State::Ready
+                            | update::State::Failed(_)
+                    )
+                {
+                    workspace.check_update(true, cx);
+                }
                 #[cfg(target_os = "macos")]
                 if !checked {
                     update::cancel_mac(workspace, cx);
@@ -98,6 +121,7 @@ impl OptionKey {
                 }
             }
             Self::TreeButton => opts.hide_tree_button = !checked,
+            Self::TabDisplay => opts.tab_display = checked,
             Self::ColumnButton => opts.hide_column_button = !checked,
             Self::DoubleClickClose => opts.double_click_close = checked,
             Self::HiddenCount => opts.hidden_count = checked,
@@ -109,6 +133,7 @@ impl OptionKey {
             Self::Stripes => opts.hide_stripes = !checked,
             Self::DocumentNumbers => opts.document_line_numbers = checked,
             Self::CodeNumbers => opts.code_line_numbers = checked,
+            Self::HexNumbers => opts.hex_line_numbers = checked,
             Self::TagCounts => opts.sidebar_layout.counts = checked,
             Self::TagColors => opts.sidebar_layout.colors = checked,
             Self::SidebarTips => opts.sidebar_layout.tips = checked,

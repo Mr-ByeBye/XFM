@@ -9,11 +9,50 @@ pub struct DeletePlan {
     pub(super) parent: PathBuf,
     root: PathBuf,
     root_id: FileId,
+    local: bool,
+    empty_only: bool,
+    has_folders: bool,
     items: Vec<(PathBuf, FileStamp)>,
     mode: DeleteMode,
 }
 
 impl DeletePlan {
+    // 在后台读取首个目录项, 读取失败时保留确认
+    pub fn can_skip_prompt(&mut self, protect_folders: bool) -> bool {
+        // 解析后的父目录也必须是本机路径, 保留跨目录重定向和高风险批量递归的确认
+        let same = self.root == self.parent
+            || self
+                .root
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .is_some_and(|p| Path::new(p) == self.parent);
+        self.empty_only = false;
+        if !self.local || !same {
+            return false;
+        }
+        // 免确认只能用于非递归永久删除. 即使回收非空文件夹也要能判定目录可读
+        for (path, stamp) in &self.items {
+            if stamp.kind != ObjectKind::Directory {
+                continue;
+            }
+            let Ok(mut entries) = fs::read_dir(path) else {
+                return false;
+            };
+            match entries.next() {
+                Some(Err(_)) => return false,
+                Some(Ok(_)) if protect_folders || !self.recycling() => return false,
+                _ => {}
+            }
+            self.empty_only = protect_folders || !self.recycling();
+        }
+        self.recycling() || self.items.len() == 1 || !self.empty_only
+    }
+    pub fn require_confirmation(&mut self) {
+        self.empty_only = false;
+    }
+    pub fn recursive_delete(&self) -> bool {
+        self.has_folders && !self.empty_only && !self.recycling()
+    }
     pub fn recycling(&self) -> bool {
         self.mode == DeleteMode::Recycle
     }
@@ -47,6 +86,7 @@ pub fn prepare_delete(
         .stamp
         .id;
     let mut items = Vec::with_capacity(paths.len());
+    let mut has_folders = false;
     for path in paths {
         let Some(name) = path.file_name().filter(|_| path.parent() == Some(parent)) else {
             return Err(OperationError::at(
@@ -72,9 +112,13 @@ pub fn prepare_delete(
                 io::ErrorKind::Unsupported.into(),
             ));
         }
+        has_folders |= stamp.kind == ObjectKind::Directory;
         items.push((path, stamp));
     }
     Ok(DeletePlan {
+        empty_only: false,
+        has_folders,
+        local: ops.local_delete_volume(&root.path),
         parent: parent.into(),
         root: root.path,
         root_id,
@@ -169,15 +213,22 @@ pub(super) fn run(ops: &dyn FileOps, plan: DeletePlan, control: &TaskControl) ->
         report.files = plan.items.len() as u64;
         return Ok(report);
     }
+    let recursive = plan.recursive_delete();
     for (path, expected) in plan.items {
         control.update(|p| p.current = Some(path.clone()));
         verify_item(&path, expected)?;
         let directory = expected.kind == ObjectKind::Directory;
-        if directory && plan.mode != DeleteMode::Recycle {
+        if directory && recursive {
             irreversible();
         }
         match plan.mode {
             DeleteMode::Recycle => {
+                if directory
+                    && plan.empty_only
+                    && !fs::read_dir(&path).is_ok_and(|mut list| list.next().is_none())
+                {
+                    return Err(changed(xfm_core::tr("目录已改变"), &path));
+                }
                 let item = ops.recycle_tracked(&path).at(
                     if cfg!(windows) {
                         xfm_core::tr("无法移入回收站, 未尝试永久删除")
@@ -191,14 +242,14 @@ pub(super) fn run(ops: &dyn FileOps, plan: DeletePlan, control: &TaskControl) ->
                     return Err(changed(xfm_core::tr("系统回收操作未完成"), &path));
                 }
             }
+            // 检查后如果有新文件写入, 只能尝试移除空目录, 不可回退为递归删除
+            _ if directory && plan.empty_only => ops
+                .remove_child(&guard, &path, expected)
+                .at(xfm_core::tr("无法删除目录"), &path)?,
             DeleteMode::Fast if directory && workers > 1 => {
                 fast::remove(ops, &guard, &path, expected, control, workers)?
             }
-            // 有寻道开销的设备和未知卷保留原来的串行路径
-            #[cfg(windows)]
-            DeleteMode::Fast if directory => {
-                fs::remove_dir_all(&path).at(xfm_core::tr("快速删除失败"), &path)?
-            }
+            // 串行快速删除也经由同一个目录句柄验证和只读目录处理
             _ if directory => remove_tree(ops, &guard, &path, expected, |p| control.check(p))?,
             _ => ops
                 .remove_child(&guard, &path, expected)

@@ -341,7 +341,10 @@ mod tests {
         );
         let (seen, result) = mpsc::channel();
         let read = std::thread::spawn(move || {
-            let _ = seen.send(matches!(visible.recv_blocking(), Ok(Output::Document(_))));
+            let _ = seen.send(matches!(
+                visible.recv_blocking(),
+                Ok(Output::Document(_, None))
+            ));
         });
         let arrived = result.recv_timeout(Duration::from_secs(2));
         done.send_blocking(()).unwrap();

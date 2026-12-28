@@ -47,6 +47,7 @@ pub(super) struct Wall {
     pub(super) menu_focus: Option<FocusHandle>,
     pub(super) picks: Picks,
     videos: bool,
+    fonts: bool,
     tree: bool,
     manual: bool,
     dragging: Option<f32>,
@@ -86,6 +87,10 @@ impl Wall {
             manual: album.remote && manual,
             tried: vec![false; album.images.len()],
             videos: album.images.iter().any(xfm_preview::album::video),
+            fonts: album
+                .images
+                .iter()
+                .any(|e| xfm_preview::font::supports(&e.path)),
             album,
             generation: store.generation(),
             store,
@@ -152,6 +157,23 @@ impl Wall {
 }
 
 impl Preview {
+    pub(super) fn wall_progress(&self) -> Option<f32> {
+        let wall = self.wall.as_ref().filter(|w| w.grid())?;
+        let grid = &wall.layout;
+        (grid.max > 0.).then(|| (grid.scroll / grid.max).clamp(0., 1.))
+    }
+    pub(super) fn follow_wall(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(wall) = self.wall.as_mut().filter(|w| w.grid()) else {
+            return;
+        };
+        let grid = &mut wall.layout;
+        let top = fraction * grid.max;
+        if (grid.scroll - top).abs() >= 0.5 {
+            grid.scroll_to(top);
+            wall.scroll_pause(cx);
+            cx.notify();
+        }
+    }
     pub(super) fn clear_wall(&mut self, win: &mut Window) {
         if let Some(wall) = self.wall.take() {
             wall.release(win);
@@ -241,7 +263,7 @@ impl Preview {
         }
         true
     }
-    fn back_to_wall(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn back_to_wall(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         self.reset_content(win);
         let Some(wall) = &mut self.wall else {
             return;
@@ -337,6 +359,7 @@ impl Preview {
                 _ => return false,
             };
             grid.scroll_to(top);
+            self.compare_gesture.set(self.comparing);
             wall.scroll_pause(cx);
             cx.notify();
         } else {
@@ -362,6 +385,7 @@ impl Preview {
         } else {
             wall.wheel = Default::default();
             grid.scroll_to(grid.scroll - f32::from(e.delta.pixel_delta(theme::ROW).y));
+            self.compare_gesture.set(self.comparing);
         }
         wall.scroll_pause(cx);
         cx.notify();
@@ -408,6 +432,7 @@ impl Preview {
                 name.clone()
             };
             let video = xfm_preview::album::video(entry);
+            let font = xfm_preview::font::supports(&entry.path);
             let mut cell = div()
                 .id(("folder-image", i))
                 .absolute()
@@ -441,7 +466,32 @@ impl Preview {
                     }
                 }));
             if let Some(frame) = loaded.and_then(|v| v.image.clone()) {
-                cell = cell.child(img(frame).size_full().object_fit(ObjectFit::Contain));
+                cell = if font {
+                    // 使用确定的图像高度, 避免百分比高度按整格计算后被文件名遮住
+                    let caption = 24.;
+                    cell.child(
+                        img(frame)
+                            .flex_none()
+                            .w(px(grid.cell))
+                            .h(px((rect.height - caption).max(1.)))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(px(caption))
+                            .line_height(px(caption))
+                            .px(px(5.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_center()
+                            .bg(p.header)
+                            .child(name),
+                    )
+                } else {
+                    cell.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                };
             } else {
                 cell = cell
                     .child(
@@ -550,6 +600,7 @@ impl Preview {
                         };
                         wall.dragging = Some(grab);
                         wall.seek(y - grab);
+                        this.compare_gesture.set(this.comparing);
                         wall.scroll_pause(cx);
                         cx.notify();
                     }
@@ -562,6 +613,7 @@ impl Preview {
                 {
                     if e.pressed_button == Some(MouseButton::Left) {
                         wall.seek(dy - grab);
+                        this.compare_gesture.set(this.comparing);
                         wall.scroll_pause(cx);
                         cx.notify();
                     } else {

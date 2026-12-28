@@ -16,6 +16,8 @@ actions!(
         CommandPalette,
         FileDetails,
         AnalyzeSpace,
+        FindDuplicates,
+        DissolveFolders,
         FileChecksum,
         BrowseTrash,
         BrowseComputer,
@@ -43,6 +45,9 @@ actions!(
         DarkAppearance,
         SystemAppearance,
         FocusAddress,
+        DuplicateWindow,
+        FitColumns,
+        ZoomWindow,
         NavigateBack,
         NavigateForward,
         NavigateUp,
@@ -102,7 +107,32 @@ actions!(
 
 actions!(xfm, [QuickPreview, AlternatePreview]);
 #[cfg(windows)]
-actions!(xfm, [ListContextMenu, ExtendedListMenu]);
+actions!(
+    xfm,
+    [
+        ListContextMenu,
+        ExtendedListMenu,
+        ExpandSelectionTree,
+        SelectionDetails,
+        CycleFocus
+    ]
+);
+
+#[cfg(windows)]
+macro_rules! tab_numbers {
+    ($($name:ident => $number:literal),*)=>{
+        actions!(xfm,[$($name),*]);
+        fn tab_keys()->Vec<KeyBinding>{vec![$(KeyBinding::new(if $number==2 {""}else{concat!("ctrl-",$number)},$name,NAVIGATION)),*]}
+        fn attach_tab_keys(root:Stateful<Div>,cx:&mut gpui::Context<Workspace>)->Stateful<Div>{
+            root$(.on_action(cx.listener(|this,_:&$name,w,cx|{
+                let id=this.active;
+                if this.pane(id).tabs.len()>=$number{this.switch_tab(id,$number-1,w,cx)}
+            })))*
+        }
+    }
+}
+#[cfg(windows)]
+tab_numbers!(TabNumber1=>1,TabNumber2=>2,TabNumber3=>3,TabNumber4=>4,TabNumber5=>5,TabNumber6=>6,TabNumber7=>7,TabNumber8=>8,TabNumber9=>9);
 
 const APPLICATION: Option<&str> = Some("Xfm && !XfmTerminal");
 // 单行重命名框的 Input 也绑定了查找. 让这里的搜索命令与其同层,
@@ -292,13 +322,19 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
             FastDelete,
             LIST,
         ),
-        Key::new("", RecycleSelected, LIST),
+        Key::new(
+            if cfg!(windows) { "ctrl-d" } else { "" },
+            RecycleSelected,
+            LIST,
+        ),
         Key::new(
             if windows_style { "alt-enter" } else { "cmd-i" },
             FileDetails,
             APPLICATION,
         ),
         Key::new("", AnalyzeSpace, APPLICATION),
+        Key::new("", FindDuplicates, APPLICATION),
+        Key::new("", DissolveFolders, LIST),
         Key::new("", FileChecksum, APPLICATION),
         Key::new("", BrowseTrash, APPLICATION),
         #[cfg(windows)]
@@ -320,11 +356,24 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
     }
     #[cfg(windows)]
     bindings.extend([
+        Key::new("ctrl-shift-e", ExpandSelectionTree, LIST),
+        Key::new("alt-shift-p", SelectionDetails, LIST),
+        Key::new("", CycleFocus, NAVIGATION),
+        Key::new("backspace", NavigateUp, LIST),
+        Key::new("alt-d", FocusAddress, APPLICATION),
+        Key::new("f4", FocusAddress, LIST),
+        Key::new("ctrl-e", FocusSearch, SEARCH_CONTEXT),
+        Key::new("f3", FocusSearch, LIST),
+        Key::new("ctrl-n", DuplicateWindow, LIST),
+        Key::new("ctrl-+", FitColumns, LIST),
+        Key::new("f11", ZoomWindow, LIST),
         Key::new("shift-f10", ListContextMenu, LIST),
         Key::new("menu", ListContextMenu, LIST),
         Key::new("shift-menu", ExtendedListMenu, LIST),
     ]);
     if cfg!(windows) {
+        #[cfg(windows)]
+        bindings.extend(tab_keys());
         bindings.extend(views::bindings());
     }
     bindings
@@ -333,7 +382,22 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
 pub fn list_actions(root: Stateful<Div>, cx: &mut gpui::Context<Workspace>) -> Stateful<Div> {
     let root = views::attach(root, cx);
     #[cfg(windows)]
-    let root = root
+    let root = attach_tab_keys(root, cx)
+        .on_action(|_: &CycleFocus, w, _| w.focus_next())
+        .on_action(cx.listener(|this, _: &SelectionDetails, _, cx| {
+            this.selection_details = !this.selection_details;
+            cx.notify()
+        }))
+        .on_action(cx.listener(|this, _: &ExpandSelectionTree, w, cx| {
+            let id = this.active;
+            if !this.pane(id).tab().tree_active() {
+                this.toggle_tree(id, w, cx);
+            }
+            if this.pane(id).tab().tree_active() {
+                this.tree_arrow(true, w, cx);
+            }
+        }))
+        .on_action(|_: &ZoomWindow, w, _| w.zoom_window())
         .on_action(cx.listener(|this, _: &ListContextMenu, w, cx| this.keyboard_menu(false, w, cx)))
         .on_action(
             cx.listener(|this, _: &ExtendedListMenu, w, cx| this.keyboard_menu(true, w, cx)),

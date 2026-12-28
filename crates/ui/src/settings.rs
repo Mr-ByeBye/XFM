@@ -121,7 +121,7 @@ impl Category {
             Self::Menu => xfm_core::tr("右键菜单"),
             Self::Integration => xfm_core::tr("系统集成"),
             Self::Keys => xfm_core::tr("快捷键"),
-            Self::Backup => xfm_core::tr("配置备份"),
+            Self::Backup => xfm_core::tr("备份与还原"),
             Self::About => xfm_core::tr("关于 XFM"),
         }
     }
@@ -166,7 +166,9 @@ enum Change {
     TrayIcon(bool),
     #[cfg(windows)]
     LoginTray(bool),
+    ProtectFolders(bool),
     DeleteMode(xfm_core::DeleteMode),
+    SkipPrompt(xfm_core::DeleteMode, bool),
     DeleteWithEnter(bool),
     ZipSaveMode(xfm_core::ZipSaveMode),
     VerifyCopy(bool),
@@ -217,10 +219,10 @@ enum Change {
     MenuBlock(String, Option<String>),
     ShellMenuTheme(bool),
     ShellTerminals(bool),
+    MenuIconStyle(Option<bool>),
+    HideMenuIcons,
     HiddenNativeMenuItems(Vec<String>),
-    #[cfg(windows)]
     MenuOrder(Vec<String>),
-    #[cfg(windows)]
     MenuGroup(String, String),
     MacNativeMenu(bool),
     MacTerminal(bool),
@@ -250,12 +252,12 @@ pub struct Settings {
     language_guide: bool,
     language_open_failed: bool,
     hidden_menu_input: Entity<InputState>,
-    #[cfg(windows)]
     menu_group_input: Entity<InputState>,
     catalog: menu::Catalog,
     integration: integration::Editor,
     toolbar_selection: Option<&'static str>,
     toolbar_visible_scroll: gpui::ScrollHandle,
+    native_keys: bool,
     keys: keys::KeyEditor,
     backup: backup::Editor,
     file_icons: file_icons::Editor,
@@ -269,6 +271,9 @@ impl Workspace {
         self.open_settings_at(None, None, owner_window, cx);
     }
 
+    pub(crate) fn open_backup_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Some(Category::Backup), None, w, cx);
+    }
     pub(crate) fn open_footer_settings(&mut self, w: &Window, cx: &mut Context<Self>) {
         self.open_settings_at(Some(Category::Toolbar), Some(Group::Footer), w, cx);
     }
@@ -414,6 +419,7 @@ impl Workspace {
                         toolbar_visible_scroll: Default::default(),
                         catalog: Default::default(),
                         integration: Default::default(),
+                        native_keys: false,
                         keys: Default::default(),
                         recent_exclusions: file_icons::Editor::new(
                             main_view
@@ -444,11 +450,15 @@ impl Workspace {
                             window,
                             cx,
                         ),
-                        #[cfg(windows)]
                         menu_group_input: {
                             let input = cx.new(|cx| {
-                                InputState::new(window, cx)
-                                    .placeholder(xfm_core::tr("分组名称, 例如 Bandizip"))
+                                InputState::new(window, cx).placeholder(xfm_core::tr(
+                                    if cfg!(windows) {
+                                        "分组名称, 例如 Bandizip"
+                                    } else {
+                                        "分组名称"
+                                    },
+                                ))
                             });
                             cx.subscribe(&input, |_, _, event, cx| {
                                 if matches!(event, gpui_component::input::InputEvent::Change) {
@@ -458,10 +468,19 @@ impl Workspace {
                             .detach();
                             input
                         },
-                        hidden_menu_input: cx.new(|cx| {
-                            InputState::new(window, cx)
-                                .placeholder(xfm_core::tr("输入右键菜单名称"))
-                        }),
+                        hidden_menu_input: {
+                            let input = cx.new(|cx| {
+                                InputState::new(window, cx).placeholder(xfm_core::tr("搜索菜单项"))
+                            });
+                            cx.subscribe(&input, |this, _, event, cx| {
+                                if matches!(event, gpui_component::input::InputEvent::Change) {
+                                    this.catalog.search_changed();
+                                    cx.notify()
+                                }
+                            })
+                            .detach();
+                            input
+                        },
                         _bounds: crate::session::track_child(
                             "settings",
                             main_view.downgrade(),
@@ -481,9 +500,9 @@ impl Workspace {
                         });
                     }
                     let weak = settings.downgrade();
-                    window.on_window_should_close(cx, move |_, cx| {
+                    window.on_window_should_close(cx, move |w, cx| {
                         weak.upgrade().is_none_or(|settings| {
-                            settings.update(cx, |this, cx| this.allow_close(cx))
+                            settings.update(cx, |this, cx| this.allow_close(w, cx))
                         })
                     });
                     cx.new(|cx| Root::new(settings, window, cx))
@@ -503,18 +522,30 @@ impl Workspace {
 
     // 关闭主窗口和从托盘退出也会移除设置窗. 此时 Workspace 正被可变借用,
     // 将生效中的备份计划传入, 避免设置回调再次读取主视图.
-    pub(crate) fn protect_settings_drafts(&self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn protect_settings_drafts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.privacy.active() {
             return false;
         }
-        self.settings.is_some_and(|handle| {
+        let mut next = None;
+        let blocked = self.settings.is_some_and(|handle| {
             handle
                 .update(cx, |root, w, cx| {
                     let Ok(settings) = root.view().clone().downcast::<Settings>() else {
                         return false;
                     };
                     settings.update(cx, |view, cx| {
-                        if !view.pending_drafts(&self.desktop.backup, cx) {
+                        if self
+                            .session_writer
+                            .as_ref()
+                            .is_some_and(|writer| !writer.restoring())
+                        {
+                            next = Some(view.backup.closing_plan(&self.desktop.backup, cx));
+                        }
+                        if !view.pending_drafts() {
                             return false;
                         }
                         view.ask(Confirm::Close, cx);
@@ -523,7 +554,27 @@ impl Workspace {
                     })
                 })
                 .unwrap_or(false)
-        })
+        });
+        if let Some(plan) = next
+            && plan != self.desktop.backup
+        {
+            self.set_backup_plan(plan, window, cx);
+            self.remember(window);
+        }
+        blocked
+    }
+
+    fn set_backup_plan(
+        &mut self,
+        mut plan: xfm_core::BackupSettings,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if plan.series.is_empty() {
+            plan.series = xfm_filesystem::snapshots::series();
+        }
+        self.desktop.backup = plan;
+        self.schedule_backups(w, cx);
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -669,7 +720,7 @@ impl Settings {
                 .label(label)
                 .disabled(!available)
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    if !this.allow_close(cx) {
+                    if !this.allow_close(w, cx) {
                         return;
                     }
                     let owner = this.owner.clone();
@@ -742,7 +793,6 @@ impl Settings {
             &change,
             Change::Restore | Change::RestorePage(Category::Menu)
         ) {
-            #[cfg(windows)]
             self.menu_group_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.hidden_menu_input
@@ -808,10 +858,7 @@ impl Settings {
                     Change::HideShortcutExtension(hide) => {
                         workspace.desktop.view.hide_lnk_extension = hide
                     }
-                    Change::Backup(plan) => {
-                        workspace.desktop.backup = plan;
-                        workspace.schedule_backups(main, cx);
-                    }
+                    Change::Backup(plan) => workspace.set_backup_plan(plan, main, cx),
                     Change::External(opts) => workspace.desktop.view.external = opts,
                     Change::ZoomWheel(enabled) => workspace.desktop.view_zoom_wheel = enabled,
                     Change::ViewKeys(mode) => {
@@ -828,7 +875,13 @@ impl Settings {
                     Change::TreeDefault(id, enabled) => {
                         workspace.set_tree_default(id, false, enabled, main, cx);
                     }
+                    Change::SkipPrompt(mode, skip) => {
+                        workspace.desktop.skip_delete_prompt[mode as usize] = skip
+                    }
                     Change::DeleteWithEnter(value) => workspace.desktop.delete_with_enter = value,
+                    Change::ProtectFolders(value) => {
+                        workspace.desktop.allow_nonempty_without_prompt = !value
+                    }
                     Change::DeleteMode(value) => workspace.desktop.delete_mode = value,
                     Change::ZipSaveMode(mode) => workspace.desktop.zip_save_mode = mode,
                     Change::VerifyCopy(value) => workspace.desktop.verify_copy = value,
@@ -944,7 +997,6 @@ impl Settings {
                         workspace.windows_native_menu = value;
                         #[cfg(windows)]
                         {
-                            workspace.prepare_native_menu(main);
                             if value
                                 && !workspace.menu_health.checked
                                 && !workspace.menu_health.running()
@@ -957,12 +1009,10 @@ impl Settings {
                         workspace.windows_shell_menu_follows_theme = value
                     }
                     Change::ShellTerminals(value) => workspace.windows_shell_terminals = value,
-                    #[cfg(windows)]
                     Change::MenuOrder(v) => {
                         workspace.menu_groups.retain(|id, _| v.contains(id));
                         workspace.menu_order = v;
                     }
-                    #[cfg(windows)]
                     Change::MenuGroup(id, group) => {
                         if group.is_empty() {
                             workspace.menu_groups.remove(&id);
@@ -970,6 +1020,11 @@ impl Settings {
                             workspace.menu_groups.insert(id, group);
                         }
                     }
+                    Change::MenuIconStyle(value) => {
+                        workspace.desktop.view.hide_menu_icons = false;
+                        workspace.desktop.view.menu_color_icons = value;
+                    }
+                    Change::HideMenuIcons => workspace.desktop.view.hide_menu_icons = true,
                     Change::HiddenNativeMenuItems(value) => {
                         workspace.hidden_native_menu_items = value
                     }
@@ -1046,12 +1101,10 @@ impl Settings {
                         workspace.windows_shell_terminals = defaults.windows_shell_terminals;
                         workspace.macos_settings = defaults.macos;
                         workspace.hidden_native_menu_items = defaults.hidden_native_menu_items;
+                        workspace.menu_order.clear();
+                        workspace.menu_groups.clear();
                         #[cfg(windows)]
-                        {
-                            workspace.menu_order.clear();
-                            workspace.menu_groups.clear();
-                            workspace.reset_menu_health();
-                        }
+                        workspace.reset_menu_health();
                         workspace.windows_native_menu = defaults.windows_native_menu;
                         workspace.hidden_common_places = defaults.hidden_common_places;
                         workspace.set_appearance(defaults.theme, main, cx);
@@ -1062,11 +1115,18 @@ impl Settings {
                     gpui_component::set_locale(code);
                     workspace.refresh_language(main, cx);
                     self.hidden_menu_input.update(cx, |input, cx| {
-                        input.set_placeholder(xfm_core::tr("输入右键菜单名称"), window, cx);
+                        input.set_placeholder(xfm_core::tr("搜索菜单项"), window, cx);
                     });
-                    #[cfg(windows)]
                     self.menu_group_input.update(cx, |input, cx| {
-                        input.set_placeholder(xfm_core::tr("分组名称, 例如 Bandizip"), window, cx)
+                        input.set_placeholder(
+                            xfm_core::tr(if cfg!(windows) {
+                                "分组名称, 例如 Bandizip"
+                            } else {
+                                "分组名称"
+                            }),
+                            window,
+                            cx,
+                        )
                     });
                     self.nav.refresh_locale(window, cx);
                 }

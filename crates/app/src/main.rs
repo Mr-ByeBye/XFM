@@ -17,6 +17,13 @@ fn create_application() -> Application {
 }
 
 fn main() {
+    // 父进程保留管道写端直至退出, 避免新进程提前抢占配置锁或收到旧窗口激活请求
+    if std::env::args_os().nth(1).as_deref() == Some("--xfm-restart-wait".as_ref()) {
+        use std::io::Read;
+        if !matches!(std::io::stdin().read(&mut [0u8; 1]), Ok(0)) {
+            return;
+        }
+    }
     if let Some(code) = xfm_filesystem::remote::run_askpass() {
         std::process::exit(code);
     }
@@ -41,6 +48,14 @@ fn main() {
     {
         return;
     }
+    // 旧窗口可能在程序替换后请求已移除的子进程, 不把内部参数当成文件路径或打开新窗口
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"--xfm-private-"))
+    {
+        std::process::exit(2);
+    }
     #[cfg(windows)]
     gpui_component::input::InputState::install_paste_reader(
         xfm_platform_windows::interaction::text_sequence,
@@ -60,6 +75,7 @@ fn main() {
     #[cfg(not(windows))]
     let initial_path = std::env::args_os()
         .nth(1)
+        .filter(|arg| arg != "--xfm-restart-wait")
         .map(std::path::PathBuf::from)
         .map(|path| {
             std::env::current_dir().map_or_else(|_| home.join(&path), |cwd| cwd.join(&path))
@@ -213,7 +229,13 @@ fn main() {
     let app = create_application().with_assets(xfm_ui::XfmAssets);
     #[cfg(target_os = "macos")]
     let receive = xfm_ui::register_open_urls(&app, platform.clone());
+    #[cfg(windows)]
+    let writes = xfm_ui::ExitWrites::default();
+    #[cfg(windows)]
+    let pending_writes = writes.clone();
     app.run(move |cx| {
+        #[cfg(windows)]
+        cx.set_global(pending_writes);
         #[cfg(target_os = "macos")]
         xfm_platform_macos::set_app_icon(include_bytes!("../../../assets/icons/xfm.png"));
         xfm_ui::init(cx);
@@ -233,7 +255,8 @@ fn main() {
         let result = cx.open_window(
             WindowOptions {
                 focus: !hidden,
-                show: !hidden,
+                // Windows 在创建原生窗口时就能收到点击, 等 GPUI 建好首帧命中区域再显示
+                show: !hidden && !cfg!(windows),
                 titlebar: Some(TitlebarOptions {
                     title: Some("XFM".into()),
                     appears_transparent: cfg!(windows),
@@ -339,6 +362,20 @@ fn main() {
         #[cfg(target_os = "macos")]
         receive(cx);
         match result {
+            #[cfg(windows)]
+            Ok(handle) if !hidden => {
+                use xfm_platform::Platform;
+                if let Err(error) = handle.update(cx, |_, window, _| {
+                    if let Some(hwnd) = xfm_ui::native_handle(window) {
+                        xfm_platform_windows::Windows.restore_window(hwnd);
+                    } else {
+                        window.activate_window();
+                    }
+                }) {
+                    eprintln!("XFM window: {error:#}");
+                }
+            }
+            #[cfg(not(windows))]
             Ok(_) if !hidden => cx.activate(true),
             Ok(_) => {}
             Err(error) => {
@@ -349,6 +386,7 @@ fn main() {
     });
     #[cfg(windows)]
     {
+        writes.finish();
         xfm_platform_windows::release_temporary_exports();
         if profile.requested() {
             let result = xfm_platform_windows::ProfileGate::acquire().and_then(|_gate| {

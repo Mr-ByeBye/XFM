@@ -60,7 +60,7 @@ fn switch_while_previous_read_is_stalled() {
             Some(StationSource::Clipboard(Arc::from(&b"ok"[..]))),
             false,
         );
-        let Output::Document(d) = new.recv_blocking().unwrap() else {
+        let Output::Document(d, None) = new.recv_blocking().unwrap() else {
             panic!()
         };
         assert_eq!(d.text(false).body, "ok");

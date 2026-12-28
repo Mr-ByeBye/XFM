@@ -154,6 +154,9 @@ impl PendingCopy {
 }
 
 pub trait FileOps: Send + Sync {
+    fn local_delete_volume(&self, _path: &Path) -> bool {
+        false
+    }
     fn clone_candidate(&self, _stamp: FileStamp) -> bool {
         false
     }

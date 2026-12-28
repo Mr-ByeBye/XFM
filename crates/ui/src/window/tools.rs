@@ -633,7 +633,7 @@ impl Workspace {
                         &[
                             state.to_string(),
                             format!("{}", count),
-                            format!("{}", tab.selection_count()),
+                            format!("{}", self.selection_count_for_bar(id, cx)),
                             tab.search.drive_status().to_string(),
                             warning.to_string(),
                             root.to_string(),

@@ -23,7 +23,7 @@ pub(super) struct Reader {
     pub(super) reading_slides: bool,
     zoom: f32,
     doc: Document,
-    pictures: Vec<std::sync::Arc<gpui::Image>>,
+    pictures: book::Photos,
     live: Option<live::Live>,
     prompt: Option<live::Prompt>,
     note: Option<&'static str>,
@@ -43,24 +43,7 @@ impl Reader {
             layout_width: Default::default(),
             reading_slides: false,
             zoom: 1.,
-            pictures: doc
-                .book()
-                .map(|b| {
-                    b.pictures
-                        .iter()
-                        .map(|v| {
-                            std::sync::Arc::new(gpui::Image::from_bytes(
-                                if v.starts_with(&[0xff, 0xd8]) {
-                                    gpui::ImageFormat::Jpeg
-                                } else {
-                                    gpui::ImageFormat::Png
-                                },
-                                v.clone(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            pictures: Default::default(),
             doc,
             live: None,
             prompt: None,
@@ -104,6 +87,25 @@ impl Reader {
         self.restore.set((pos.top > 0).then_some(pos.top));
         self.clear_selection();
         self.scroll = ScrollHandle::new();
+    }
+    pub(super) fn compare_doc(&self) -> Document {
+        self.doc.clone()
+    }
+    pub(super) fn comparison(&self) -> (usize, f32, ScrollHandle) {
+        (self.page, self.zoom, self.scroll.clone())
+    }
+    pub(super) fn follow(&mut self, page: usize, zoom: f32) {
+        let page = page.min(self.text().pages.len().saturating_sub(1));
+        if self.page != page {
+            self.page = page;
+            self.scroll = ScrollHandle::new();
+            self.head = 0;
+            self.tail = 0;
+            self.drag = false;
+            self.top.set(0);
+            self.restore.set(None);
+        }
+        self.zoom = zoom;
     }
     fn text(&self) -> &Text {
         self.doc.text(self.source)
@@ -288,7 +290,7 @@ impl Reader {
         &self,
         p: theme::Palette,
         continuous: bool,
-        numbers: (bool, bool),
+        numbers: super::LineNumbers,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         if !self.source
@@ -299,9 +301,9 @@ impl Reader {
         let page = self.text().pages[self.page].range.clone();
 
         let numbered = if self.is_source() {
-            numbers.1
+            numbers.code
         } else {
-            numbers.0
+            numbers.document
         };
         let mut styles = Vec::new();
         let base = self.live.as_ref().map_or(0, |s| s.start);
@@ -567,7 +569,20 @@ impl Reader {
             .flex_col()
             .size_full()
             .child(self.controls(p, cx))
-            .child(div().flex_1().min_h_0().w_full().child(reading))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(reading)
+                    .child(
+                        div().absolute().inset_0().child(
+                            gpui_component::scroll::Scrollbar::vertical(&self.scroll)
+                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                        ),
+                    ),
+            )
             .when(flat, |d| {
                 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
                 d.child(div().relative().w_full().h(px(12.)).flex_none().child(

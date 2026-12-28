@@ -7,7 +7,9 @@ pub use batch::*;
 pub use clip::{save_clip, save_new_file, save_with_undo};
 mod conflict;
 mod delete;
+mod dissolve;
 pub use delete::{DeletePlan, prepare_delete};
+pub use dissolve::{DissolvePlan, DissolveRow};
 mod copy;
 pub use copy::moving::MovePlan;
 mod creation;
@@ -35,7 +37,7 @@ use self::{
     },
 };
 pub use conflict::*;
-pub use error::OperationError;
+pub use error::{OperationError, operation_display_path};
 pub use progress::*;
 pub use safety::{rename_component, validate_component};
 
@@ -44,6 +46,7 @@ pub enum Operation {
     #[cfg(windows)]
     Portable(PortableCopy),
     Delete(DeletePlan),
+    Dissolve(DissolvePlan),
     CreatePaths {
         parent: PathBuf,
         plan: CreationPlan,
@@ -75,6 +78,7 @@ impl Operation {
             | Self::Create { parent, .. }
             | Self::Copy { parent, .. } => Some(parent),
             Self::Delete(plan) => Some(&plan.parent),
+            Self::Dissolve(plan) => Some(&plan.affected),
             Self::Rename { source, .. } => source.parent(),
         }
     }
@@ -121,6 +125,7 @@ pub fn execute(
         #[cfg(windows)]
         Operation::Portable(job) => portable::run(ops, job, control),
         Operation::Delete(plan) => delete::run(ops, plan, control),
+        Operation::Dissolve(plan) => plan.run(ops, control),
         Operation::Create {
             parent,
             name,

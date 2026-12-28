@@ -138,15 +138,12 @@ impl Settings {
             return div();
         };
         let main = owner.read(cx);
-        let storage = self.section(Group::Storage, p, cx, || self.profile_rows(main, p, cx));
         if main.session_writer.is_none() {
-            return div()
-                .child(self.section(Group::System, p, cx, || {
-                    div()
-                        .p(theme::INSET)
-                        .child(xfm_core::tr("当前会话只读, 请在主实例中设置系统集成"))
-                }))
-                .child(storage);
+            return div().child(self.section(Group::System, p, cx, || {
+                div()
+                    .p(theme::INSET)
+                    .child(xfm_core::tr("当前会话只读, 请在主实例中设置系统集成"))
+            }));
         }
         let opts = &main.desktop.view.external;
         let protected = main.privacy.enabled();
@@ -322,7 +319,6 @@ impl Settings {
         });
         div()
             .child(system)
-            .child(storage)
             .child(self.startup_controls(main, p, cx))
             .child(self.section(Group::External, p, cx, || {
                 let rows = div()

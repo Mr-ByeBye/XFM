@@ -14,6 +14,42 @@ fn operation(path: &Path, mode: DeleteMode) -> Operation {
 }
 
 #[test]
+fn skip_guard_rechecks_empty_directory_before_irreversible_delete() {
+    for mode in DeleteMode::ALL {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let base = tmp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = tmp.path().to_owned();
+        let folder = base.join("empty");
+        fs::create_dir(&folder).unwrap();
+        let mut plan = prepare_delete(&Host, &base, std::slice::from_ref(&folder), mode).unwrap();
+        assert!(plan.can_skip_prompt(true));
+        let added = folder.join("keep");
+        fs::write(&added, b"keep").unwrap();
+        if mode != DeleteMode::Recycle {
+            assert!(
+                execute(
+                    &Host,
+                    Operation::Delete(plan),
+                    &TaskControl::default(),
+                    |_| unreachable!()
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&added).unwrap(), b"keep");
+        }
+        let mut fresh = prepare_delete(&Host, &base, std::slice::from_ref(&folder), mode).unwrap();
+        assert!(!fresh.can_skip_prompt(true));
+        assert_eq!(fresh.can_skip_prompt(false), mode == DeleteMode::Recycle);
+        fs::remove_file(&added).unwrap();
+        fs::create_dir(folder.join("nested")).unwrap();
+        let mut nested = prepare_delete(&Host, &base, std::slice::from_ref(&folder), mode).unwrap();
+        assert_eq!(nested.can_skip_prompt(false), mode == DeleteMode::Recycle);
+    }
+}
+
+#[test]
 fn permanent_modes_remove_only_the_selected_tree() {
     for mode in [DeleteMode::Permanent, DeleteMode::Fast] {
         let test = tempfile::tempdir().unwrap();
@@ -61,6 +97,40 @@ fn cancellation_replacement_and_wrong_parent_stop_deletion() {
         assert!(prepare_delete(&Host, test.path(), &[test.path().into()], mode).is_err());
     }
 }
+#[cfg(windows)]
+#[test]
+fn bandizip_readonly_directory_and_sharing_violation_are_distinct() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    for mode in [DeleteMode::Permanent, DeleteMode::Fast] {
+        let folder = temp.path().join("Bandizip");
+        fs::create_dir(&folder).unwrap();
+        let run = || {
+            execute(
+                &Host,
+                operation(&folder, mode),
+                &TaskControl::default(),
+                |_| unreachable!(),
+            )
+        };
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x02000000)
+            .open(&folder)
+            .unwrap();
+        let error = run().unwrap_err();
+        assert!(error.in_use(), "{error}");
+        assert!(folder.exists());
+        drop(lock);
+        let mut permissions = fs::metadata(&folder).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&folder, permissions).unwrap();
+        run().unwrap_or_else(|err| panic!("{err}"));
+        assert!(!folder.exists());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn locked_file_survives_failed_recycling() {

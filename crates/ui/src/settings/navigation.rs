@@ -41,7 +41,7 @@ sections! {
     Window, Appearance, "窗口与任务栏" / "窗口与标题栏", ["窗口外观", "浅色", "深色", "跟随系统"]
         windows ["在标题栏显示路径", "隐藏顶部文字导航栏", "标题栏路径靠左显示", "菜单栏", "标题栏图标", "在任务栏显示文件夹名称", "任务栏图标", "XFM 文件夹", "Windows 文件夹"]
         macos ["在标题栏显示完整路径", "标题栏显示文件夹图标"];
-    TabButtons, Toolbar, "标签栏图标", ["分栏浏览按钮","树形列表","分栏浏览","标签栏"];
+    TabButtons, Toolbar, "标签栏图标", ["切换显示方式","分栏浏览按钮","树形列表","分栏浏览","标签栏","恢复默认顺序","拖动左侧按钮调整标签栏顺序, 工具栏顺序在工具栏布局中调整"];
     Buttons, Toolbar, "工具栏布局", ["隐藏", "项目", "弹性间隔", "分隔线", "搜索框", "自动分行", "从此项换行", "恢复工具栏布局...", "移除分隔线", "移除弹性间隔"];
     Footer, Toolbar, "底栏按钮", ["命令面板", "文件标签", "文件驿站", "功能指引", "仅图标", "图标和文字", "隐藏"];
     Labels, Toolbar, "按钮文字与图标", ["左侧工具栏显示文字", "右侧工具栏显示文字", "工具栏图标大小 (px)"];
@@ -68,26 +68,27 @@ sections! {
     DevicePreview, Preview, "便携设备预览", ["自动预览设备文件","设备图片文件夹","优先使用设备缩略图","自动暂存上限","设备预览延迟","设备预览缓存","断开时清理缓存","切换时清理缓存"];
     Limits, Preview, "网络文件预览", ["网络加载限制", "自动加载网络文件夹瀑布流", "网络自动预览上限", "网络自动加载延迟", "预读相邻网络图片", "仅显示属性", "常用文件", "全部支持的文件"];
     Cache, Preview, "缩略图缓存", ["共享缩略图内存", "固定窗格缩略图内存", "独立窗口缩略图内存", "磁盘缩略图缓存", "磁盘缓存上限", "缓存网络图片缩略图", "清除缩略图缓存", "清理缩略图缓存"];
-    Numbers, Preview, "文档与代码", ["文档显示行号", "代码显示行号", "日志", "Markdown", "Office"];
+    Numbers, Preview, "预览行号", ["文档与代码", "文档显示行号", "代码显示行号", "十六进制显示行号", "HEX", "BIN", "偏移地址", "日志", "Markdown", "Office"];
     Rename, Operations, "新建与重命名", ["重命名", "直接新建文件夹", "慢速双击重命名", "慢速双击", "批量创建", "重命名时分开编辑扩展名", "重命名遇到非法字符时", "F2", "拒绝并提示", "移除后确认"];
     Transfer, Operations, "复制与粘贴", ["粘贴图片或文字为文件", "复制后校验", "SHA-256", "后台传输完成通知"]
         windows ["设备复制和拖出兼容模式"]
         macos ["程序坞", "Dock"];
     ZipSave, Operations, "压缩包保存模式", ["ZIP", "快速保存", "完整校验"];
-    Safety, Operations, "删除与移动", ["默认删除方式", "删除确认键", "回车", "空格", "移动前确认", "永久删除", "快速删除"]
+    Safety, Operations, "删除与移动", ["删除前确认","默认删除方式", "删除非空文件夹时始终确认", "删除确认键", "回车", "空格", "移动前确认", "永久删除", "快速删除"]
         windows ["外部剪切到本机同盘时确认", "移入回收站"]
         macos ["移到废纸篓"];
     SystemMenu, Menu, "系统菜单", ["在右键菜单显示终端"]
         windows ["使用 Windows 原生右键菜单", "完整 Windows 菜单跟随 XFM 主题", "PowerShell", "CMD"]
         macos ["使用 macOS 原生右键菜单", "AppKit"];
-    FolderView, Headers, "文件夹视图", ["列头与视图", "列头设置", "应用范围", "自定义模板", "多列排序", "手动排序", "显示列", "分组", "筛选", "缩放", "文件夹在前", "文件夹在后", "列头菜单", "文件列表表头菜单", "文件标签", "列标题", "表头右键菜单", "名称", "大小", "类型", "修改时间", "扩展名", "创建时间", "访问时间", "属性", "所在文件夹", "分辨率", "时长", "快捷方式目标"];
+    FolderView, Headers, "文件夹视图", ["列头与视图", "列头设置", "应用范围", "列方案", "方案与规则", "表头菜单", "启用 Git", "Git 状态", "git.exe", "仓库", "同时应用到子文件夹", "自定义模板", "多列排序", "手动排序", "显示列", "分组", "筛选", "缩放", "文件夹在前", "文件夹在后", "列头菜单", "列头右键菜单", "新建组合", "组合名称", "编辑组合", "文件列表表头菜单", "文件标签", "列标题", "表头右键菜单", "名称", "大小", "类型", "修改时间", "扩展名", "创建时间", "访问时间", "属性", "所在文件夹", "分辨率", "时长", "快捷方式目标"];
     MenuHealth, Menu, "右键菜单性能诊断", ["检测扩展","屏蔽扩展","重新检测","加载耗时"];
-    MenuItems, Menu, "菜单项管理", ["隐藏选中项", "恢复选中项", "输入右键菜单名称", "按名称隐藏", "可用菜单项"]
-        windows ["主菜单布局", "扩展与隐藏", "固定到主菜单", "加入分组", "移出分组", "插入分隔线", "恢复默认顺序"];
+    MenuItems, Menu, "菜单项管理", ["右键菜单图标", "跟随外观", "线框", "彩色", "无图标", "主菜单布局", "搜索菜单项", "按名称隐藏", "当前选区", "空白处", "加入分组", "移出分组", "插入分隔线", "恢复默认顺序", "来源", "固定到主菜单", "取消固定"]
+        windows ["Windows 扩展", "其他 Windows 操作", "直接显示", "放入子菜单"]
+        macos ["打开方式", "在 Finder 中显示", "分享..."];
     System, Integration, "应用到 Windows" / "应用到 macOS", []
         windows ["资源管理器替换", "排除目录", "用 XFM 打开此电脑", "用 Win+E 打开 XFM", "登录 Windows 时自动启动 XFM","静默启动到系统托盘","开机自启", "不替换资源管理器", "仅添加 '用 XFM 打开' 右键菜单", "对所有常规文件夹使用 XFM (推荐)", "对指定排除目录以外的常规文件夹使用 XFM"]
         macos ["默认文件浏览器", "访达", "恢复访达", "Finder"];
-    Storage, Integration, "配置存储", ["配置目录", "便携模式", "本地用户模式", "迁移到用户目录", "迁移到程序目录", "打开目录", "指定目录"];
+    Storage, Backup, "配置存储", ["配置目录", "便携模式", "本地用户模式", "迁移到用户目录", "迁移到程序目录", "打开目录", "指定目录"];
     Startup, Integration, "启动与托盘" / "启动与菜单栏", ["启动密码", "设置密码...", "修改密码", "恢复其他窗口"]
         windows ["允许多个 XFM 实例", "显示托盘图标", "关闭时最小化到托盘"]
         macos ["显示菜单栏图标", "关闭时隐藏到菜单栏"];
@@ -95,7 +96,9 @@ sections! {
         windows ["双击此电脑时", "呼出 XFM", "外部文件夹打开方式", "始终在新窗口打开", "在新标签页中打开外部文件夹", "已打开的目录直接切换到对应标签页", "显示 XFM 主界面", "新建此电脑标签页"]
         macos ["外部目录在新标签页打开", "优先复用已打开的标签页"];
     Keys, Keys, "快捷键", ["重置快捷键", "空格", "已修改", "仅看已修改", "转让按键"];
-    Backup, Backup, "配置备份", ["备份目录", "自动备份", "备份时间", "本地时间", "间隔分钟数", "保存时间", "上次成功备份", "立即备份", "选择备份目录", "按间隔", "每天定时", "下次计划"];
+    Backup, Backup, "备份内容", ["备份与还原","配置备份","备份目录","网络存储","文件标签","仅设置","分享设置","立即备份","选择备份目录"];
+    Schedule, Backup, "自动备份", ["备份时间","本地时间","间隔分钟数","上次成功备份","按间隔","每天定时","下次计划","保留份数","自定义","退出时备份"];
+    Import, Backup, "还原配置", ["导入备份","备份历史","还原配置"];
     About, About, "版本与更新", ["作者", "项目地址", "启动时自动检查更新", "在线更新", "检查更新", "下载更新", "下次启动更新", "完全自动更新"];
     Tech, About, "技术说明", ["技术架构:", "为什么写 XFM?"];
 }
@@ -104,7 +107,12 @@ impl Group {
     fn initially_collapsed(self) -> bool {
         matches!(
             self,
-            Self::DevicePreview | Self::Numbers | Self::Pane | Self::Places | Self::Tech
+            Self::Storage
+                | Self::DevicePreview
+                | Self::Numbers
+                | Self::Pane
+                | Self::Places
+                | Self::Tech
         )
     }
 
@@ -409,6 +417,9 @@ impl Settings {
     }
 
     pub(super) fn navigate(&mut self, category: Category, w: &mut Window, cx: &mut Context<Self>) {
+        if self.category == Category::Backup {
+            self.finish_backup(w, cx);
+        }
         self.nav.scroll.set_offset(Default::default());
         self.nav.clear(w, cx);
         self.show_category(category, cx);
@@ -517,7 +528,7 @@ mod tests {
             (Results, "独立显示搜索结果"),
             (Keys, "仅看已修改"),
             (Tabs, "竖向"),
-            (Backup, "每天定时"),
+            (Schedule, "每天定时"),
         ] {
             for query in [key, tr(key)] {
                 let hits = matching_groups(&compact(query));
@@ -562,7 +573,11 @@ mod tests {
             (Transfer, "设备复制和拖出兼容模式", cfg!(windows)),
             (Safety, "外部剪切到本机同盘时确认", cfg!(windows)),
             (SystemMenu, "使用 Windows 原生右键菜单", cfg!(windows)),
-            (MenuItems, "固定到主菜单", cfg!(windows)),
+            (MenuItems, "固定到主菜单", true),
+            (MenuItems, "取消固定", true),
+            (MenuItems, "无图标", true),
+            (MenuItems, "其他 Windows 操作", cfg!(windows)),
+            (MenuItems, "在 Finder 中显示", cfg!(target_os = "macos")),
             (Startup, "显示托盘图标", cfg!(windows)),
             (Places, "此电脑", cfg!(windows)),
         ] {
@@ -621,7 +636,9 @@ mod tests {
         for term in ["压缩包", "zip", "快速保存", "完整校验"] {
             assert!(Group::ZipSave.hit(term).is_some());
         }
-        assert!(Group::Numbers.hit("代码行号").is_some());
+        for term in ["代码行号", "十六进制行号", "hex", "bin"] {
+            assert!(Group::Numbers.hit(term).is_some());
+        }
         assert!(Group::Images.hit("exif").is_some());
         assert!(Group::Limits.hit("网络文件预览").is_some());
         assert!(Group::Startup.category() == Category::Integration);
@@ -633,7 +650,7 @@ mod tests {
                 .iter()
                 .filter(|g| g.category() == Category::Integration);
             assert_eq!(groups.next(), Some(&Group::System));
-            assert_eq!(groups.next(), Some(&Group::Storage));
+            assert!(Group::Storage.category() == Category::Backup);
             assert_eq!(groups.next(), Some(&Group::Startup));
             assert!(Group::Transfer.category() == Category::Operations);
             assert!(Group::Transfer.hit("设备复制").is_some());

@@ -137,6 +137,7 @@ impl Plan {
                     let e = archive.entries.get(*i).ok_or(InvalidData)?;
                     e.end - e.start
                 }
+                Source::Folder(_) => 0,
                 Source::Local(..) => {
                     // 不假设新数据可压缩. 为 DEFLATE 最差膨胀和小文件开销留余量
                     overhead = overhead

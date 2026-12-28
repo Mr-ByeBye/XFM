@@ -1,5 +1,6 @@
 //! 复用普通文档的绘制和选区. 滚动只移动当前可见位置附近的小段正文,
 //! 后台保存稀疏索引, UI 中的选区和书签则使用全局 UTF-8 偏移.
+mod find;
 use super::*;
 use gpui::{Entity, Focusable, KeyDownEvent, Subscription, Task, Window};
 use gpui_component::{
@@ -23,6 +24,7 @@ pub(super) struct Prompt {
     line: bool,
     field: Entity<InputState>,
     _events: Subscription,
+    office: Option<find::Search>,
 }
 
 pub(super) struct Live {
@@ -317,8 +319,47 @@ impl Reader {
             return;
         };
         let query = prompt.field.read(cx).value().to_string();
+        if prompt.office.is_some() {
+            self.find_office(query, backwards, cx);
+            return;
+        }
         let line = prompt.line;
         self.find_query(query, line, backwards, cx);
+    }
+    fn search_from(&self, backwards: bool) -> usize {
+        if self.selected() {
+            if backwards {
+                self.range().start
+            } else {
+                self.range().end
+            }
+        } else {
+            self.text().pages[self.page].range.start + self.top.get()
+        }
+    }
+    fn show_hit(&mut self, hit: Range<usize>, line: bool) {
+        self.note = None;
+        if line {
+            self.source = self.doc.has_formatted() && self.doc.book().is_none();
+            self.prompt = None;
+        }
+        self.page = self
+            .text()
+            .pages
+            .partition_point(|p| p.range.start <= hit.start)
+            .saturating_sub(1);
+        self.head = hit.start;
+        // 页码跳转不产生文本选区, 否则会无意中从幻灯片切换到阅读视图
+        self.tail = if line && self.slides() && !self.reading_slides {
+            hit.start
+        } else {
+            hit.end
+        };
+        self.drag = false;
+        let local = hit.start - self.text().pages[self.page].range.start;
+        self.top.set(local);
+        self.restore.set(Some(local));
+        self.scroll = ScrollHandle::new();
     }
     pub(in crate::preview) fn find_query(
         &mut self,
@@ -328,35 +369,9 @@ impl Reader {
         cx: &mut Context<Preview>,
     ) {
         let Some(s) = &mut self.live else {
-            let from = if self.selected() {
-                if backwards {
-                    self.range().start
-                } else {
-                    self.range().end
-                }
-            } else {
-                self.text().pages[self.page].range.start + self.top.get()
-            };
+            let from = self.search_from(backwards);
             match self.doc.locate(self.source, &query, line, from, backwards) {
-                Ok(hit) => {
-                    self.note = None;
-                    if line {
-                        self.source = self.doc.has_formatted() && self.doc.book().is_none();
-                        self.prompt = None;
-                    }
-                    self.page = self
-                        .text()
-                        .pages
-                        .partition_point(|p| p.range.start <= hit.start)
-                        .saturating_sub(1);
-                    self.head = hit.start;
-                    self.tail = hit.end;
-                    self.drag = false;
-                    let local = hit.start - self.text().pages[self.page].range.start;
-                    self.top.set(local);
-                    self.restore.set(Some(local));
-                    self.scroll = ScrollHandle::new();
-                }
+                Ok(hit) => self.show_hit(hit, line),
                 Err(note) => self.note = Some(note),
             }
             cx.notify();
@@ -435,9 +450,9 @@ impl Preview {
         if let Some(live) = &mut s.live {
             live.jumping = false;
         }
-        s.note = None;
-        if s.prompt.as_ref().is_some_and(|p| p.line == line) {
-            s.prompt = None;
+        let dismiss = s.prompt.as_ref().is_some_and(|p| p.line == line);
+        s.dismiss_prompt();
+        if dismiss {
             self.focus.focus(win);
             cx.notify();
             return;
@@ -465,9 +480,11 @@ impl Preview {
                     }
                     InputEvent::Change => {
                         reader.note = None;
+                        reader.reset_office_search();
                         if let Some(s) = &mut reader.live {
                             s.hit = None;
                         }
+                        cx.notify();
                     }
                     _ => {}
                 }
@@ -478,6 +495,7 @@ impl Preview {
             line,
             field,
             _events: events,
+            office: (!line && s.doc.book().is_some()).then(Default::default),
         });
         cx.notify();
     }
@@ -518,12 +536,12 @@ impl Preview {
                 cx.notify();
             }
             "escape" if r.prompt.is_some() => {
-                r.prompt = None;
-                r.note = None;
+                r.dismiss_prompt();
                 self.focus.focus(win);
                 cx.notify();
             }
             "f3" if r.prompt.is_some() => r.submit(mods.shift, cx),
+            "enter" if editing && mods.shift && !primary && !mods.alt => r.submit(true, cx),
             // 交给 Input 生成字符消息. stop_propagation 会在 Windows 上吞掉普通键入.
             _ if editing => return true,
             "0" | "=" | "+" | "-" if primary && r.office_scale().is_some() => {
@@ -647,8 +665,7 @@ impl Reader {
                         this.focus.focus(win);
                         if let Some(r) = &mut this.reader {
                             if id == "dismiss" {
-                                r.prompt = None;
-                                r.note = None;
+                                r.dismiss_prompt();
                                 cx.notify();
                             } else {
                                 r.live_action(label, cx);
@@ -702,6 +719,9 @@ impl Reader {
                                 ))
                                 .child(Input::new(&prompt.field).small()),
                         )
+                        .when_some(prompt.office.as_ref(), |d, search| {
+                            d.child(div().text_color(p.muted).child(search.count(self.range())))
+                        })
                         .when(!prompt.line, |d| {
                             d.child(button("prev", "↑", "上一个匹配项", false))
                         })

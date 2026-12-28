@@ -1,5 +1,4 @@
-//! 固定项快速路径. 不解析任意用户输入为 CLSID, 不读取或执行注册表命令行.
-//! 仅用本机已注册的已知传统处理器在隔离 STA 上查询本次选区.
+//! 定向查询只使用明确支持的已注册处理器, 不从输入解析 CLSID, 不读取或执行注册表命令行
 use super::*;
 use windows::Win32::{
     System::{
@@ -9,107 +8,137 @@ use windows::Win32::{
     UI::Shell::IShellExtInit,
 };
 use windows::core::GUID;
-use windows_registry::{CLASSES_ROOT, CURRENT_USER, LOCAL_MACHINE};
+use windows_registry::{CLASSES_ROOT, CURRENT_USER, Key, LOCAL_MACHINE};
 use xfm_platform::PinnedHandler;
+
+fn registration(source: PinnedHandler) -> Option<(u128, &'static str)> {
+    match source {
+        PinnedHandler::Bandizip => Some((0x5b69a6b4_393b_459c_8ebb_214237a9e7ac, "AABdzCtx")),
+        PinnedHandler::SevenZip => Some((0x23170f69_40c1_278a_1000_000100020000, "7-Zip")),
+        PinnedHandler::WinRar => Some((0xb41db860_8ee4_11d2_9906_e49fadc173ca, "WinRAR")),
+        // 发送到依赖系统菜单站点, 查询 AllFilesystemObjects 还会加载无关扩展
+        PinnedHandler::SendTo => None,
+    }
+}
+
+pub(super) fn eligible(paths: &[PathBuf], source: PinnedHandler, blocked: &[String]) -> bool {
+    let Some((cls, _)) = registration(source) else {
+        return false;
+    };
+    paths.len() <= 64
+        && same_parent(paths)
+        && paths[0].parent().is_some()
+        && !blocked.iter().any(|s| filter::id(s) == Some(cls))
+}
+
+// 策略不存在时可继续, 拒绝访问或值异常时放弃单独查询
+fn missing<T>(result: windows_registry::Result<T>) -> bool {
+    matches!(result, Err(e) if matches!(e.code().0 as u32, 0x80070002 | 0x80070003))
+}
+
+fn policy_allows(name: &str) -> bool {
+    [CURRENT_USER, LOCAL_MACHINE].into_iter().all(|root| {
+        let blocked = root
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked")
+            .and_then(|k| k.get_type(name));
+        let enforced = root
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer")
+            .and_then(|k| k.get_u32("EnforceShellExtensionSecurity"));
+        missing(blocked) && (matches!(enforced, Ok(0)) || missing(enforced))
+    })
+}
+
+fn class_key(class: &str, handler: &str, name: &str) -> Option<Key> {
+    let key = CLASSES_ROOT.open(class).ok()?;
+    let registered = key
+        .open(format!(r"shellex\ContextMenuHandlers\{handler}"))
+        .ok()?;
+    if !missing(registered.get_type("LegacyDisable"))
+        || !registered.get_string("").ok()?.eq_ignore_ascii_case(name)
+    {
+        return None;
+    }
+    Some(key)
+}
 
 pub(super) fn context(
     hwnd: HWND,
     paths: &[PathBuf],
     source: PinnedHandler,
+    blocked: &[String],
 ) -> Option<IContextMenu> {
-    if !same_parent(paths) || paths.len() > 64 {
+    if !eligible(paths, source, blocked) {
         return None;
     }
-    let (id, handler) = match source {
-        PinnedHandler::Bandizip => (0x5b69a6b4_393b_459c_8ebb_214237a9e7ac, "AABdzCtx"),
-        PinnedHandler::SevenZip => (0x23170f69_40c1_278a_1000_000100020000, "7-Zip"),
-        PinnedHandler::WinRar => (0xb41db860_8ee4_11d2_9906_e49fadc173ca, "WinRAR"),
-        PinnedHandler::SendTo => (0x7ba4c740_9e81_11cf_99d3_00aa004ae837, "SendTo"),
-    };
+    let (id, handler) = registration(source)?;
     let cls = GUID::from_u128(id);
     let name = format!("{{{cls:?}}}");
-    // 遵守 Shell 禁用和审批策略. 无法确认注册来源时交给常规系统菜单.
-    for root in [CURRENT_USER, LOCAL_MACHINE] {
-        if root
-            .open(r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked")
-            .is_ok_and(|k| k.get_value(&name).is_ok())
-            || root
-                .open(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer")
-                .is_ok_and(|k| k.get_u32("EnforceShellExtensionSecurity").unwrap_or(0) != 0)
-        {
-            return None;
-        }
-    }
-    let class = if source == PinnedHandler::SendTo {
-        "AllFilesystemObjects"
-    } else {
-        let dir = paths.first()?.metadata().ok()?.is_dir();
-        for p in &paths[1..] {
-            if p.metadata().ok()?.is_dir() != dir {
-                return None;
-            }
-        }
-        if dir { "Directory" } else { "*" }
-    };
-    let key = CLASSES_ROOT.open(class).ok()?;
-    let registered = key
-        .open(format!(r"shellex\ContextMenuHandlers\{handler}"))
-        .ok()?
-        .get_string("")
-        .ok()?;
-    if !registered.eq_ignore_ascii_case(&name) {
+    if !policy_allows(&name) {
         return None;
     }
-    if source == PinnedHandler::SendTo {
-        return send_to(hwnd, paths, &key).ok();
+    // 混选时两类都必须明确注册同一处理器. 只构造一份完整选区, 不把首项的类套到其他项
+    let mut files = false;
+    let mut folders = false;
+    for path in paths {
+        if path.symlink_metadata().ok()?.is_dir() {
+            folders = true;
+        } else {
+            files = true;
+        }
     }
+    let file_key = if files {
+        Some(class_key("*", handler, &name)?)
+    } else {
+        None
+    };
+    let folder_key = if folders {
+        Some(class_key("Directory", handler, &name)?)
+    } else {
+        None
+    };
+    let key = match (&file_key, &folder_key) {
+        (Some(key), None) | (None, Some(key)) => Some(HKEY(key.as_raw())),
+        _ => None,
+    };
     let data: IDataObject = items_ui_object(hwnd, paths).ok()?;
-    // 仅在已 OleInitialize 的专用宿主主线程调用. 数据对象和只读类键在
-    // Initialize 返回前保持有效, 接口与 HMENU 均在同一个 STA 上释放.
+    // 仅在已初始化 OLE 的隔离宿主 STA 调用, 数据对象和只读类键保持有效直到初始化返回
+    // 同一 STA 负责查询, 处理子菜单消息和释放接口
     unsafe {
         let init: IShellExtInit = CoCreateInstance(&cls, None, CLSCTX_INPROC_SERVER).ok()?;
-        init.Initialize(None, &data, Some(HKEY(key.as_raw())))
-            .ok()?;
+        init.Initialize(None, &data, key).ok()?;
         init.cast().ok()
     }
 }
 
-// 发送到需要 Shell 提供站点才能在 WM_INITMENUPOPUP 时枚举目标.
-// 用实际父目录和相对子项构造受限的默认菜单, 只传对应的关联类.
-fn send_to(hwnd: HWND, paths: &[PathBuf], key: &windows_registry::Key) -> Result<IContextMenu> {
-    use windows::Win32::UI::Shell::{DEFCONTEXTMENU, SHCreateDefaultContextMenu};
-    let ids = paths
-        .iter()
-        .map(|p| Pidl::parse(p))
-        .collect::<Result<Vec<_>>>()?;
-    let parent = paths
-        .first()
-        .and_then(|p| p.parent())
-        .ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
-    let folder_id = Pidl::parse(parent)?;
-    let mut items = Vec::with_capacity(ids.len());
-    // 所有 PIDL,借用类键和文件夹在同步 Shell 调用期间保持存活.
-    unsafe {
-        let mut folder = None;
-        for id in &ids {
-            let mut child = ptr::null_mut();
-            let current: IShellFolder = SHBindToParent(id.0, Some(&mut child))?;
-            folder.get_or_insert(current);
-            items.push(child);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_eligible_selections_and_explicit_classes_enter_the_host() {
+        let files = [PathBuf::from(r"C:\sample\a"), PathBuf::from(r"C:\sample\b")];
+        for source in [
+            PinnedHandler::Bandizip,
+            PinnedHandler::SevenZip,
+            PinnedHandler::WinRar,
+        ] {
+            assert!(eligible(&files, source, &[]));
+            let id = GUID::from_u128(registration(source).unwrap().0);
+            assert!(!eligible(&files, source, &[format!("{{{id:?}}}")]));
+            assert!(!eligible(
+                &files,
+                source,
+                &[format!("{id:?}").to_ascii_lowercase()]
+            ));
+            assert!(!eligible(&[], source, &[]));
+            assert!(!eligible(&[PathBuf::from(r"C:\")], source, &[]));
+            assert!(!eligible(
+                &[files[0].clone(), PathBuf::from(r"C:\other\b")],
+                source,
+                &[]
+            ));
+            assert!(!eligible(&vec![files[0].clone(); 65], source, &[]));
         }
-        let class = HKEY(key.as_raw());
-        let mut spec = DEFCONTEXTMENU {
-            hwnd,
-            pidlFolder: folder_id.0,
-            psf: std::mem::ManuallyDrop::new(folder),
-            cidl: items.len() as u32,
-            apidl: items.as_mut_ptr(),
-            cKeys: 1,
-            aKeys: &class,
-            ..Default::default()
-        };
-        let menu = SHCreateDefaultContextMenu(&spec);
-        std::mem::ManuallyDrop::drop(&mut spec.psf);
-        menu
+        assert!(!eligible(&files, PinnedHandler::SendTo, &[]));
     }
 }

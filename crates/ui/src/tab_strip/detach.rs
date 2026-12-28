@@ -67,10 +67,24 @@ impl Workspace {
                 ),
         )
     }
+    pub(crate) fn duplicate_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.active;
+        self.transfer_window(id, self.pane(id).tab().id, true, w, cx);
+    }
     pub(super) fn detach_tab(
         &mut self,
         id: PaneId,
         key: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transfer_window(id, key, false, w, cx);
+    }
+    fn transfer_window(
+        &mut self,
+        id: PaneId,
+        key: usize,
+        keep: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -148,6 +162,9 @@ impl Workspace {
                 t.detaching = false;
                 if result.is_err() {
                     ws.shell_menu_feedback(tr("未确认新窗口已打开, 已保留原标签页"), cx)
+                } else if keep {
+                    cx.notify();
+                    return;
                 } else if t.locked || t.locked_path.is_some() || pane.tabs.len() == 1 {
                     ws.shell_menu_feedback(tr("已在新窗口打开, 锁定页或最后一页已保留"), cx)
                 } else if !ws.privacy.active()

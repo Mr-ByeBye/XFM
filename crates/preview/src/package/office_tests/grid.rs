@@ -5,6 +5,132 @@ fn legacy(body: &str) -> Xlsx {
     Xlsx::open(make(&[("xl/worksheets/sheet1.xml", body)]), || false).unwrap()
 }
 
+fn conditional_sheet(body: &str) -> crate::table::Sheet {
+    let styles = r#"<styleSheet>
+        <fonts><font><color rgb="FF334455"/></font></fonts>
+        <cellXfs><xf/><xf numFmtId="10"/></cellXfs>
+        <dxfs>
+          <dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFF7777"/></patternFill></fill></dxf>
+          <dxf><font><color rgb="FF2B7539"/></font><fill><patternFill><bgColor rgb="FFC2F4C9"/></patternFill></fill></dxf>
+          <dxf><font><color indexed="2"/></font></dxf>
+          <dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF66"/></patternFill></fill></dxf>
+        </dxfs></styleSheet>"#;
+    Xlsx::open(
+        make(&[
+            ("xl/worksheets/sheet1.xml", body),
+            ("xl/styles.xml", styles),
+        ]),
+        || false,
+    )
+    .unwrap()
+    .load(0, || false)
+    .unwrap()
+}
+
+#[test]
+fn conditional_colors_use_raw_cached_numbers_and_keep_text_unchanged() {
+    let sheet = conditional_sheet(
+        r#"<worksheet><sheetData>
+        <row><c s="1"><v>0.925</v></c><c><f>9+9</f><v>-2</v></c><c><v>2</v></c></row>
+        <row><c t="str"><v>0.95</v></c><c t="b"><v>1</v></c><c><f>2+3</f></c></row>
+        <row><c><v>0.9</v></c><c t="e"><v>#N/A</v></c><c><v>NaN</v></c></row>
+        </sheetData>
+        <conditionalFormatting sqref="$A$1:A3 B2:C3">
+            <cfRule type="cellIs" priority="1" operator="greaterThan" dxfId="1"><formula>9E-1</formula></cfRule>
+        </conditionalFormatting>
+        <conditionalFormatting sqref="B1:B1">
+            <cfRule type="cellIs" priority="2" operator="lessThan" dxfId="0"><formula>0</formula></cfRule>
+        </conditionalFormatting></worksheet>"#,
+    );
+    assert!(!sheet.partial);
+    let a = &sheet.cells[&(1, 1)];
+    assert_eq!(a.text, "92.50%");
+    assert_eq!((a.style.bg, a.style.fg), (Some(0xc2f4c9), Some(0x2b7539)));
+    let b = &sheet.cells[&(1, 2)];
+    assert_eq!(b.text, "-2");
+    assert_eq!((b.style.bg, b.style.fg), (Some(0xff7777), Some(0x334455)));
+    assert_eq!(sheet.cells[&(2, 3)].text, "5");
+    assert_eq!(
+        sheet
+            .cells
+            .values()
+            .filter(|c| c.style.bg.is_some())
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn conditional_rules_respect_global_priority_stop_and_sparse_areas() {
+    let sheet = conditional_sheet(
+        r#"<worksheet><sheetData>
+        <row><c><v>1</v></c><c><v>2</v></c><c><v>3</v></c><c><v>4</v></c></row>
+        <row r="1048576"><c r="XFD1048576"><v>5</v></c></row></sheetData>
+        <conditionalFormatting sqref="A1:XFD1048576">
+            <cfRule type="cellIs" priority="6" operator="notEqual" dxfId="1"><formula>0</formula></cfRule>
+            <cfRule type="cellIs" priority="5" operator="notBetween" dxfId="3"><formula>1</formula><formula>3</formula></cfRule>
+        </conditionalFormatting>
+        <conditionalFormatting sqref="A1:D1">
+            <cfRule type="cellIs" priority="2" operator="between" dxfId="0" stopIfTrue="true"><formula>1</formula><formula>2</formula></cfRule>
+            <cfRule type="cellIs" priority="1" operator="equal" dxfId="2"><formula>2</formula></cfRule>
+            <cfRule type="cellIs" priority="3" operator="lessThanOrEqual" dxfId="2"><formula>3</formula></cfRule>
+            <cfRule type="cellIs" priority="4" operator="greaterThanOrEqual" dxfId="0"><formula>4</formula></cfRule>
+        </conditionalFormatting></worksheet>"#,
+    );
+    let colors = |pos| {
+        let style = sheet.cells[&pos].style;
+        (style.bg, style.fg)
+    };
+    assert_eq!(sheet.cells.len(), 5);
+    assert_eq!(colors((1, 1)), (Some(0xff7777), Some(0x334455)));
+    assert_eq!(colors((1, 2)), (Some(0xff7777), Some(0xff0000)));
+    assert_eq!(colors((1, 3)), (Some(0xc2f4c9), Some(0xff0000)));
+    assert_eq!(colors((1, 4)), (Some(0xff7777), Some(0x2b7539)));
+    assert_eq!(colors((MAX_ROW, MAX_COL)), (Some(0xffff66), Some(0x2b7539)));
+}
+
+#[test]
+fn conditional_rules_never_evaluate_references_expressions_or_invalid_bounds() {
+    let sheet = conditional_sheet(
+        r#"<worksheet><sheetData>
+        <row><c><v>1</v></c><c><v>1</v></c><c><v>1</v></c></row></sheetData>
+        <conditionalFormatting sqref="A1:C1">
+            <cfRule type="expression" priority="1" dxfId="0"><formula>1</formula></cfRule>
+            <cfRule type="cellIs" priority="2" operator="equal" dxfId="0"><formula>1+0</formula></cfRule>
+            <cfRule type="cellIs" priority="3" operator="notEqual" dxfId="0"><formula>[other]Sheet!A1</formula></cfRule>
+            <cfRule type="cellIs" priority="4" operator="greaterThan" dxfId="0"><formula>0</formula><formula>2</formula></cfRule>
+            <cfRule type="cellIs" priority="5" operator="between" dxfId="0"><formula>1</formula></cfRule>
+            <cfRule type="cellIs" priority="6" operator="equal" dxfId="999"><formula>1</formula></cfRule>
+            <cfRule type="cellIs" priority="7" operator="notEqual" dxfId="0"><formula>NaN</formula></cfRule>
+        </conditionalFormatting>
+        <conditionalFormatting sqref="B1">
+            <cfRule type="expression" priority="8" stopIfTrue="1"><formula>external()</formula></cfRule>
+            <cfRule type="cellIs" priority="9" operator="equal" dxfId="0"><formula>1</formula></cfRule>
+        </conditionalFormatting>
+        <conditionalFormatting sqref="C1">
+            <cfRule type="cellIs" priority="10" operator="equal" dxfId="3"><formula>1</formula></cfRule>
+        </conditionalFormatting></worksheet>"#,
+    );
+    assert_eq!(sheet.cells[&(1, 1)].style.bg, None);
+    assert_eq!(sheet.cells[&(1, 2)].style.bg, None);
+    assert_eq!(sheet.cells[&(1, 3)].style.bg, Some(0xffff66));
+}
+
+#[test]
+fn excessive_conditional_area_products_preserve_base_styles_and_search() {
+    let body = format!(
+        r#"<worksheet><sheetData><row><c><v>12345</v></c></row></sheetData>
+        <conditionalFormatting sqref="{}">{}</conditionalFormatting></worksheet>"#,
+        "A1:XFD1048576 ".repeat(80),
+        r#"<cfRule type="cellIs" priority="1" operator="greaterThan" dxfId="0"><formula>0</formula></cfRule>"#.repeat(80)
+    );
+    let sheet = conditional_sheet(&body);
+    assert!(sheet.partial);
+    assert_eq!(sheet.cells.len(), 1);
+    assert_eq!(sheet.cells[&(1, 1)].style.bg, None);
+    assert_eq!(sheet.matches("12345", || false), [(1, 1)]);
+}
+
 #[test]
 fn uncached_prices_use_numeric_text_and_raw_values_before_formatting() {
     let body = r#"<worksheet><sheetData>

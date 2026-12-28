@@ -134,6 +134,7 @@ impl Workspace {
         flag!(AdvancedSearch, true);
         flag!(FeatureGuide, true);
         flag!(BatchRename, file(FileCommand::BatchRename));
+        flag!(DissolveFolders, self.can_dissolve(id));
         flag!(CutItems, file(FileCommand::Cut));
         flag!(CopyItems, file(FileCommand::Copy));
         #[cfg(target_os = "macos")]
@@ -186,7 +187,6 @@ impl Workspace {
         #[cfg(windows)]
         if target.computer() {
             flag!(FileDetails, target.selected_drive.is_some());
-            flag!(AnalyzeSpace, target.selected_drive.is_some());
         }
         if target.analysis.is_some() {
             flag!(FocusSearch, true);
@@ -194,17 +194,8 @@ impl Workspace {
             flag!(FocusAddress, false);
         }
         flag!(FileDetails, ready);
-        flag!(
-            AnalyzeSpace,
-            ready
-                && (target.selection_count() == 0
-                    || target.selection.single_path().is_some_and(|p| target
-                        .visible()
-                        .is_some_and(|l| l
-                            .row_for(p)
-                            .and_then(|i| l.entry(i))
-                            .is_some_and(|e| e.kind == xfm_core::Kind::Directory && !e.symlink))))
-        );
+        flag!(FindDuplicates, ready && !target.virtual_location());
+        flag!(AnalyzeSpace, !self.privacy.active());
         flag!(
             FileChecksum,
             ready

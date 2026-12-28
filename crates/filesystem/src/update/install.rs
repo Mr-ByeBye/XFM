@@ -140,13 +140,21 @@ impl Installation {
     }
     pub fn relaunch(&self) -> io::Result<()> {
         if Command::new(&self.exe)
-            .args(std::env::args_os().skip(1))
+            .args(
+                std::env::args_os()
+                    .skip(1)
+                    .filter(|s| s != "--xfm-restart-wait"),
+            )
             .spawn()
             .is_err()
         {
             self.rollback()?;
             Command::new(&self.exe)
-                .args(std::env::args_os().skip(1))
+                .args(
+                    std::env::args_os()
+                        .skip(1)
+                        .filter(|s| s != "--xfm-restart-wait"),
+                )
                 .spawn()?;
         }
         Ok(())

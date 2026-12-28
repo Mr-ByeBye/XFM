@@ -43,10 +43,10 @@ impl Editor {
         if self.paths.is_empty() || self.editing.is_some() {
             return;
         }
-        let ok = self.owner.update(cx, |ws, cx| {
+        let ok = crate::tool_window::with_main(self.main, &self.owner, cx, |ws, w, cx| {
             ws.mark_paths(&self.paths, &[name.to_owned()], add, w, cx)
         });
-        if matches!(ok, Ok(true)) {
+        if matches!(ok, Some(true)) {
             self.error = None;
             if add && !self.field.read(cx).value().is_empty() {
                 self.reset(w, cx);
@@ -168,13 +168,18 @@ impl Editor {
                 })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.deleting {
-                        let _ = this.owner.update(cx, |ws, cx| {
-                            ws.revise_tags(
-                                Revision::Delete(&HashSet::from([name.to_lowercase()])),
-                                w,
-                                cx,
-                            )
-                        });
+                        let _ = crate::tool_window::with_main(
+                            this.main,
+                            &this.owner,
+                            cx,
+                            |ws, w, cx| {
+                                ws.revise_tags(
+                                    Revision::Delete(&HashSet::from([name.to_lowercase()])),
+                                    w,
+                                    cx,
+                                )
+                            },
+                        );
                         this.reset(w, cx);
                     } else {
                         this.deleting = true;
@@ -240,8 +245,13 @@ impl Editor {
                             .custom(tinted_action(p.accent, cx))
                             .label(tr("连续标记"))
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                w.close_dialog(cx);
-                                let _ = this.owner.update(cx, |ws, cx| ws.tag_brush(&brush, w, cx));
+                                w.remove_window();
+                                let _ = crate::tool_window::with_main(
+                                    this.main,
+                                    &this.owner,
+                                    cx,
+                                    |ws, w, cx| ws.tag_brush(&brush, w, cx),
+                                );
                             })),
                     )
                     .child(delete),
@@ -462,16 +472,21 @@ impl Editor {
                         .small()
                         .custom(tinted_action(p.error, cx))
                         .label(tr("移除全部标签"))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            let _ = this.owner.update(cx, |ws, cx| {
-                                ws.mark_paths(
-                                    &this.paths,
-                                    &counts.keys().cloned().collect::<Vec<_>>(),
-                                    false,
-                                    w,
-                                    cx,
-                                )
-                            });
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = crate::tool_window::with_main(
+                                this.main,
+                                &this.owner,
+                                cx,
+                                |ws, w, cx| {
+                                    ws.mark_paths(
+                                        &this.paths,
+                                        &counts.keys().cloned().collect::<Vec<_>>(),
+                                        false,
+                                        w,
+                                        cx,
+                                    )
+                                },
+                            );
                             cx.notify();
                         })),
                 )
@@ -594,12 +609,17 @@ impl Editor {
                     .hover(move |s| s.border_color(p.accent))
                     .child(sample(style, p))
                     .child(div().text_size(px(12.)).child(tr(title)))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        let _ = this.owner.update(cx, |ws, cx| {
-                            ws.desktop.quick_tools.set_display(style);
-                            ws.refresh_tag_display(w, cx);
-                            ws.remember(w);
-                        });
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = crate::tool_window::with_main(
+                            this.main,
+                            &this.owner,
+                            cx,
+                            |ws, w, cx| {
+                                ws.desktop.quick_tools.set_display(style);
+                                ws.refresh_tag_display(w, cx);
+                                ws.remember(w);
+                            },
+                        );
                         cx.notify();
                     })),
             );
@@ -693,7 +713,7 @@ impl Render for Editor {
                                 .small()
                                 .primary()
                                 .label(tr("完成"))
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                                .on_click(|_, w, _| w.remove_window()),
                         ),
                 )
             })

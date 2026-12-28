@@ -1,20 +1,42 @@
+use super::plan::{Plan, Scope, label};
 use super::*;
-use crate::context_menu::windows::layout::{builtin, order, title};
-use gpui_component::Selectable;
+use crate::icons::icon;
+use gpui_component::{
+    Selectable,
+    checkbox::Checkbox,
+    scroll::{Scrollbar, ScrollbarShow},
+};
 use xfm_core::tr;
+
+mod columns;
 
 #[derive(Default)]
 pub(super) struct Editor {
-    extensions: bool,
-    at: Option<usize>,
-    scroll: gpui::ScrollHandle,
+    pub(super) scope: Scope,
+    pub(super) kind: Scope,
+    pub(super) multi: bool,
+    pub(super) revision: u64,
+    pub(super) at: Option<usize>,
+    scroll: gpui::UniformListScrollHandle,
+    pub(super) source_scroll: gpui::UniformListScrollHandle,
+    pub(super) origin: plan::Origin,
+    limit: bool,
 }
-struct Drag(usize);
+
+#[derive(Clone)]
+struct Drag {
+    index: usize,
+    id: String,
+    revision: u64,
+}
+
 struct Preview(String, Palette);
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .bg(self.1.selected)
+            .border_1()
+            .border_color(self.1.accent)
             .rounded(theme::RADIUS)
             .px(theme::INSET)
             .py(theme::GAP)
@@ -22,353 +44,409 @@ impl Render for Preview {
             .child(self.0.clone())
     }
 }
+
 #[derive(Clone, Copy)]
 enum Edit {
     Move(usize, usize),
-    Divider,
+    Insert,
     Remove,
-    Pin,
-    Hide,
     Reset,
     Group,
     Ungroup,
+    Pin(usize),
+    #[cfg(windows)]
+    Inline(bool),
 }
 
 impl Settings {
+    fn menu_plan(&self, ws: &Workspace, cx: &Context<Self>) -> Plan {
+        let c = &self.catalog;
+        let scope = if c.editor.scope == Scope::All {
+            Scope::All
+        } else {
+            c.editor.kind
+        };
+        let mut plan = Plan::new(
+            &ws.menu_order,
+            &ws.hidden_native_menu_items,
+            &c.labels,
+            scope,
+            c.editor.multi,
+            "",
+        );
+        #[cfg(target_os = "macos")]
+        if !ws.macos_settings.native_menu || ws.active == PaneId::Results {
+            plan.visible.retain(|&i| {
+                let id = plan.ids[i].as_str();
+                !matches!(
+                    id,
+                    "mac-open-with"
+                        | "view"
+                        | "sort"
+                        | "terminal"
+                        | "mac-hidden"
+                        | "mac-scroll"
+                        | "mac-sidebar"
+                ) && !id.starts_with("ext:")
+            });
+        }
+        if scope != Scope::All {
+            let result = ws.active == PaneId::Results;
+            let mut separator = true;
+            plan.visible.retain(|&index| {
+                let id = plan.ids[index].as_str();
+                let show = match id {
+                    "reveal" => {
+                        !c.editor.multi && (result || ws.pane(ws.active).tab().search.recursive())
+                    }
+                    "transfer" => ws.dual || result,
+                    "terminal" => {
+                        if cfg!(windows) {
+                            ws.windows_shell_terminals
+                        } else {
+                            ws.macos_settings.show_terminal
+                        }
+                    }
+                    "collect" => !ws.desktop.view.hide_collection,
+                    "tags" => !ws.desktop.quick_tools.disable_tags,
+                    "paste" => !result,
+                    #[cfg(windows)]
+                    id if id.starts_with("source:") => !c.mixed_parents,
+                    "|" => !separator,
+                    _ => true,
+                };
+                if show {
+                    separator = id == "|";
+                }
+                show
+            });
+            if separator {
+                plan.visible.pop();
+            }
+        }
+        #[cfg(windows)]
+        plan.sample_submenus(&c.submenus);
+        plan.split_sources(c.editor.origin, &self.hidden_menu_input.read(cx).value());
+        plan
+    }
+
     fn edit_order(&mut self, op: Edit, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(ws) = self.owner.upgrade() else {
+        let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let mut list = order(&ws.read(cx).menu_order);
-        let current = self.catalog.editor.at.filter(|&i| i < list.len());
-        let at = match op {
-            Edit::Move(a, b) if a < list.len() && b < list.len() => {
-                let item = list.remove(a);
-                list.insert(b, item);
-                b
+        let mut plan = self.menu_plan(owner.read(cx), cx);
+        let current = self.catalog.editor.at.filter(|i| plan.can_move(*i));
+        let mut group = None;
+        let mut move_to = None;
+        let mut changed = String::new();
+        match op {
+            Edit::Move(a, b) if a != b && plan.can_move(a) && plan.visible.contains(&b) => {
+                let id = plan.ids.remove(a);
+                changed.clone_from(&id);
+                plan.ids.insert(b, id);
+                move_to = plan.visible.iter().position(|&i| i == b);
             }
-            Edit::Divider if list.len() < 128 => {
-                let i = current.map_or(list.len(), |i| i + 1);
-                list.insert(i, "|".into());
-                i
+            Edit::Pin(i) if plan.can_move(i) => {
+                let id = &plan.ids[i];
+                if layout::extension_name(id).is_none() && !id.starts_with("source:") {
+                    return;
+                }
+                if plan.implicit(i) {
+                    changed.clone_from(id);
+                } else {
+                    plan.ids.remove(i);
+                }
+            }
+            #[cfg(windows)]
+            Edit::Inline(inline) => {
+                if !plan.set_inline(inline) {
+                    return;
+                }
+            }
+            Edit::Insert => {
+                let at = current.map_or(0, |i| i + 1);
+                plan.ids.insert(at, "|".into());
+                move_to = current
+                    .and_then(|i| plan.visible.iter().position(|&j| j == i))
+                    .map(|v| v + 1)
+                    .or(Some(0));
             }
             Edit::Remove
                 if let Some(i) = current
-                    && (list[i] == "|" || list[i].starts_with("ext:")) =>
+                    && plan.ids[i] == "|" =>
             {
-                list.remove(i);
-                i.min(list.len() - 1)
-            }
-            Edit::Hide
-                if let Some(i) = current
-                    && list[i] != "|" =>
-            {
-                let label = title(&list[i]);
-                let hidden = ws
-                    .read(cx)
-                    .hidden_native_menu_items
-                    .iter()
-                    .find(|s| key(s) == key(&label) || key(s) == key(&format!("XFM - {label}")))
-                    .cloned();
-                self.transfer(hidden.is_some(), hidden.unwrap_or(label), w, cx);
-                return;
-            }
-            Edit::Pin
-                if let Some((false, label)) = &self.catalog.selected
-                    && list.len() < 128 =>
-            {
-                let i = list
-                    .iter()
-                    .position(|id| id == "more")
-                    .unwrap_or(list.len());
-                list.insert(i, format!("ext:{label}"));
-                self.catalog.editor.extensions = false;
-                self.catalog.selected = None;
-                i
+                plan.ids.remove(i);
             }
             Edit::Group | Edit::Ungroup
                 if let Some(i) = current
-                    && list[i].starts_with("ext:") =>
+                    && plan.ids[i].starts_with("ext:") =>
             {
-                let group = if matches!(op, Edit::Group) {
-                    let value = self.menu_group_input.read(cx).value();
-                    let Some(name) = crate::context_menu::windows::layout::group_name(&value)
-                    else {
+                let value = self.menu_group_input.read(cx).value();
+                let name = if matches!(op, Edit::Group) {
+                    let Some(name) = layout::group_name(&value) else {
                         return;
                     };
                     name.to_owned()
                 } else {
                     String::new()
                 };
-                self.apply(Change::MenuGroup(list[i].clone(), group), w, cx);
-                return;
+                changed.clone_from(&plan.ids[i]);
+                group = Some((changed.clone(), name));
+                move_to = plan.visible.iter().position(|&j| j == i);
             }
-            Edit::Reset => {
-                list.clear();
-                0
-            }
+            Edit::Reset => plan.ids.clear(),
             _ => return,
+        }
+        let reveal = layout::extension_name(&changed).is_some()
+            && plan.implicit.contains(&changed)
+            && plan.hidden(&changed);
+        let Some(order) = plan.save(&changed) else {
+            self.catalog.editor.limit = true;
+            cx.notify();
+            return;
         };
-        self.catalog.editor.at = Some(at);
-        self.catalog.editor.scroll.scroll_to_item(at);
-        self.apply(Change::MenuOrder(list), w, cx)
+        self.catalog.editor.limit = false;
+        self.catalog.editor.revision = self.catalog.editor.revision.wrapping_add(1);
+        self.apply(Change::MenuOrder(order), w, cx);
+        if let Some((id, name)) = group {
+            self.apply(Change::MenuGroup(id, name), w, cx);
+        }
+        if reveal {
+            self.transfer(true, label(&changed), w, cx);
+        }
+        let new = self.menu_plan(owner.read(cx), cx);
+        if !changed.is_empty() && changed != "|" {
+            move_to = new.visible.iter().position(|&i| new.ids[i] == changed);
+        }
+        self.catalog.editor.at = move_to.and_then(|i| new.visible.get(i).copied());
+        if let Some(i) = move_to {
+            self.catalog
+                .editor
+                .scroll
+                .scroll_to_item(i, gpui::ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, id: &str, visible: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let plan = self.menu_plan(owner.read(cx), cx);
+        if id == "|" || plan.hidden(id) != visible || !plan.ids.iter().any(|s| s == id) {
+            return;
+        }
+        self.transfer(visible, label(id), w, cx);
+        self.catalog.editor.revision = self.catalog.editor.revision.wrapping_add(1);
+        self.catalog.editor.at = None;
+        cx.notify();
     }
 
     pub(super) fn edit_layout(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let Some(ws) = self.owner.upgrade() else {
+        let Some(owner) = self.owner.upgrade() else {
             return div();
         };
-        let main = ws.read(cx);
-        let list = order(&main.menu_order);
-        let hidden = |id: &str| {
-            main.hidden_native_menu_items.iter().any(|s| {
-                key(s) == key(&title(id)) || key(s) == key(&format!("XFM - {}", title(id)))
-            })
-        };
+        let ws = owner.read(cx);
+        let plan = self.menu_plan(ws, cx);
         let editor = &self.catalog.editor;
-        let at = editor.at.filter(|&i| i < list.len());
-        let ext = editor.extensions;
-        let header = div()
+        let at = editor
+            .at
+            .and_then(|idx| plan.visible.iter().position(|&j| idx == j));
+        let selected = editor
+            .at
+            .filter(|i| plan.can_move(*i))
+            .map(|i| &plan.ids[i]);
+        let native = selected.is_some_and(|id| id.starts_with("ext:"));
+        let grouped = selected.is_some_and(|id| ws.menu_groups.contains_key(id));
+        let divider = selected.is_some_and(|id| id == "|");
+        let search = self.hidden_menu_input.read(cx).value();
+        let title = if cfg!(windows) && ws.windows_native_menu {
+            tr("已启用原生菜单, 关闭下方开关后使用此布局").to_owned()
+        } else if editor.limit {
+            tr("菜单项过多或名称过长, 本次排序未保存").to_owned()
+        } else if self.catalog.loading {
+            tr(if cfg!(windows) {
+                "正在读取 Windows 菜单..."
+            } else {
+                "正在读取..."
+            })
+            .to_owned()
+        } else if self.catalog.failed {
+            tr("读取扩展失败, 请重新读取").to_owned()
+        } else {
+            format!("{}  /  {}", editor.kind.label(), self.catalog.sample)
+        };
+        let tabs = div()
             .flex()
             .items_center()
-            .gap(theme::GAP)
-            .px(theme::INSET)
-            .pt(theme::INSET)
-            .children(
-                [tr("主菜单布局"), tr("扩展与隐藏")]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, name)| {
-                        Button::new(("menu-page", i))
-                            .small()
-                            .outline()
-                            .label(name)
-                            .selected(ext == (i == 1))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.catalog.editor.extensions = i == 1;
-                                cx.notify()
-                            }))
-                    }),
+            .flex_wrap()
+            .gap(px(4.))
+            .children(Scope::VALUES.into_iter().enumerate().map(|(i, scope)| {
+                Button::new(("menu-scope", i))
+                    .small()
+                    .ghost()
+                    .selected(scope == editor.scope)
+                    .disabled(self.catalog.loading)
+                    .label(scope.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.catalog.loading || this.catalog.editor.scope == scope {
+                            return;
+                        }
+                        this.catalog.editor.scope = scope;
+                        this.load_catalog(cx)
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(
+                Button::new("menu-reload")
+                    .small()
+                    .ghost()
+                    .child(icon("refresh"))
+                    .tooltip(tr("重新读取"))
+                    .disabled(self.catalog.loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx))),
             )
-            .child(div().flex_1());
-        let root = div().flex().flex_col();
-        if ext {
-            let enabled = self.catalog.selected.as_ref().is_some_and(|(side, s)| {
-                !*side
-                    && !s.starts_with("XFM - ")
-                    && !builtin(s)
-                    && ![tr("在此处打开 CMD"), tr("在此处打开 PowerShell")].contains(&s.as_str())
-                    && !list.iter().any(|id| key(&title(id)) == key(s))
-            }) && list.len() < 128;
-            return root
-                .child(
-                    header.child(
-                        Button::new("pin-ext")
-                            .small()
-                            .outline()
-                            .label(tr("固定到主菜单"))
-                            .disabled(!enabled)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.edit_order(Edit::Pin, w, cx)),
-                            ),
-                    ),
-                )
-                .child(self.visibility(p, cx));
-        }
-        let i = at.unwrap_or_default();
-        let divider = list[i] == "|";
-        let pinned = at.is_some() && list[i].starts_with("ext:");
-        let group = main.menu_groups.get(&list[i]);
-        let can_group = crate::context_menu::windows::layout::group_name(
-            &self.menu_group_input.read(cx).value(),
-        )
-        .is_some();
-        let controls = [
+            .child(
+                Button::new("menu-reset")
+                    .small()
+                    .ghost()
+                    .label(tr("恢复默认顺序"))
+                    .disabled(ws.menu_order.is_empty())
+                    .on_click(cx.listener(|this, _, w, cx| this.edit_order(Edit::Reset, w, cx))),
+            );
+        let mut footer = div().flex().items_center().gap(theme::GAP).flex_wrap();
+        for (k, dir, name, disabled) in [
+            (0usize, "up", "上移", at.is_none_or(|i| i == 0)),
             (
-                tr("上移"),
-                Edit::Move(i, i.saturating_sub(1)),
-                at.is_some() && i > 0,
+                1,
+                "down",
+                "下移",
+                at.is_none_or(|i| i + 1 >= plan.visible.len()),
             ),
-            (
-                tr("下移"),
-                Edit::Move(i, i + 1),
-                at.is_some() && i + 1 < list.len(),
-            ),
-            (
-                if hidden(&list[i]) {
-                    tr("显示")
-                } else {
-                    tr("隐藏")
-                },
-                Edit::Hide,
-                at.is_some() && !divider,
-            ),
-            (tr("插入分隔线"), Edit::Divider, list.len() < 128),
-            (
-                if divider {
-                    tr("移除分隔线")
-                } else {
-                    tr("取消固定")
-                },
-                Edit::Remove,
-                at.is_some() && (divider || list[i].starts_with("ext:")),
-            ),
-        ];
-        root.child(
-            header.child(
-                Button::new("menu-default")
+        ] {
+            let op = at.and_then(|i| {
+                plan.visible
+                    .get(if k == 0 { i.checked_sub(1)? } else { i + 1 })
+                    .map(|&j| Edit::Move(plan.visible[i], j))
+            });
+            footer = footer.child(
+                Button::new(("menu-shift", k))
                     .small()
                     .outline()
-                    .label(tr("恢复默认顺序"))
-                    .disabled(main.menu_order.is_empty())
-                    .on_click(cx.listener(|this, _, w, cx| this.edit_order(Edit::Reset, w, cx))),
-            ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .p(theme::INSET)
-                .gap(theme::GAP)
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .whitespace_normal()
-                        .child(tr("拖动调整顺序, 同名分组合并到首个成员的位置")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::GAP)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.menu_group_input).small()),
-                        )
-                        .child(
-                            Button::new("menu-group")
+                    .child(icon(dir))
+                    .tooltip(tr(name))
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(op) = op {
+                            this.edit_order(op, w, cx)
+                        }
+                    })),
+            );
+        }
+        footer = footer
+            .child(
+                Button::new("menu-divider")
+                    .small()
+                    .outline()
+                    .label(tr(if divider {
+                        "移除分隔线"
+                    } else {
+                        "插入分隔线"
+                    }))
+                    .disabled(selected.is_some() && at.is_none())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.edit_order(if divider { Edit::Remove } else { Edit::Insert }, w, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(90.))
+                    .child(Input::new(&self.menu_group_input).small()),
+            )
+            .child(
+                Button::new("menu-group")
+                    .small()
+                    .outline()
+                    .label(tr("加入分组"))
+                    .disabled(
+                        !native
+                            || layout::group_name(&self.menu_group_input.read(cx).value())
+                                .is_none(),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.edit_order(Edit::Group, w, cx))),
+            )
+            .child(
+                Button::new("menu-ungroup")
+                    .small()
+                    .outline()
+                    .label(tr("移出分组"))
+                    .disabled(!native || !grouped)
+                    .on_click(cx.listener(|this, _, w, cx| this.edit_order(Edit::Ungroup, w, cx))),
+            );
+        let rows = self.menu_columns(plan, p, cx);
+        div()
+            .flex()
+            .flex_col()
+            .px(theme::INSET)
+            .py(px(9.))
+            .gap(px(8.))
+            .child(tabs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::GAP)
+                    .child(
+                        div()
+                            .w(px(206.))
+                            .child(Input::new(&self.hidden_menu_input).small()),
+                    )
+                    .when(!search.trim().is_empty(), |d| {
+                        d.child(
+                            Button::new("manual-hide")
                                 .small()
                                 .outline()
-                                .label(tr("加入分组"))
-                                .disabled(!pinned || !can_group)
+                                .label(tr("按名称隐藏"))
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.edit_order(Edit::Group, w, cx)
+                                    let name =
+                                        this.hidden_menu_input.read(cx).value().trim().to_owned();
+                                    if !name.is_empty() {
+                                        this.transfer(false, name, w, cx)
+                                    }
+                                    this.hidden_menu_input
+                                        .update(cx, |s, cx| s.set_value("", w, cx));
                                 })),
                         )
-                        .child(
-                            Button::new("menu-ungroup")
-                                .small()
-                                .outline()
-                                .label(tr("移出分组"))
-                                .disabled(!pinned || group.is_none())
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.edit_order(Edit::Ungroup, w, cx)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(theme::INSET)
-                        .child(
-                            div()
-                                .id("menu-order")
-                                .flex_1()
-                                .h(px(276.))
-                                .overflow_y_scroll()
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                                .track_scroll(&editor.scroll)
-                                .bg(p.canvas)
-                                .rounded(theme::RADIUS)
-                                .border_1()
-                                .border_color(p.border)
-                                .children(list.iter().enumerate().map(|(j, id)| {
-                                    let label = title(id);
-                                    let ghost = label.clone();
-                                    let off = hidden(id);
-                                    div()
-                                        .id(("menu-order-line", j))
-                                        .flex()
-                                        .items_center()
-                                        .h(theme::ROW)
-                                        .gap(px(9.))
-                                        .px(px(9.))
-                                        .cursor_pointer()
-                                        .when(at == Some(j), |d| {
-                                            d.bg(p.selected).text_color(p.accent)
-                                        })
-                                        .when(at != Some(j), |d| d.hover(|s| s.bg(p.hover)))
-                                        .child(
-                                            crate::icons::icon("list")
-                                                .monochrome(true)
-                                                .size(px(13.))
-                                                .text_color(p.muted),
-                                        )
-                                        .when(id == "|", |d| {
-                                            d.child(div().flex_1().h(px(1.)).bg(p.border))
-                                        })
-                                        .when(id != "|", |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .when(off, |d| d.text_color(p.muted))
-                                                    .child(label),
-                                            )
-                                        })
-                                        .when_some(main.menu_groups.get(id), |d, name| {
-                                            d.child(
-                                                div()
-                                                    .max_w(px(144.))
-                                                    .truncate()
-                                                    .text_color(p.accent)
-                                                    .child(name.clone()),
-                                            )
-                                        })
-                                        .when(off || id.starts_with("ext:"), |d| {
-                                            d.child(div().text_color(p.muted).child(if off {
-                                                tr("已隐藏")
-                                            } else {
-                                                tr("已固定")
-                                            }))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.catalog.editor.at = Some(j);
-                                            cx.notify()
-                                        }))
-                                        .on_drag(Drag(j), move |_, _, _, cx| {
-                                            cx.new(|_| Preview(ghost.clone(), p))
-                                        })
-                                        .drag_over::<Drag>(move |s, _, _, _| {
-                                            s.border_t_2().border_color(p.accent)
-                                        })
-                                        .on_drop(cx.listener(move |this, from: &Drag, w, cx| {
-                                            this.edit_order(Edit::Move(from.0, j), w, cx)
-                                        }))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(theme::GAP)
-                                .w(px(112.))
-                                .children(controls.into_iter().enumerate().map(
-                                    |(k, (label, op, on))| {
-                                        Button::new(("menu-edit", k))
-                                            .small()
-                                            .outline()
-                                            .label(label)
-                                            .disabled(!on)
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.edit_order(op, w, cx)
-                                            }))
-                                    },
-                                )),
-                        ),
-                ),
-        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(
+                                if self.catalog.failed
+                                    || editor.limit
+                                    || cfg!(windows) && ws.windows_native_menu
+                                {
+                                    p.error
+                                } else {
+                                    p.muted
+                                },
+                            )
+                            .child(title),
+                    ),
+            )
+            .child(rows)
+            .child(footer)
+            .child(
+                div()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(p.muted)
+                    .whitespace_normal()
+                    .child(tr(
+                        "拖动程序或命令到右侧, 勾选显示. 各场景共用布局, 更改自动保存",
+                    )),
+            )
     }
 }

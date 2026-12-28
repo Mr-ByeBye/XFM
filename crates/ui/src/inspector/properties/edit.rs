@@ -227,18 +227,20 @@ impl Properties {
         .detach();
     }
 
-    fn refresh_parents(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.owner.update(cx, |ws, cx| {
-            for id in [PaneId::Left, PaneId::Right] {
-                let tab = ws.pane(id).tab();
-                if !tab.virtual_location()
-                    && !tab.search.active()
-                    && tab.navigation.pending().is_none()
-                    && self.paths.iter().any(|p| p.parent() == Some(tab.path()))
-                {
-                    ws.request_directory(id, xfm_core::Intent::Refresh, w, cx);
+    fn refresh_parents(&self, _child: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.main.update(cx, |_, w, cx| {
+            let _ = self.owner.update(cx, |ws, cx| {
+                for id in [PaneId::Left, PaneId::Right] {
+                    let tab = ws.pane(id).tab();
+                    if !tab.virtual_location()
+                        && !tab.search.active()
+                        && tab.navigation.pending().is_none()
+                        && self.paths.iter().any(|p| p.parent() == Some(tab.path()))
+                    {
+                        ws.request_directory(id, xfm_core::Intent::Refresh, w, cx);
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -703,43 +705,56 @@ impl Properties {
         let folder = self.info.as_ref().is_some_and(|s| s.folder);
         #[cfg(target_os = "macos")]
         let folder = folder && !self.editor.selected.as_ref().is_some_and(|s| s.package());
-        let _ = self.owner.update(cx, |ws, cx| {
-            let pane = ws.file_target();
-            match action {
-                Quick::Rename if can_rename(ws, &path) => {
-                    let Some(list) = &ws.pane(pane).tab().listing else {
-                        return;
-                    };
-                    let Some(entry) = list.row_for(&path).and_then(|row| list.entry(row)).cloned()
-                    else {
-                        return;
-                    };
-                    w.close_dialog(cx);
-                    ws.file_command(pane, FileCommand::Rename, Some(entry), w, cx);
-                }
-                Quick::Reveal => {
-                    let hidden = self.info.as_ref().is_some_and(|info| info.hidden);
-                    w.close_dialog(cx);
-                    reveal_in_tab(ws, path, hidden, w, cx);
-                }
-                Quick::Open => {
-                    w.close_dialog(cx);
-                    if folder {
-                        ws.new_tab_at(ws.active, path, w, cx);
-                    } else {
-                        ws.open_entry(pane, path, w, cx);
-                    }
-                }
-                Quick::Favorite(add) => {
-                    if add {
-                        ws.add_favorite(path, w, cx);
-                    } else if ws.favorites.remove(&path) {
-                        ws.remember(w);
-                        cx.notify();
-                    }
-                }
-                _ => {}
+        let child = w;
+        let _ = self.main.update(cx, |_, w, cx| {
+            if w.has_active_dialog(cx) {
+                return;
             }
+            let _ = self.owner.update(cx, |ws, cx| {
+                if ws.privacy.active() {
+                    return;
+                }
+                let pane = ws.file_target();
+                match action {
+                    Quick::Rename if can_rename(ws, &path) => {
+                        let Some(list) = &ws.pane(pane).tab().listing else {
+                            return;
+                        };
+                        let Some(entry) =
+                            list.row_for(&path).and_then(|row| list.entry(row)).cloned()
+                        else {
+                            return;
+                        };
+                        child.remove_window();
+                        w.activate_window();
+                        ws.file_command(pane, FileCommand::Rename, Some(entry), w, cx);
+                    }
+                    Quick::Reveal => {
+                        let hidden = self.info.as_ref().is_some_and(|info| info.hidden);
+                        child.remove_window();
+                        w.activate_window();
+                        reveal_in_tab(ws, path, hidden, w, cx);
+                    }
+                    Quick::Open => {
+                        child.remove_window();
+                        w.activate_window();
+                        if folder {
+                            ws.new_tab_at(ws.active, path, w, cx);
+                        } else {
+                            ws.open_entry(pane, path, w, cx);
+                        }
+                    }
+                    Quick::Favorite(add) => {
+                        if add {
+                            ws.add_favorite(path, w, cx);
+                        } else if ws.favorites.remove(&path) {
+                            ws.remember(w);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            });
         });
         cx.notify();
     }

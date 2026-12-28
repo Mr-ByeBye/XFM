@@ -19,7 +19,7 @@ fn hidden(node: Node<'_, '_>) -> bool {
         }),
         "tr" => child(node, "trPr").is_some_and(|props| child(props, "del").is_some()),
         "tc" => child(node, "tcPr").is_some_and(|props| child(props, "cellDel").is_some()),
-        "sp" | "grpSp" | "pic" | "graphicFrame" => node
+        "sp" | "grpSp" | "pic" | "graphicFrame" | "cxnSp" => node
             .children()
             .filter(|n| n.tag_name().name().starts_with("nv"))
             .filter_map(|n| child(n, "cNvPr"))
@@ -45,13 +45,18 @@ fn heading(name: &str) -> Option<u8> {
         .ok()
         .filter(|i| (1..=9).contains(i))
 }
-fn images(pkg: &mut Office<'_>, path: &str, root: Node<'_, '_>, out: &mut Preview) {
+fn images(
+    pkg: &mut Office<'_>,
+    rels: Option<&super::Relations>,
+    root: Node<'_, '_>,
+    out: &mut Preview,
+) {
     out.pictures.clear();
-    let Some(rels) = pkg.relationships(path) else {
+    let Some(rels) = rels else {
         return;
     };
     for node in root.descendants().filter(|n| n.tag_name().name() == "blip") {
-        if out.book.pictures.len() >= 64 || pkg.check().is_none() {
+        if pkg.check().is_none() {
             out.partial = true;
             break;
         }
@@ -70,14 +75,32 @@ fn images(pkg: &mut Office<'_>, path: &str, root: Node<'_, '_>, out: &mut Previe
         let Some(&i) = pkg.index.get(name.as_str()) else {
             continue;
         };
-        let Some(data) = super::binary(pkg.zip, i, super::PART_LIMIT, pkg.cancelled) else {
+        if let Some(existing) = out.media.get(&i) {
+            if let Some(index) = existing {
+                out.pictures.insert(id.to_owned(), *index);
+            }
+            continue;
+        }
+        if out.media.len() >= 128 || out.book.pictures.len() >= 64 {
+            out.partial = true;
+            continue;
+        }
+        out.media.insert(i, None);
+        let limit = (16 * 1024 * 1024usize)
+            .saturating_sub(out.media_bytes)
+            .min(super::PART_LIMIT);
+        let Some((_, size)) = pkg.zip.info(i) else {
+            continue;
+        };
+        if size > limit as u64 {
+            out.partial = true;
+            continue;
+        }
+        out.media_bytes += size as usize;
+        let Some(data) = pkg.zip.bytes(i, limit, pkg.cancelled) else {
             out.partial = true;
             continue;
         };
-        if out.book.pictures.iter().map(Vec::len).sum::<usize>() + data.len() > 16 * 1024 * 1024 {
-            out.partial = true;
-            break;
-        }
         let Ok(fmt @ (image::ImageFormat::Png | image::ImageFormat::Jpeg)) =
             image::guess_format(&data)
         else {
@@ -93,6 +116,7 @@ fn images(pkg: &mut Office<'_>, path: &str, root: Node<'_, '_>, out: &mut Previe
             continue;
         }
         out.pictures.insert(id.to_owned(), out.book.pictures.len());
+        out.media.insert(i, Some(out.book.pictures.len()));
         out.book.pictures.push(data);
     }
 }
@@ -114,14 +138,48 @@ fn paragraphs(
     }
     let name = node.tag_name().name();
     match name {
+        // 路径点, 预设形状和样式定义不含正文, 不在生成查找文本时重复遍历
+        "custGeom" | "prstGeom" | "lstStyle" | "style" | "xfrm" | "gradFill" | "solidFill"
+        | "effectLst" => return,
         "blip" => {
             if let Some(&index) = attr(node, "embed").and_then(|id| out.pictures.get(id)) {
+                if out.word.is_some()
+                    && let Some(parent) = node
+                        .ancestors()
+                        .take(12)
+                        .find(|p| matches!(p.tag_name().name(), "anchor" | "inline"))
+                    && let Some(ext) = child(parent, "extent")
+                    && let (Some(w), Some(h)) = (
+                        attr(ext, "cx").and_then(|n| n.parse::<u32>().ok()),
+                        attr(ext, "cy").and_then(|n| n.parse::<u32>().ok()),
+                    )
+                    && w > 0
+                    && h > 0
+                {
+                    out.book
+                        .figure_sizes
+                        .push((out.body.len(), [w as f32 / 9525., h as f32 / 9525.]));
+                }
                 out.book.figures.push((out.body.len(), index));
                 out.push("\u{fffc}");
             }
             return;
         }
-        "tc" => out.book.cells.push(out.body.len()),
+        "tc" => {
+            out.book.cells.push(out.body.len());
+            if let Some(props) = child(node, "tcPr") {
+                let width = child(props, "tcW")
+                    .filter(|n| matches!(attr(*n, "type"), None | Some("dxa" | "pct")))
+                    .and_then(|n| attr(n, "w")?.parse::<u32>().ok())
+                    .unwrap_or_default()
+                    .min(100000) as f32;
+                let fill = child(props, "shd")
+                    .and_then(|n| attr(n, "fill"))
+                    .filter(|s| s.len() == 6)
+                    .and_then(|s| u32::from_str_radix(s, 16).ok());
+                out.book.cell_styles.push((out.body.len(), width, fill));
+            }
+        }
         "p" if !in_para => {
             if let Some(styles) = &out.word {
                 let format = styles.paragraph(child(node, "pPr"));
@@ -153,7 +211,17 @@ fn paragraphs(
                 }
             }
         }
-        "lastRenderedPageBreak" if out.word.is_some() => out.book.breaks.push(out.body.len()),
+        "lastRenderedPageBreak" if out.word.is_some() => {
+            // Word 常在硬分页后的下一段首部同时保留上次排版标记
+            if out
+                .book
+                .breaks
+                .last()
+                .is_none_or(|&i| out.body.get(i..).is_some_and(|s| !s.trim().is_empty()))
+            {
+                out.book.breaks.push(out.body.len());
+            }
+        }
         "br" if attr(node, "type") == Some("page") => {
             out.push("\n");
             out.book.breaks.push(out.body.len())
@@ -185,7 +253,14 @@ fn paragraphs(
             return;
         }
         "br" | "cr" if in_para => out.push("\n"),
-        "tab" | "ptab" if in_para => out.push("    "),
+        "tab" | "ptab" if in_para => {
+            let stops = out
+                .book
+                .paragraphs
+                .last()
+                .is_some_and(|(_, s)| s.tabs.is_some());
+            out.push(if stops { "\t" } else { "    " })
+        }
         "noBreakHyphen" if in_para => out.push("\u{2011}"),
         _ => (),
     }
@@ -272,7 +347,8 @@ fn word_margin(
             out.partial = true;
             continue;
         }
-        images(pkg, file, root, out);
+        let links = pkg.relationships(file);
+        images(pkg, links.as_ref(), root, out);
         paragraphs(root, 0, false, out, None, pkg.cancelled);
     }
 }
@@ -280,7 +356,8 @@ pub(super) fn word(pkg: &mut Office<'_>, path: &str, out: &mut Preview) -> Optio
     let body = pkg.read(path)?;
     let doc = xml(&body)?;
     out.word = Some(WordStyles::default());
-    if let Some(rels) = pkg.relationships(path)
+    let rels = pkg.relationships(path);
+    if let Some(rels) = &rels
         && let Some(styles) = rels.unique("styles").and_then(|s| pkg.read(s))
         && let Some(def) = xml(&styles)
     {
@@ -304,11 +381,10 @@ pub(super) fn word(pkg: &mut Office<'_>, path: &str, out: &mut Preview) -> Optio
         _ => return None,
     };
     // 只解析正文实际引用的页眉页脚, 多个节复用同一部件时只展示一次
-    let rels = pkg.relationships(path);
     if let Some(rel) = &rels {
         word_margin(pkg, rel, body, "header", out);
     }
-    images(pkg, path, body, out);
+    images(pkg, rels.as_ref(), body, out);
     out.book.paper = child(body, "sectPr").and_then(layout::paper);
     paragraphs(body, 0, false, out, None, pkg.cancelled);
     if let Some(rel) = &rels {
@@ -367,21 +443,19 @@ pub(super) fn slides(pkg: &mut Office<'_>, main: Option<&str>, out: &mut Preview
             out.partial = true;
             continue;
         }
-        images(pkg, &path, root, out);
         let rels = pkg.relationships(&path);
         let template = rels
             .as_ref()
             .and_then(|r| r.unique("slideLayout"))
             .and_then(|key| {
                 if layouts.len() < 128 && !layouts.contains_key(key) {
-                    let geometry = pkg
-                        .read(key)
-                        .and_then(|text| layout::Template::parse(&text, size))
+                    let geometry = layout::Template::load(pkg, key, size, out, &mut budget)
                         .unwrap_or_default();
                     layouts.insert(key.to_owned(), geometry);
                 }
                 layouts.get(key)
             });
+        images(pkg, rels.as_ref(), root, out);
         if let Some(page) = layout::slide(root, size, &out.pictures, &mut budget, template) {
             out.book.layouts.push((out.body.len(), page));
         }
@@ -419,7 +493,13 @@ pub(super) fn slides(pkg: &mut Office<'_>, main: Option<&str>, out: &mut Preview
                 {
                     continue;
                 }
-                if let Some(body) = child(sp, "txBody") {
+                if let Some(body) = child(sp, "txBody")
+                    && body.descendants().any(|n| {
+                        n.has_tag_name("t")
+                            && n.text().is_some_and(|s| !s.trim().is_empty())
+                            && !n.ancestors().any(hidden)
+                    })
+                {
                     if first {
                         out.book.notes.push(out.body.len()..out.body.len());
                         out.push(xfm_core::tr("[演讲者备注]"));

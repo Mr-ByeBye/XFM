@@ -9,7 +9,7 @@ pub(super) struct Arithmetic {
     missing: Vec<(Pos, usize)>,
 }
 
-fn number(text: &str) -> Option<f64> {
+pub(super) fn number(text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() || text.len() > 64 || !text.is_ascii() {
         return None;

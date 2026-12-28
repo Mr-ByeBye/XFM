@@ -76,6 +76,23 @@ impl Store {
             }
             let image = album.images.get(index).and_then(|entry| {
                 let ext = entry.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+                if !album.remote && crate::font::supports(&entry.path) {
+                    return album.read_child(
+                        store.platform.as_ref(),
+                        index,
+                        crate::font::LIMIT as u64,
+                        cancelled,
+                        |file, stamp| {
+                            let bytes = crate::font::read_open(file, stamp.bytes, cancelled)?;
+                            let pixels = crate::font::thumbnail(&bytes, edge, cancelled)?;
+                            Some(Tile {
+                                source: pixels.dimensions(),
+                                pixels,
+                                quality: Quality::Final,
+                            })
+                        },
+                    );
+                }
                 let max = album::limit(&ext, album.remote, limit);
                 album.read_child(
                     store.platform.as_ref(),
@@ -193,7 +210,8 @@ impl Store {
             return self.folder(path, *pixels, *modified);
         }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        if !(crate::embedded::supports(&ext)
+        if !(xfm_core::office_family(&ext).is_some()
+            || crate::embedded::supports(&ext)
             || crate::media::is_video(&ext)
             || matches!(
                 ext.as_str(),

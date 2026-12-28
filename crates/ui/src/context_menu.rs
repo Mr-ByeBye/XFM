@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod builtin;
+pub(crate) mod layout;
 pub(crate) use builtin::file_menu;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
@@ -438,11 +439,12 @@ impl Workspace {
         let platform = self.browser.platform.clone();
         let (tx, rx) = async_channel::bounded(1);
         let generation = self.menus.generation;
-        let custom = interaction.bridge.is_some();
-        let priority = interaction
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.priority.is_some());
+        let route = interaction.bridge.as_ref().map(|bridge| {
+            bridge
+                .priority
+                .and_then(windows::handler_slot)
+                .unwrap_or_default()
+        });
         let flag = interaction.cancel.clone();
         // 监督线程只负责本次弹窗. 不能在 GPUI 窗口线程或占用共享文件执行器等待用户选菜单.
         if std::thread::Builder::new()
@@ -467,7 +469,7 @@ impl Workspace {
             let _ = view.update_in(cx, |this, window, cx| {
                 let cancelled = flag.load(std::sync::atomic::Ordering::Acquire)
                     || generation != this.menus.generation;
-                if !custom
+                if route.is_none()
                     && this
                         .menus
                         .native
@@ -479,17 +481,9 @@ impl Workspace {
                 if this.privacy.active() {
                     return;
                 }
-                if priority
-                    && !cancelled
-                    && let Some(p) = this.menus.open.as_mut()
-                {
-                    p.finish_priority();
-                    cx.notify();
-                    return;
-                }
                 let Ok((result, working_directory, paths)) = reply else {
                     if !cancelled {
-                        this.menu_error(custom, std::io::ErrorKind::BrokenPipe, cx);
+                        this.menu_error(route, std::io::ErrorKind::BrokenPipe, cx);
                     }
                     return;
                 };
@@ -519,7 +513,7 @@ impl Workspace {
                         Ok(ShellMenuAction::OpenDirectory) => {
                             this.navigate(pane, paths[0].clone(), window, cx)
                         }
-                        Err(error) => this.menu_error(false, error.kind(), cx),
+                        Err(error) => this.menu_error(route, error.kind(), cx),
                         _ => {}
                     }
                     return;
@@ -627,7 +621,7 @@ impl Workspace {
                             .map_or(working_directory, |entry| entry.path);
                         this.open_terminal(target, kind, window, cx);
                     }
-                    Err(error) => this.menu_error(custom, error.kind(), cx),
+                    Err(error) => this.menu_error(route, error.kind(), cx),
                     _ => {}
                 }
             });

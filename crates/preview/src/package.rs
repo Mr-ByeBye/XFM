@@ -17,7 +17,7 @@ pub fn listing(ext: &str) -> bool {
     matches!(ext, "zip" | "jar" | "apk" | "epub" | "cbz")
 }
 pub fn supports(ext: &str) -> bool {
-    listing(ext) || matches!(ext, "docx" | "pptx" | "xlsx")
+    listing(ext) || xfm_core::office_family(ext).is_some()
 }
 
 fn xml(body: &str) -> Option<Xml<'_>> {
@@ -84,6 +84,8 @@ fn binary(
 struct Preview {
     book: crate::document::Book,
     pictures: HashMap<String, usize>,
+    media: HashMap<usize, Option<usize>>,
+    media_bytes: usize,
     styles: HashMap<String, u8>,
     word: Option<prose::WordStyles>,
     body: String,
@@ -193,6 +195,7 @@ impl Relations {
                     | "theme"
                     | "slide"
                     | "slideLayout"
+                    | "slideMaster"
                     | "header"
                     | "footer"
                     | "notesSlide"
@@ -233,8 +236,40 @@ impl Relations {
     }
 }
 
+trait Parts {
+    fn count(&self) -> usize;
+    fn info(&self, i: usize) -> Option<(&str, u64)>;
+    fn bytes(&self, i: usize, limit: usize, cancel: &dyn Fn() -> bool) -> Option<Vec<u8>>;
+}
+impl Parts for ZipFileReader {
+    fn count(&self) -> usize {
+        self.file().entries().len()
+    }
+    fn info(&self, i: usize) -> Option<(&str, u64)> {
+        let e = self.file().entries().get(i)?;
+        Some((e.filename().as_str().ok()?, e.uncompressed_size()))
+    }
+    fn bytes(&self, i: usize, limit: usize, cancel: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+        binary(self, i, limit, cancel)
+    }
+}
+impl Parts for xfm_filesystem::preview::OfficeParts<'_> {
+    fn count(&self) -> usize {
+        self.count()
+    }
+    fn info(&self, i: usize) -> Option<(&str, u64)> {
+        self.info(i)
+    }
+    fn bytes(&self, i: usize, limit: usize, cancel: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+        if cancel() {
+            return None;
+        }
+        self.read(i, limit)
+    }
+}
+
 struct Office<'a> {
-    zip: &'a ZipFileReader,
+    zip: &'a dyn Parts,
     index: HashMap<&'a str, usize>,
     budget: usize,
     cancelled: &'a dyn Fn() -> bool,
@@ -246,13 +281,13 @@ impl Office<'_> {
     }
 
     fn read_at(&mut self, i: usize) -> Option<String> {
-        let size = usize::try_from(self.zip.file().entries().get(i)?.uncompressed_size()).ok()?;
+        let size = usize::try_from(self.zip.info(i)?.1).ok()?;
         if size > PART_LIMIT {
             return None;
         }
         // 即使内容校验失败也扣减预算, 以免后续部件不断重试解压
         self.budget = self.budget.checked_sub(size)?;
-        part(self.zip, i, PART_LIMIT, self.cancelled)
+        String::from_utf8(self.zip.bytes(i, PART_LIMIT, self.cancelled)?).ok()
     }
 
     fn check(&self) -> Option<()> {
@@ -290,7 +325,7 @@ impl Office<'_> {
 }
 
 fn open_package<'a>(
-    zip: &'a ZipFileReader,
+    zip: &'a dyn Parts,
     ext: &str,
     cancel: &'a dyn Fn() -> bool,
 ) -> Option<(Office<'a>, Option<String>)> {
@@ -300,9 +335,9 @@ fn open_package<'a>(
         budget: 12 * 1024 * 1024,
         cancelled: cancel,
     };
-    for (i, entry) in zip.file().entries().iter().enumerate() {
+    for i in 0..zip.count() {
         package.check()?;
-        let name = entry.filename().as_str().ok()?;
+        let name = zip.info(i)?.0;
         if (name.ends_with(".xml") || name.ends_with(".rels") || name.contains("/media/"))
             && package.index.insert(name, i).is_some()
         {
@@ -333,10 +368,11 @@ fn open_package<'a>(
 }
 
 fn office(
-    zip: &ZipFileReader,
+    zip: &dyn Parts,
     ext: &str,
     cancel: impl Fn() -> bool,
 ) -> Option<(String, crate::document::Book)> {
+    let ext = xfm_core::office_family(ext)?;
     let (mut package, main) = open_package(zip, ext, &cancel)?;
     let mut out = Preview::default();
     match ext {
@@ -351,6 +387,8 @@ fn office(
         .cells
         .iter_mut()
         .chain(&mut book.breaks)
+        .chain(book.cell_styles.iter_mut().map(|s| &mut s.0))
+        .chain(book.figure_sizes.iter_mut().map(|s| &mut s.0))
         .chain(book.slides.iter_mut().map(|s| &mut s.1))
         .chain(book.layouts.iter_mut().map(|s| &mut s.0))
         .chain(book.paragraphs.iter_mut().map(|p| &mut p.0))
@@ -373,6 +411,8 @@ fn office(
     let valid = |at: usize| at < end && body.is_char_boundary(at);
     book.breaks.retain(|&i| valid(i));
     book.cells.retain(|&i| valid(i));
+    book.cell_styles.retain(|s| valid(s.0));
+    book.figure_sizes.retain(|s| valid(s.0));
     book.slides.retain(|s| valid(s.1));
     book.layouts.retain(|s| valid(s.0));
     book.paragraphs.retain(|s| valid(s.0));
@@ -422,9 +462,51 @@ fn content(ext: &str, bytes: Vec<u8>, cancel: impl Fn() -> bool) -> Option<(Stri
     ))
 }
 pub fn parse(ext: &str, bytes: Vec<u8>, cancel: impl Fn() -> bool) -> Option<Document> {
-    let (text, book) = office(&reader(bytes)?, ext, cancel)?;
+    parse_parts(ext, &reader(bytes)?, cancel)
+}
+/// 只使用根关系声明的包内缩略图, 不从素材里猜测封面
+pub(crate) fn thumbnail(file: &mut std::fs::File, cancel: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    let parts = xfm_filesystem::preview::OfficeParts::open(file, cancel).ok()?;
+    let find = |name: &str| {
+        let mut matches =
+            (0..parts.count()).filter(|i| parts.info(*i).is_some_and(|(key, _)| key == name));
+        let i = matches.next()?;
+        matches.next().is_none().then_some(i)
+    };
+    let data = parts.read(find("_rels/.rels")?, 128 * 1024)?;
+    let doc = limited_xml(std::str::from_utf8(&data).ok()?, 2048)?;
+    let mut refs=doc.root_element().children().filter(|n|n.tag_name().name()=="Relationship" && matches!(n.attribute("Type"),Some("http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"|"http://purl.oclc.org/ooxml/package/relationships/metadata/thumbnail")));
+    let rel = refs.next()?;
+    if refs.next().is_some()
+        || rel.attribute("TargetMode").is_some_and(|v| v != "Internal")
+        || cancel()
+    {
+        return None;
+    }
+    let path = internal("", rel.attribute("Target")?)?;
+    if !path.starts_with("docProps/") {
+        return None;
+    }
+    let data = parts.read(find(&path)?, 2 << 20)?;
+    matches!(
+        image::guess_format(&data),
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+    )
+    .then_some(data)
+}
+
+pub(crate) fn parse_file(
+    ext: &str,
+    file: &mut std::fs::File,
+    cancel: impl Fn() -> bool,
+) -> Option<Document> {
+    let parts = xfm_filesystem::preview::OfficeParts::open(file, &cancel).ok()?;
+    parse_parts(ext, &parts, cancel)
+}
+fn parse_parts(ext: &str, zip: &dyn Parts, cancel: impl Fn() -> bool) -> Option<Document> {
+    let (text, book) = office(zip, ext, cancel)?;
     let label = ext.to_ascii_uppercase();
-    Some(if ext == "xlsx" {
+    Some(if xfm_core::office_family(ext) == Some("xlsx") {
         Document::plain(text, label)
     } else {
         Document::structured(text, label, book)

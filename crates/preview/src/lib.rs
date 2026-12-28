@@ -5,6 +5,8 @@ pub mod archive;
 mod cache;
 pub mod document;
 pub mod embedded;
+pub mod font;
+pub mod hex;
 pub mod media;
 pub mod media_info;
 mod package;

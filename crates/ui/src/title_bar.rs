@@ -105,6 +105,9 @@ impl Workspace {
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.protect_tool_writes(cx) {
+            return false;
+        }
         if self.protect_zip(true, window, cx, |ws, w, cx| {
             if ws.request_close(w, cx) {
                 w.remove_window();
@@ -114,10 +117,11 @@ impl Workspace {
         }
         if self.desktop.tray_icon
             && self.desktop.close_to_tray
-            && !self.protect_settings_drafts(cx)
+            && !self.protect_settings_drafts(window, cx)
             && let Some(handle) = native_handle(window)
             && self.browser.platform.hide_to_tray(handle)
         {
+            self.close_tools(cx);
             self.close_preview(cx);
             self.remember(window);
             self.close_settings(cx);

@@ -16,7 +16,7 @@ resolver = "3"
 
 [workspace.package]
 # 发布号 vYYYYMMDDNN, Cargo 使用 年.月日.当日序号
-version = "2026.1226.17"
+version = "2026.1228.19"
 edition = "2024"
 publish = false
 
@@ -49,4 +49,17 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package.gpui-component]
+opt-level = "s"
+
+# 对入口, 平台适配和预览调度优先压缩体积, 保持目录枚举, 排序和底层编解码的速度优化
+[profile.release.package.xfm]
+opt-level = "s"
+
+[profile.release.package.xfm-platform-windows]
+opt-level = "s"
+
+[profile.release.package.xfm-preview]
+opt-level = "s"
+
+[profile.release.package.markdown]
 opt-level = "s"

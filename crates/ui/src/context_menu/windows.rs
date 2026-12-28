@@ -12,9 +12,14 @@ use xfm_core::tr;
 use xfm_platform::{ShellBridge, ShellInteraction, TerminalKind};
 mod access;
 mod pins;
+mod press;
 mod priority;
+mod queries;
 use pins::is_group;
-use priority::{QUICK, Quick, is_quick};
+use priority::{QUICK, is_quick};
+pub(super) fn handler_slot(handler: xfm_platform::PinnedHandler) -> Option<u32> {
+    priority::slot(handler)
+}
 mod aim;
 mod draw;
 pub(crate) mod layout;
@@ -27,6 +32,7 @@ const VIEW: u32 = ROOT - 4;
 
 #[derive(Default)]
 pub(crate) struct WindowsMenus {
+    press: Option<press::Press>,
     pub(super) generation: u64,
     pub(super) open: Option<Popup>,
     pub(super) native: Option<Arc<AtomicBool>>,
@@ -46,12 +52,11 @@ impl WindowsMenus {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.cancel_press();
         if let Some(f) = self.native.take() {
             f.store(true, Ordering::Release)
         }
-        if let Some(menu) = self.open.take() {
-            menu.cancel.store(true, Ordering::Release)
-        }
+        self.open = None;
     }
 }
 
@@ -71,6 +76,7 @@ enum Action {
     Shell(u32),
     Native,
     Properties,
+    SystemProperties,
     AnalyzeSpace,
     Checksums,
     Waiting,
@@ -86,6 +92,7 @@ struct Row {
     label: String,
     action: Action,
     enabled: bool,
+    checked: bool,
     icon: &'static str,
     hint: String,
     access: Option<char>,
@@ -98,6 +105,7 @@ impl Row {
             label: label.into(),
             action,
             enabled: true,
+            checked: false,
             icon: "",
             hint: String::new(),
             access: None,
@@ -140,24 +148,25 @@ pub(super) struct Popup {
     hover_task: Option<gpui::Task<()>>,
     hover: Option<(usize, usize)>,
     keyboard: bool,
+    hide_icons: bool,
     at: Point<Pixels>,
     extended: bool,
-    inline_start: Option<usize>,
+    presented: Option<gpui::Size<Pixels>>,
+    feedback: Option<gpui::Task<()>>,
     tree: bool,
     focus: FocusHandle,
     root: Vec<Row>,
     branches: HashMap<u32, Vec<Row>>,
     levels: Vec<Level>,
-    send: mpsc::SyncSender<u32>,
-    cancel: Arc<AtomicBool>,
+    sessions: HashMap<u32, priority::Session>,
+    pending: press::Pending,
+    routes: HashMap<u32, u32>,
+    requested: HashSet<u32>,
+    redirects: HashMap<u32, u32>,
+    inline: bool,
     issue: Option<&'static str>,
-    loading: bool,
-    failed: bool,
-    quick: Option<Quick>,
-    complete: bool,
     group_count: u32,
     edit: Option<pins::Edit>,
-    compacted: Option<(Point<Pixels>, std::time::Instant)>,
 }
 
 impl Popup {
@@ -165,7 +174,9 @@ impl Popup {
         if id == ROOT {
             &self.root
         } else {
-            self.branches.get(&id).map_or(&[], Vec::as_slice)
+            self.branches
+                .get(&self.resolved(id))
+                .map_or(&[], Vec::as_slice)
         }
     }
     fn target(&self) -> MenuTarget<'_> {
@@ -189,19 +200,6 @@ impl Popup {
     }
 }
 impl Workspace {
-    pub(crate) fn prepare_native_menu(&self, w: &mut Window) {
-        if !self.windows_native_menu || self.privacy.active() || self.menus.native.is_some() {
-            return;
-        }
-        let platform = self.browser.platform.clone();
-        let blocked = self.menu_health.ids();
-        // 只在用户选择原生模式时预热, 不占用启动首帧.
-        w.on_next_frame(move |w, _| {
-            if let Some(parent) = crate::title_bar::native_handle(w) {
-                platform.warm_native_menu(parent, blocked);
-            }
-        });
-    }
     pub(crate) fn keyboard_menu(&mut self, extended: bool, w: &mut Window, cx: &mut Context<Self>) {
         let pane = self.file_target();
         let tab = self.pane(pane).tab();
@@ -233,7 +231,6 @@ impl Workspace {
         self.open_menu_at(pane, at, MenuTarget::Listing(hit.as_ref()), extended, w, cx);
         if let Some(p) = self.menus.open.as_mut() {
             p.keyboard = true;
-            p.step(0, "home", w)
         }
     }
     pub(super) fn open_unified(
@@ -318,7 +315,7 @@ impl Workspace {
             cx,
         ) {
             self.menus.native = None;
-            self.menu_error(false, std::io::ErrorKind::Other, cx);
+            self.menu_error(None, std::io::ErrorKind::Other, cx);
         }
     }
     fn open_menu_at(
@@ -330,22 +327,45 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menus.reset();
-        self.menus.generation = self.menus.generation.wrapping_add(1);
         if self.windows_native_menu {
+            self.menus.reset();
+            self.menus.generation = self.menus.generation.wrapping_add(1);
             self.open_native_menu(pane, at, target, extended, w, cx);
             return;
         }
-        let generation = self.menus.generation;
-        let tab = self.pane(pane).tab();
-        let (send, choice) = mpsc::sync_channel(12);
-        let (tx, rx) = async_channel::bounded(16);
-        let cancel = Arc::new(AtomicBool::new(false));
-
         let (hit, paths, drive) = match target {
             MenuTarget::Drive(root) => (None, vec![root.to_owned()], true),
             MenuTarget::Listing(hit) => (hit, self.menu_paths(pane, hit), false),
         };
+        let direct = !drive
+            && hit.is_some()
+            && paths.len() <= 64
+            && paths.iter().all(|path| path.parent() == paths[0].parent());
+        // 已确定属于文件处理器的固定项不适用于空白处, 不为此枚举整个目录背景菜单
+        let route = self
+            .menu_route(
+                extended,
+                direct || paths.is_empty(),
+                layout::PinScope::new(drive, paths.is_empty()),
+            )
+            .filter(|route| *route == 0 || !paths.is_empty());
+        let prepared = hit
+            .and_then(|_| self.take_press(pane, at, &paths, extended))
+            .filter(|q| {
+                if Some(q.route) == route {
+                    true
+                } else {
+                    q.cancel.store(true, Ordering::Release);
+                    false
+                }
+            });
+        self.menus.reset();
+        if prepared.is_none() {
+            self.menus.generation = self.menus.generation.wrapping_add(1);
+        }
+        let query = prepared
+            .or_else(|| route.map(|r| self.query_menu(pane, at, target, (extended, r), w, cx)));
+        let tab = self.pane(pane).tab();
         let mut popup = Popup {
             pane,
             at,
@@ -361,203 +381,36 @@ impl Workspace {
             hover_task: None,
             hover: None,
             keyboard: false,
+            hide_icons: self.desktop.view.hide_menu_icons,
             root: vec![],
             branches: HashMap::new(),
             levels: vec![],
             focus: cx.focus_handle(),
-            send,
             extended,
-            inline_start: None,
-            cancel: cancel.clone(),
-            failed: false,
+            presented: None,
+            feedback: None,
+            sessions: HashMap::new(),
+            pending: press::Pending::default(),
+            routes: HashMap::new(),
+            requested: HashSet::new(),
+            redirects: HashMap::new(),
+            inline: false,
             issue: None,
-            loading: false,
-            quick: None,
-            complete: false,
             group_count: 0,
             edit: None,
-            compacted: None,
         };
         popup.prepare(self);
-        popup
-            .branches
-            .insert(0, vec![Row::disabled(tr("正在读取 Windows 菜单..."))]);
+        popup.configure_routes(route, direct);
         popup.push(ROOT, at, w);
         popup.focus.focus(w);
-        let pins = popup
-            .pins()
-            .filter(|r| r.binding.as_ref().is_some_and(|s| s.starts_with("ext:")))
-            .map(|r| xfm_platform::menu_label_key(&r.label))
-            .collect::<Vec<_>>();
         self.menus.open = Some(popup);
-        let timer = cx
-            .background_executor()
-            .timer(std::time::Duration::from_millis(500));
-        cx.spawn(async move |weak, cx| {
-            timer.await;
-            let _ = weak.update(cx, |ws, cx| {
-                if ws.menus.generation == generation
-                    && let Some(p) = ws.menus.open.as_mut()
-                    && !p.failed
-                    && !p.complete
-                {
-                    p.loading = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        if hit.is_some()
-            && let Some(source) = pins
-                .iter()
-                .find_map(|s| xfm_platform::PinnedHandler::for_label(s))
-        {
-            self.start_priority(source, w, cx);
+        if let Some(query) = query {
+            self.attach_query(query, w, cx);
         }
         cx.notify();
-        let bridge = ShellBridge {
-            priority: None,
-            pins,
-            choice,
-            rows: Box::new(move |id, rows| tx.try_send((id, rows)).is_ok()),
-        };
-        if !self.open_shell_menu(
-            pane,
-            at,
-            target,
-            ShellInteraction {
-                bridge: Some(bridge),
-                cancel,
-                extended,
-            },
-            w,
-            cx,
-        ) {
-            self.menu_error(true, std::io::ErrorKind::Other, cx);
-            return;
-        }
-        cx.spawn_in(w, async move |weak, cx| {
-            while let Ok((parent, items)) = rx.recv().await {
-                let keep = weak.update_in(cx, |ws, w, cx| {
-                    if ws.menus.generation != generation {
-                        return false;
-                    }
-                    let Some(p) = ws.menus.open.as_mut() else {
-                        return false;
-                    };
-                    if p.failed {
-                        return false;
-                    }
-                    if parent == xfm_platform::SHELL_READING {
-                        // 只更新仍在显示的等待行, 不重置已就绪的固定项或延长总时限.
-                        p.issue = Some(tr("Windows 菜单加载较慢, 部分扩展可能未响应"));
-                        cx.notify();
-                        let delayed = tr("仍在读取 Windows 扩展...");
-                        p.branches.insert(0, vec![Row::disabled(delayed)]);
-                        if let Some(start) = p.inline_start
-                            && let Some(row) = p.root.get_mut(start)
-                        {
-                            *row = Row::disabled(delayed);
-                        } else if !p.levels.iter().any(|l| l.id == 0) {
-                            return true;
-                        }
-                    } else {
-                        p.receive(parent, items);
-                    }
-                    if parent == 0 {
-                        p.loading = false;
-                        p.issue = None;
-                        p.reconcile_priority(w);
-                        p.hide_unavailable(w);
-                    }
-                    p.resize(w);
-                    cx.notify();
-                    true
-                });
-                if !matches!(keep, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn menu_error(
-        &mut self,
-        custom: bool,
-        kind: std::io::ErrorKind,
-        cx: &mut Context<Self>,
-    ) {
-        use std::io::ErrorKind;
-        let message = match kind {
-            ErrorKind::TimedOut => tr("读取扩展超时, 点击重试"),
-            ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => {
-                tr("菜单进程已断开, 点击重试")
-            }
-            _ => tr("无法读取扩展, 点击重试"),
-        };
-        if custom && let Some(p) = self.menus.open.as_mut() {
-            p.failed = true;
-            p.issue = Some(if kind == ErrorKind::TimedOut {
-                tr("Windows 菜单加载超时, 部分扩展可能未响应")
-            } else {
-                tr("无法读取 Windows 菜单扩展")
-            });
-            p.hover_task = None;
-            p.hover = None;
-            p.aim = aim::Aim::default();
-            // 多级扩展失效时只留一个重试入口, 不影响仍可用的内置菜单.
-            if let Some(start) = p.inline_start {
-                p.root.truncate(start);
-                p.root.push(Row::new(message, Action::Retry));
-                if p.levels[0].selected.is_some_and(|i| i >= start) {
-                    p.levels.truncate(1);
-                    p.levels[0].selected = None;
-                }
-            }
-            if !p.levels.get(1).is_some_and(|level| is_quick(level.id)) {
-                p.levels.truncate(2);
-            }
-            if let Some(level) = p.levels.get_mut(1)
-                && level.id < QUICK
-            {
-                level.selected = None;
-                level.scroll = ScrollHandle::new();
-            }
-            for row in p.pins_mut() {
-                if matches!(
-                    row.action,
-                    Action::Shell(0..=0xffff) | Action::Branch(0x10000..=0x1ffff)
-                ) {
-                    row.enabled = false
-                }
-            }
-            for (&id, rows) in &mut p.branches {
-                if id < QUICK {
-                    *rows = vec![Row::new(message, Action::Retry)]
-                }
-            }
-            cx.notify()
-        } else {
-            self.shell_menu_feedback(
-                if kind == ErrorKind::TimedOut {
-                    tr("Windows 菜单加载超时, 请重试")
-                } else {
-                    tr("Windows 右键菜单不可用")
-                },
-                cx,
-            )
-        }
     }
     fn dismiss_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.menus.open.take() {
-            // 已回包的菜单断开选择通道正常释放, 未完成的读取尽快停止.
-            if p.branches.values().any(|rows| {
-                rows.first()
-                    .is_some_and(|r| matches!(r.action, Action::Waiting))
-            }) {
-                p.cancel.store(true, Ordering::Release)
-            }
             if p.focus.is_focused(w) {
                 self.pane(p.pane).list_focus.focus(w)
             }
@@ -570,6 +423,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menus.cancel_press();
         if let Some(flag) = self.menus.native.take() {
             flag.store(true, Ordering::Release)
         }
@@ -583,21 +437,12 @@ impl Workspace {
         }
     }
     fn run_menu(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut p) = self.menus.open.take() else {
+        let Some(p) = self.menus.open.take() else {
             return;
         };
         self.pane(p.pane).list_focus.focus(w);
         cx.notify();
-        if !matches!(action, Action::Shell(_))
-            && p.branches.values().any(|rows| {
-                rows.first()
-                    .is_some_and(|r| matches!(r.action, Action::Waiting))
-            })
-        {
-            p.cancel.store(true, Ordering::Release);
-        }
         if !p.valid(self) || self.privacy.active() {
-            p.cancel.store(true, Ordering::Release);
             self.shell_menu_feedback(tr("选择已改变, 请重新打开菜单"), cx);
             return;
         }
@@ -618,7 +463,6 @@ impl Workspace {
                 }
             }
             Action::DriveHealth => {
-                p.cancel.store(true, Ordering::Release);
                 self.open_menu_health(w, cx);
             }
             Action::Open if drive => self.navigate(pane, target, w, cx),
@@ -628,7 +472,6 @@ impl Workspace {
                 }
             }
             Action::AnalyzeSpace | Action::Checksums => {
-                p.cancel.store(true, Ordering::Release);
                 let tool = if matches!(action, Action::AnalyzeSpace) {
                     crate::inspector::Tool::AnalyzeSpace
                 } else {
@@ -645,19 +488,32 @@ impl Workspace {
                     cx,
                 )
             }
-            Action::Properties => {
-                p.cancel.store(true, Ordering::Release);
-                self.show_inspector(
-                    crate::inspector::Tool::FileDetails,
-                    Some(if p.paths.is_empty() {
-                        vec![target]
-                    } else {
-                        p.paths.clone()
-                    }),
-                    w,
-                    cx,
-                )
+            Action::SystemProperties if p.hit.is_none() => {
+                let Some(hwnd) = crate::title_bar::native_handle(w) else {
+                    self.shell_menu_feedback(tr("Windows 右键菜单不可用"), cx);
+                    return;
+                };
+                let api = self.browser.platform.clone();
+                let job = cx.background_spawn(async move {
+                    api.file_dialog(hwnd, &target, xfm_platform::FileDialog::Properties)
+                });
+                cx.spawn(async move |weak, cx| {
+                    if let Err(error) = job.await {
+                        let _ = weak.update(cx, |ws, cx| ws.menu_error(None, error.kind(), cx));
+                    }
+                })
+                .detach();
             }
+            Action::Properties => self.show_inspector(
+                crate::inspector::Tool::FileDetails,
+                Some(if p.paths.is_empty() {
+                    vec![target]
+                } else {
+                    p.paths.clone()
+                }),
+                w,
+                cx,
+            ),
             Action::Path(cmd) => self.path_command(pane, cmd, target, w, cx),
             Action::File(cmd) => {
                 if self.can_file_command(pane, cmd, p.hit.as_ref()) {
@@ -700,12 +556,7 @@ impl Workspace {
             }
             Action::Background(cmd) => self.apply_background(pane, cmd, w, cx),
             Action::Shell(id) => {
-                if is_quick(id) {
-                    p.cancel.store(true, Ordering::Release);
-                    if !p.quick.as_mut().is_some_and(|q| q.invoke(id)) {
-                        self.shell_menu_feedback(tr("Windows 右键菜单不可用"), cx);
-                    }
-                } else if p.send.try_send(id).is_err() {
+                if !p.dispatch(id) {
                     self.shell_menu_feedback(tr("Windows 右键菜单不可用"), cx)
                 }
             }
@@ -716,17 +567,8 @@ impl Workspace {
             }
             Action::Retry => {
                 self.open_menu_at(pane, p.at, p.target(), p.extended, w, cx);
-                if let Some(menu) = self.menus.open.as_mut()
-                    && let Some(i) = menu
-                        .root
-                        .iter()
-                        .position(|r| matches!(r.action, Action::Branch(0)))
-                {
-                    menu.select(0, i, true, w);
-                }
             }
             Action::Native => {
-                p.cancel.store(true, Ordering::Release);
                 self.menus.generation = self.menus.generation.wrapping_add(1);
                 self.open_native_menu(pane, p.at, p.target(), p.extended, w, cx);
             }

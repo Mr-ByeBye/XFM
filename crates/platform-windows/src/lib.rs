@@ -2,6 +2,8 @@
 
 mod bucket_key;
 mod cloud;
+mod computer;
+mod git;
 mod network;
 mod picker;
 use std::{
@@ -181,6 +183,14 @@ impl Platform for Windows {
     fn erase_bin(&self, items: &[xfm_platform::BinItem]) -> io::Result<()> {
         shell_worker::bin::erase(items)
     }
+    fn computer_action(
+        &self,
+        owner: std::num::NonZeroIsize,
+        action: xfm_platform::ComputerAction,
+    ) -> io::Result<()> {
+        computer::perform(owner, action)
+    }
+
     fn system_bin(&self) -> io::Result<()> {
         std::process::Command::new(
             std::env::var_os("SystemRoot")
@@ -627,6 +637,9 @@ impl Platform for Windows {
     fn shortcut_target(&self, path: &Path) -> Option<String> {
         shell_worker::shortcut_target(path)
     }
+    fn registered_git_executable(&self) -> Option<PathBuf> {
+        git::registered()
+    }
     fn preview_access(&self, path: &Path) -> xfm_platform::PreviewAccess {
         preview::access(path)
     }
@@ -702,10 +715,6 @@ impl Platform for Windows {
         exchange::drag_files(hwnd, files).map_err(io::Error::other)
     }
 
-    fn warm_native_menu(&self, parent: std::num::NonZeroIsize, blocked: Vec<String>) {
-        shell_menu::host::warm_native(parent, blocked);
-    }
-
     fn menu_incidents(&self) -> (u32, u32) {
         shell_menu::host::incidents()
     }
@@ -723,8 +732,14 @@ impl Platform for Windows {
         shell_menu::probe::scan(blocked, cancel, progress)
     }
 
-    fn shell_labels(&self, samples: Vec<PathBuf>, blocked: Vec<String>) -> io::Result<Vec<String>> {
-        shell_worker::labels(samples, blocked)
+    fn shell_labels(
+        &self,
+        samples: Vec<PathBuf>,
+        blocked: Vec<String>,
+        background: bool,
+        drive: bool,
+    ) -> io::Result<Vec<xfm_platform::ShellLabel>> {
+        shell_worker::labels(samples, blocked, background, drive)
     }
 
     fn recent_shell_labels(&self) -> Vec<String> {

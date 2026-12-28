@@ -67,10 +67,11 @@ fn dimensions(entry: &Entry) -> (f32, f32) {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
+        "ttf" | "otf" | "ttc" | "otc" => (810., 490.),
         "ico" => (400., 300.),
         "pdf" => (800., 900.),
         "7z" | "rar" | "zip" | "jar" | "epub" | "cbz" | "apk" => (700., 540.),
-        "docx" | "xlsx" | "pptx" => (850., 650.),
+        _ if xfm_core::office_family(&ext).is_some() => (850., 650.),
         _ if xfm_preview::is_image(entry) => (850., 610.),
         _ if xfm_preview::document::supports(&ext) => (850., 650.),
         _ => (480., 320.),

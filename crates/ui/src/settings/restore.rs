@@ -11,6 +11,8 @@ pub(super) enum Confirm {
     Reload,
     #[cfg(windows)]
     Migrate(bool),
+    Import,
+    Skip(xfm_core::DeleteMode),
     Close,
 }
 
@@ -84,12 +86,15 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             d.preview.device.export_compat = export_compat;
             v.document_line_numbers = source.document_line_numbers;
             v.code_line_numbers = source.code_line_numbers;
+            v.hex_line_numbers = source.hex_line_numbers;
         }
         Category::Operations => {
             d.direct_folder = defaults.direct_folder;
             d.click_rename = defaults.click_rename;
             d.separate_extension = defaults.separate_extension;
             d.delete_mode = defaults.delete_mode;
+            d.allow_nonempty_without_prompt = false;
+            d.skip_delete_prompt = [cfg!(windows), false, false];
             d.delete_with_enter = defaults.delete_with_enter;
             d.zip_save_mode = defaults.zip_save_mode;
             d.verify_copy = defaults.verify_copy;
@@ -139,7 +144,10 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
         Category::Search | Category::About => {}
         Category::Toolbar => d.quick_tools.footer = defaults.quick_tools.footer,
         Category::Headers => {}
-        Category::Menu => {}
+        Category::Menu => {
+            v.menu_color_icons = source.menu_color_icons;
+            v.hide_menu_icons = source.hide_menu_icons;
+        }
     }
 }
 
@@ -179,7 +187,9 @@ pub(super) fn restore_page(
             ws.refresh_space(cx);
         }
         Category::Toolbar => {
+            ws.toolbar_settings.tab_button_order.clear();
             ws.desktop.view.hide_tree_button = false;
+            ws.desktop.view.tab_display = false;
             ws.desktop.view.hide_column_button = false;
             let t = &mut ws.toolbar_settings;
             crate::window::toolbar::reset(t);
@@ -203,12 +213,10 @@ pub(super) fn restore_page(
             ws.windows_shell_menu_follows_theme = defaults.windows_shell_menu_follows_theme;
             ws.windows_shell_terminals = defaults.windows_shell_terminals;
             ws.hidden_native_menu_items = defaults.hidden_native_menu_items;
+            ws.menu_order.clear();
+            ws.menu_groups.clear();
             #[cfg(windows)]
-            {
-                ws.menu_order.clear();
-                ws.menu_groups.clear();
-                ws.reset_menu_health();
-            }
+            ws.reset_menu_health();
             ws.windows_native_menu = defaults.windows_native_menu;
             ws.macos_settings.native_menu = defaults.macos.native_menu;
             ws.macos_settings.show_terminal = defaults.macos.show_terminal;
@@ -229,24 +237,19 @@ impl Settings {
         self.confirm = Some(action);
         cx.notify();
     }
-    pub(super) fn pending_drafts(
-        &self,
-        plan: &xfm_core::BackupSettings,
-        cx: &Context<Self>,
-    ) -> bool {
+    pub(super) fn pending_drafts(&self) -> bool {
         #[cfg(windows)]
-        if self.integration.dirty() {
-            return true;
+        {
+            self.integration.dirty()
         }
-        self.backup.dirty(plan, cx)
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
-    fn has_drafts(&self, cx: &Context<Self>) -> bool {
-        self.owner
-            .upgrade()
-            .is_some_and(|owner| self.pending_drafts(&owner.read(cx).desktop.backup, cx))
-    }
-    pub(super) fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.has_drafts(cx) {
+    pub(super) fn allow_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.finish_backup(w, cx);
+        if self.pending_drafts() {
             self.ask(Confirm::Close, cx);
             false
         } else {
@@ -261,6 +264,14 @@ impl Settings {
         self.confirm = None;
         cx.notify();
         let page = match action {
+            Confirm::Import => {
+                self.restore_import(w, cx);
+                return;
+            }
+            Confirm::Skip(mode) => {
+                self.apply(Change::SkipPrompt(mode, true), w, cx);
+                return;
+            }
             Confirm::Close => {
                 w.remove_window();
                 return;
@@ -283,6 +294,10 @@ impl Settings {
                     self.toolbar_visible_scroll.scroll_to_item(0);
                     self.apply(Change::ToolbarLayout(t), w, cx);
                 }
+                return;
+            }
+            Confirm::Page(Category::Keys) => {
+                self.reset_key_category(w, cx);
                 return;
             }
             Confirm::Page(page) => Some(page),
@@ -337,9 +352,7 @@ impl Settings {
                     Category::Preview if cfg!(windows) => {
                         tr("网络文件将自动预览常用类型, 不清除已有缓存")
                     }
-                    Category::Backup => {
-                        tr("关闭自动备份并清空计划和目录, 放弃未保存时间, 保留已有备份文件")
-                    }
+                    Category::Backup => tr("关闭自动备份并清空计划和目录, 保留已有备份文件"),
                     Category::Integration if cfg!(windows) => tr(
                         "恢复启动与托盘, 外部打开与呼出, 保留启动密码, 排除目录, 系统设置和未应用草稿",
                     ),
@@ -347,7 +360,7 @@ impl Settings {
                         tr("仅恢复首页布局和筛选, 保留目录组合, 固定项和记录设置")
                     }
                     Category::Panels => tr("含显示方式快捷键和树形列表, 保留按目录记忆的视图"),
-                    Category::Keys => tr("含显示方式快捷键, 保留工作区和全局呼出快捷键"),
+                    Category::Keys => tr("仅恢复当前快捷键分类, 保留其他分类和工作区绑定"),
                     Category::Integration => tr("保留启动密码"),
                     Category::Search => tr("还原范围和位置, 停用网络索引, 保留原索引文件"),
                     _ => tr("其他页面的偏好保持不变"),
@@ -376,7 +389,26 @@ impl Settings {
             }
             #[cfg(windows)]
             Confirm::Reload => tr("重新读取会放弃未应用的系统设置").into(),
-            Confirm::Close => tr("关闭会放弃未应用的系统设置或未保存的备份时间").into(),
+            Confirm::Import => {
+                let mut warning =
+                    tr("还原前将自动备份当前配置, 选中项目会被替换, 下次启动生效").to_owned();
+                if let Some(on) = self.backup.import.as_ref().and_then(|v| {
+                    v.recording_change(_main.desktop.view.remember_files, self.backup.mask)
+                }) {
+                    warning.push('\n');
+                    warning.push_str(if on {
+                        tr("还原历史后将开启最近文件记录")
+                    } else {
+                        tr("还原历史后将关闭最近文件记录")
+                    });
+                }
+                warning
+            }
+            Confirm::Skip(mode) => xfm_core::i18n::render(
+                "关闭{}确认后, 本地文件将直接删除, 无法从回收站恢复",
+                &[mode.label().to_string()],
+            ),
+            Confirm::Close => tr("关闭会放弃未应用的系统设置").into(),
         }
     }
 
@@ -386,7 +418,10 @@ impl Settings {
         };
         let main = owner.read(cx);
         let writable = main.session_writer.is_some();
-        let safe = !self.choosing_home && !self.backup.choosing && !main.backup.busy;
+        let safe = !self.choosing_home
+            && !self.backup.choosing
+            && !main.backup.busy
+            && !main.session_writer.as_ref().is_some_and(|s| s.restoring());
         let row = div()
             .flex()
             .items_center()
@@ -400,8 +435,11 @@ impl Settings {
         if let Some(action) = self.confirm {
             let label = match action {
                 Confirm::All => tr("恢复全部设置"),
+                Confirm::Page(Category::Keys) => tr("恢复当前分类"),
                 Confirm::Page(_) => tr("仅恢复本页"),
                 Confirm::Buttons => tr("恢复工具栏布局"),
+                Confirm::Import => tr("确认还原"),
+                Confirm::Skip(_) => tr("确认关闭"),
                 Confirm::Close => tr("放弃并关闭"),
                 #[cfg(windows)]
                 Confirm::Migrate(_) => tr("迁移并重启"),
@@ -440,7 +478,7 @@ impl Settings {
         }
         let message = if !writable {
             tr("当前窗口不保存设置")
-        } else if self.has_drafts(cx) {
+        } else if self.pending_drafts() {
             tr("有未保存的更改")
         } else {
             ""
@@ -463,7 +501,11 @@ impl Settings {
                     Button::new("restore-page")
                         .small()
                         .outline()
-                        .label(tr("仅恢复本页..."))
+                        .label(if self.category == Category::Keys {
+                            tr("恢复当前分类...")
+                        } else {
+                            tr("仅恢复本页...")
+                        })
                         .disabled(!safe)
                         .on_click(
                             cx.listener(|this, _, _, cx| {
@@ -487,6 +529,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_icons_follow_appearance_until_overridden_and_reset_independently() {
+        let mut prefs = DesktopPreferences::default();
+        for global in [false, true] {
+            prefs.view.color_icons = global;
+            assert_eq!(prefs.view.menu_uses_color(), global);
+            prefs.view.menu_color_icons = Some(!global);
+            prefs.view.hide_menu_icons = true;
+            assert_eq!(prefs.view.menu_uses_color(), !global);
+            reset_preferences(&mut prefs, Category::Appearance);
+            assert_eq!(prefs.view.menu_color_icons, Some(!global));
+            assert!(prefs.view.hide_menu_icons);
+            prefs.view.color_icons = global;
+            reset_preferences(&mut prefs, Category::Menu);
+            assert_eq!(prefs.view.menu_color_icons, None);
+            assert!(!prefs.view.hide_menu_icons);
+            assert_eq!(prefs.view.color_icons, global);
+        }
+    }
+
     #[test]
     fn page_resets_preserve_legacy_menu_and_folder_settings() {
         let mut prefs = DesktopPreferences::default();

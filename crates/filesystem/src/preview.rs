@@ -196,6 +196,49 @@ pub fn zip_directory_checked(
     directory.image()
 }
 
+/// 按需读取同一个已验证句柄上的 Office 部件, 不把视频等无关素材复制到内存
+pub struct OfficeParts<'a> {
+    file: std::cell::RefCell<&'a mut std::fs::File>,
+    records: Vec<crate::zip_format::Record>,
+    end: u64,
+    remaining: std::cell::Cell<u64>,
+}
+impl<'a> OfficeParts<'a> {
+    pub fn open(file: &'a mut std::fs::File, cancel: &dyn Fn() -> bool) -> io::Result<Self> {
+        let dir = crate::zip_format::Directory::read(file, cancel)?;
+        if dir.count > 20000 || dir.data.len() > 4 * 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            file: std::cell::RefCell::new(file),
+            records: dir.records(cancel)?,
+            end: dir.offset,
+            remaining: std::cell::Cell::new(40 * 1024 * 1024),
+        })
+    }
+    pub fn count(&self) -> usize {
+        self.records.len()
+    }
+    pub fn info(&self, i: usize) -> Option<(&str, u64)> {
+        let r = self.records.get(i)?;
+        Some((std::str::from_utf8(&r.name).ok()?, r.size))
+    }
+    pub fn read(&self, i: usize, limit: usize) -> Option<Vec<u8>> {
+        let r = self.records.get(i)?;
+        self.remaining.set(
+            self.remaining
+                .get()
+                .checked_sub(r.packed.max(r.size).max(256))?,
+        );
+        crate::zip_format::member(
+            &mut **self.file.try_borrow_mut().ok()?,
+            r,
+            self.end,
+            limit.min(4 << 20) as u64,
+        )
+    }
+}
+
 pub fn zip_members(bytes: &[u8], cancel: impl Fn() -> bool) -> io::Result<archive::Index> {
     crate::zip_format::index(bytes, &cancel)
 }

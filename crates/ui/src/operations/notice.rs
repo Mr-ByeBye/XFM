@@ -527,71 +527,95 @@ impl Workspace {
             return;
         }
         let owner = cx.weak_entity();
-        let p = self.palette;
-        let busy = !self.operations.can_drag();
-        let placement = dialog_drag::DialogDrag::named("file-notice", true, cx);
-        window.open_dialog(cx, move |dialog, popup, _| {
-            let height = (popup.viewport_size().height - px(220.)).clamp(px(96.), px(360.));
-            let width = (popup.viewport_size().width - px(32.)).min(px(610.));
-            let mut list = div()
-                .id("file-notice-list")
-                .max_h(height)
-                .overflow_y_scroll();
-            for (i, record) in records.iter().enumerate() {
-                let details = record.details.clone();
-                let mut actions = div().flex().items_center().gap(theme::GAP).child(
-                    Button::new(("copy-notice", i))
-                        .ghost()
-                        .xsmall()
-                        .label(xfm_core::tr("复制详情"))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                details.to_string(),
-                            ));
-                        }),
-                );
-                if record.retry.is_some() {
-                    let item = record.clone();
-                    let target = owner.clone();
-                    actions = actions.child(
-                        Button::new(("retry-notice", i))
-                            .ghost()
-                            .xsmall()
-                            .disabled(busy)
-                            .label(xfm_core::tr("重新编辑"))
-                            .on_click(move |_, w, cx| {
-                                let _ = target.update(cx, |this, cx| {
-                                    if this.operations.can_drag() && !this.privacy.active() {
-                                        w.close_dialog(cx);
-                                        this.retry_creation(&item, w, cx);
-                                    }
-                                });
-                            }),
-                    );
-                }
-                list = list.child(
-                    div()
-                        .py(theme::GAP)
-                        .pr(theme::INSET)
-                        .when(i > 0, |d| d.border_t_1().border_color(p.border))
-                        .child(record.details.clone())
-                        .child(actions),
-                );
-            }
-            placement
-                .place(
-                    dialog,
-                    popup,
-                    div()
-                        .id("file-notice-title")
-                        .child(xfm_core::tr("文件操作详情")),
-                    width,
-                    height + px(150.),
+        let parent = window.window_handle();
+        let height = if records.len() > 1 { 440. } else { 250. };
+        crate::tool_window::open(
+            "file-notice",
+            "文件操作详情",
+            [620., height],
+            [380., 200.],
+            window,
+            cx,
+            move |_, cx| {
+                crate::tool_window::content(
+                    move |_, cx| {
+                        let p = theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
+                        let busy = owner
+                            .upgrade()
+                            .is_none_or(|ws| !ws.read(cx).operations.can_drag());
+                        let mut list = div().w_full().min_w_0().flex().flex_col().gap(theme::GAP);
+                        for (i, record) in records.iter().enumerate() {
+                            let details = record.details.clone();
+                            let mut actions = div().flex().items_center().gap(theme::GAP).child(
+                                Button::new(("copy-notice", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(xfm_core::tr("复制详情"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            details.to_string(),
+                                        ));
+                                    }),
+                            );
+                            if record.retry.is_some() {
+                                let item = record.clone();
+                                let target = owner.clone();
+                                actions = actions.child(
+                                    Button::new(("retry-notice", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(xfm_core::tr("重新编辑"))
+                                        .on_click(move |_, w, cx| {
+                                            if crate::tool_window::with_main(
+                                                parent,
+                                                &target,
+                                                cx,
+                                                |ws, main, cx| {
+                                                    if !ws.operations.can_drag() {
+                                                        return false;
+                                                    }
+                                                    ws.retry_creation(&item, main, cx);
+                                                    true
+                                                },
+                                            ) == Some(true)
+                                            {
+                                                w.remove_window();
+                                            }
+                                        }),
+                                );
+                            }
+                            list = list.child(
+                                div()
+                                    .py(theme::GAP)
+                                    .pr(theme::INSET)
+                                    .when(i > 0, |d| d.border_t_1().border_color(p.border))
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .whitespace_normal()
+                                            .child(record.details.clone()),
+                                    )
+                                    .child(actions),
+                            );
+                        }
+                        list.child(
+                            div().flex().justify_end().pt(theme::GAP).child(
+                                Button::new("close-file-notice")
+                                    .small()
+                                    .primary()
+                                    .label(xfm_core::tr("确定"))
+                                    .on_click(|_, w, _| w.remove_window()),
+                            ),
+                        )
+                    },
+                    cx,
                 )
-                .alert()
-                .button_props(DialogButtonProps::default().ok_text(xfm_core::tr("确定")))
-                .child(list)
-        });
+            },
+        );
     }
 }
 

@@ -31,7 +31,7 @@ pub(super) fn program(directory: &Path, kind: TerminalKind) -> io::Result<(PathB
     Ok((system.join(program), argument))
 }
 
-fn system_directory() -> io::Result<PathBuf> {
+pub(super) fn system_directory() -> io::Result<PathBuf> {
     let mut path = [0; 1024];
     // Windows 写入调用者提供的 UTF-16 缓冲区.
     let count = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;

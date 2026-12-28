@@ -222,6 +222,9 @@ impl IDropTarget_Impl for Receiver_Impl {
         self.dispatch(pt, effect, None)
     }
     fn DragLeave(&self) -> Result<()> {
+        if let Some(kind) = self.source.get() {
+            (self.receive)(0, 0, DropEvent::Leave(kind));
+        }
         self.pending.take();
         self.source.set(None);
         Ok(())
@@ -235,6 +238,9 @@ impl IDropTarget_Impl for Receiver_Impl {
     ) -> Result<()> {
         let data = data.ok()?;
         let result = self.dispatch(pt, effect, Some(data));
+        if let Some(kind) = self.source.get() {
+            (self.receive)(0, 0, DropEvent::Leave(kind));
+        }
         self.pending.take();
         self.source.set(None);
         result

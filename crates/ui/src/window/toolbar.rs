@@ -495,7 +495,7 @@ impl Workspace {
             )
     }
 
-    pub(super) fn display_menu(
+    pub(crate) fn display_menu(
         &self,
         pane: PaneId,
         cx: &Context<Self>,

@@ -72,6 +72,23 @@ pub(crate) struct MarqueeArea {
 }
 
 impl MarqueeArea {
+    #[cfg(test)]
+    pub(crate) fn test_range(
+        indices: std::ops::Range<usize>,
+        cols: usize,
+        columns: std::ops::RangeInclusive<usize>,
+        additive: bool,
+    ) -> Self {
+        Self {
+            rectangle: Default::default(),
+            indices,
+            cols,
+            columns,
+            additive,
+            photos: None,
+        }
+    }
+
     // 框选碰到格间留白时不选中相邻文件, 预览和松手使用同一范围
     fn trim_gaps(
         &mut self,
@@ -97,7 +114,19 @@ impl MarqueeArea {
         }
     }
 
-    fn contains(&self, index: usize) -> bool {
+    pub(crate) fn candidates(&self, len: usize) -> std::ops::Range<usize> {
+        self.indices.start..self.indices.end.min(len)
+    }
+
+    pub(crate) fn full_rows(&self) -> bool {
+        self.photos.is_none() && self.columns == (0..=self.cols - 1)
+    }
+
+    pub(crate) fn additive(&self) -> bool {
+        self.additive
+    }
+
+    pub(crate) fn contains(&self, index: usize) -> bool {
         if let Some((wall, bounds)) = &self.photos {
             return wall
                 .tiles
@@ -234,6 +263,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.preview_press = None;
         #[cfg(windows)]
         {
             // 系统捕获被打断时可能没有收到上一次松手. 避免拖影与旧框选同时存在.
@@ -306,6 +336,20 @@ impl Workspace {
         self.activate_pane(pane, window, cx);
         self.pane(pane).list_focus.focus(window);
         let tab = self.pane(pane).tab();
+        // 正在读首屏或刷新时不会创建拖动候选, 只为实际命中的左键按下保留预览目标
+        let reading_press = if !blank
+            && (tab.preview.is_some() || tab.navigation.pending().is_some())
+            && let Some(entry) = tab.preview_listing().and_then(|list| list.entry(index))
+        {
+            Some(crate::file_drag::PreviewPress::new(
+                pane,
+                tab,
+                &entry.path,
+                event.position,
+            ))
+        } else {
+            None
+        };
         if tab.preview.is_some() {
             if blank && in_list_content(bounds, event.position) {
                 self.clear_selection(cx);
@@ -361,6 +405,7 @@ impl Workspace {
         {
             self.clear_selection(cx);
         }
+        self.preview_press = reading_press;
         cx.notify();
     }
 
@@ -498,9 +543,7 @@ impl Workspace {
                     tab.selection.clear();
                 }
                 tab.selection.add(
-                    area.indices
-                        .clone()
-                        .take_while(|&i| i < list.order.len())
+                    area.candidates(list.order.len())
                         .filter(|&i| area.contains(i))
                         .filter_map(|i| list.entry(i).map(|entry| entry.path.as_path())),
                 );

@@ -27,7 +27,7 @@ impl Editor {
         let Some(batch) = self.batch.as_mut().filter(|b| !b.selected.is_empty()) else {
             return;
         };
-        let applied = self.owner.update(cx, |ws, cx| {
+        let applied = crate::tool_window::with_main(self.main, &self.owner, cx, |ws, w, cx| {
             if ws.desktop.quick_tools.disable_tags || ws.privacy.active() {
                 return false;
             }
@@ -50,7 +50,7 @@ impl Editor {
             ws.revise_tags(Revision::Delete(&batch.selected), w, cx);
             true
         });
-        if matches!(applied, Ok(true)) {
+        if matches!(applied, Some(true)) {
             self.set_batch(false, w, cx);
         } else {
             self.scroll.set_offset(Default::default());

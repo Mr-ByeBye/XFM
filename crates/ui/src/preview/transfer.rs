@@ -7,6 +7,7 @@ pub(crate) struct Bookmark {
     #[cfg(windows)]
     pub(crate) device: Option<xfm_filesystem::virtual_file::DeviceFile>,
 
+    pub(super) font_trial: Option<(String, usize)>,
     pub(super) photo_info: bool,
     pub(super) media_info: bool,
 
@@ -36,7 +37,11 @@ impl Workspace {
         let Some(item) = self.pane_preview_item(cx) else {
             return;
         };
-        let (entry, origin, reading) = (item.entry.clone(), item.origin.clone(), item.bookmark());
+        let (entry, origin, reading) = (
+            item.entry.clone(),
+            item.origin.clone(),
+            item.transfer_bookmark(cx),
+        );
         self.preview_entry(entry, origin, Some(reading), win, cx);
     }
 
@@ -63,8 +68,15 @@ impl Bookmark {
 }
 
 impl Preview {
+    // 只在用户停靠或弹出预览时传递试字内容, 普通阅读位置不保留输入
+    fn transfer_bookmark(&self, cx: &gpui::App) -> Bookmark {
+        let mut state = self.bookmark();
+        state.font_trial = self.font_trial(cx);
+        state
+    }
     pub(crate) fn bookmark(&self) -> Bookmark {
         let mut state = self.resume.clone();
+        state.font_trial = None;
         state.photo_info = self.details.open;
         state.media_info = self.media_info.open && self.media_info_available();
         #[cfg(windows)]
@@ -130,7 +142,7 @@ impl Preview {
         let origin = self.origin.clone();
         let owner = self.owner.clone();
         let entry = self.entry.clone();
-        let position = self.bookmark();
+        let position = self.transfer_bookmark(cx);
         let confirmed = self.dock_confirm;
         let result = self.parent.update(cx, |_, w, cx| {
             owner.update(cx, |this, cx| {

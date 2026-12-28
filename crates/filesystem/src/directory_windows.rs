@@ -15,7 +15,7 @@ use windows::Win32::{
 };
 use xfm_core::{Attributes, Directory, Entry, EntryDetails, Kind};
 
-const PAGE_BYTES: usize = 32 * 1024;
+const PAGE_BYTES: usize = 64 * 1024;
 const NAME: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
 
 fn timestamp(raw: i64) -> Option<SystemTime> {
@@ -62,6 +62,16 @@ fn record(page: &[u64]) -> Option<(&FILE_FULL_DIR_INFO, &[u16], usize)> {
     Some((row, name, next / 8))
 }
 
+// record 已排除路径分隔符和冒号. 单个文件名只需找最后一个点,
+// 非 Unicode 名称交给 Path 保留原始编码
+fn extension(name: &OsStr) -> Option<OsString> {
+    let Some(text) = name.to_str() else {
+        return Path::new(name).extension().map(ToOwned::to_owned);
+    };
+    let (stem, suffix) = text.rsplit_once('.')?;
+    (!stem.is_empty() && text != "..").then(|| OsString::from(suffix))
+}
+
 fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry> {
     let attr = row.FileAttributes;
     if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -76,7 +86,7 @@ fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry
     full.push(&name);
     Some(Entry {
         path: PathBuf::from(full),
-        extension: Path::new(&name).extension().map(ToOwned::to_owned),
+        extension: extension(&name),
         name,
         hidden,
         symlink: false,
@@ -169,6 +179,28 @@ mod tests {
     use std::fs;
     use xfm_platform::Platform;
     use xfm_platform_windows::Windows;
+
+    #[test]
+    fn suffix_matches_path_for_single_components() {
+        for name in [
+            "plain",
+            ".",
+            "..",
+            ".profile",
+            "a.",
+            "a..",
+            ".a.b",
+            "资料.备份.zip",
+            "a.中文",
+        ] {
+            assert_eq!(
+                extension(OsStr::new(name)).as_deref(),
+                Path::new(name).extension()
+            );
+        }
+        let name = OsString::from_wide(&[97, 46, 0xd800]);
+        assert_eq!(extension(&name).as_deref(), Path::new(&name).extension());
+    }
 
     #[test]
     fn paged_and_standard_entries_match_including_directory_and_unicode() {

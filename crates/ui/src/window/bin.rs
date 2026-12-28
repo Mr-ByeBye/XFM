@@ -106,6 +106,8 @@ pub(crate) struct Bin {
     restore_stop: Option<Arc<AtomicBool>>,
     error: Option<String>,
     ticket: Arc<()>,
+    #[cfg(windows)]
+    empty_prompt: Option<gpui::AnyWindowHandle>,
     scroll: UniformListScrollHandle,
 }
 impl Default for Bin {
@@ -123,6 +125,8 @@ impl Default for Bin {
             restore_stop: None,
             error: None,
             ticket: Arc::default(),
+            #[cfg(windows)]
+            empty_prompt: None,
             scroll: Default::default(),
         }
     }
@@ -239,6 +243,10 @@ impl Workspace {
             return;
         }
         bin.busy = true;
+        #[cfg(windows)]
+        {
+            bin.empty_prompt = None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         bin.restore_stop = matches!(job, Some((Task::Restore, _))).then(|| stop.clone());
         bin.error = None;
@@ -299,6 +307,28 @@ impl Workspace {
                             e.to_string()
                         });
                     }
+                    #[cfg(windows)]
+                    if let Some(handle) = bin.empty_prompt.take()
+                        && bin.error.is_none()
+                        && bin.ready(Task::Empty)
+                    {
+                        let owner = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ =
+                                handle.update(cx, |_, w, cx| {
+                                    let _ =
+                                        owner.update(cx, |ws, cx| {
+                                            if ws.active == id
+                                                && ws.pane(id).tab().bin.as_ref().is_some_and(|b| {
+                                                    Arc::ptr_eq(&ticket, &b.ticket)
+                                                })
+                                            {
+                                                ws.bin_action(id, Task::Empty, w, cx);
+                                            }
+                                        });
+                                });
+                        });
+                    }
                     cx.notify()
                 } else if let Err(e) = result {
                     ws.shell_menu_feedback(&e.to_string(), cx)
@@ -308,6 +338,41 @@ impl Workspace {
         .detach();
         cx.notify()
     }
+    pub(crate) fn open_system_bin(&self, cx: &mut Context<Self>) {
+        let api = self.browser.platform.clone();
+        cx.spawn(async move |weak, cx| {
+            if let Err(e) = cx.background_spawn(async move { api.system_bin() }).await {
+                let _ = weak.update(cx, |ws, cx| ws.shell_menu_feedback(&e.to_string(), cx));
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn confirm_empty_bin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.privacy.active() || w.has_active_dialog(cx) {
+            return;
+        }
+        self.open_place(true, w, cx);
+        let id = self.active;
+        if self
+            .pane(id)
+            .tab()
+            .bin
+            .as_ref()
+            .is_some_and(|b| !b.query.is_empty())
+        {
+            self.close_filter(id, w, cx);
+        }
+        // 只允许本次完整列表返回后弹出确认框, 切换标签或再次刷新即失效
+        self.read_bin(id, cx);
+        if let Some(bin) = self.bin_mut(id)
+            && bin.busy
+        {
+            bin.empty_prompt = Some(w.window_handle());
+        }
+    }
+
     pub(crate) fn bin_details(&mut self, id: PaneId, w: &mut Window, cx: &mut Context<Self>) {
         self.bin_action(id, Task::Details, w, cx)
     }
@@ -322,13 +387,7 @@ impl Workspace {
             return;
         }
         if task == Task::Open {
-            let api = self.browser.platform.clone();
-            cx.spawn(async move |weak, cx| {
-                if let Err(e) = cx.background_spawn(async move { api.system_bin() }).await {
-                    let _ = weak.update(cx, |ws, cx| ws.shell_menu_feedback(&e.to_string(), cx));
-                }
-            })
-            .detach();
+            self.open_system_bin(cx);
             return;
         }
         if matches!(task, Task::Locate | Task::Details) {
@@ -347,59 +406,79 @@ impl Workspace {
                     ("大小", format_size(row.item.bytes)),
                     ("删除时间", row.date.clone()),
                 ];
-                let drag =
-                    crate::operations::dialog_drag::DialogDrag::named("bin-details", true, cx);
-                w.open_dialog(cx, move |d, win, cx| {
-                    let p = crate::theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
-                    let rows = div()
-                        .id("bin-property-fields")
-                        .overflow_y_scroll()
-                        .max_h((win.viewport_size().height - px(150.)).clamp(px(90.), px(275.)))
-                        .children(fields.iter().enumerate().map(|(i, (k, v))| {
-                            let text = v.clone();
-                            div()
-                                .id(("bin-field", i))
-                                .group("bin-field")
-                                .flex()
-                                .gap_2()
-                                .items_center()
-                                .min_h(px(32.))
-                                .px_1()
-                                .rounded_sm()
-                                .hover(move |d| d.bg(p.hover))
-                                .child(
-                                    div()
-                                        .w(px(86.))
-                                        .text_color(p.muted)
-                                        .flex_none()
-                                        .child(tr(k)),
-                                )
-                                .child(div().flex_1().min_w_0().child(v.clone()))
-                                .child(
-                                    div()
-                                        .id(("bin-copy", i))
-                                        .cursor_pointer()
-                                        .flex_none()
-                                        .opacity(0.55)
-                                        .group_hover("bin-field", |d| d.opacity(1.))
-                                        .child(
-                                            crate::icons::icon("copy")
-                                                .size(px(14.))
-                                                .text_color(p.muted),
-                                        )
-                                        .tooltip(|w, cx| {
-                                            gpui_component::tooltip::Tooltip::new(tr("复制"))
-                                                .build(w, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                text.clone(),
-                                            ))
-                                        }),
-                                )
-                        }));
-                    drag.standard(d, win, tr("属性"), 480., 230.).child(rows)
-                });
+                crate::tool_window::open(
+                    "bin-details",
+                    "属性",
+                    [500., 255.],
+                    [425., 205.],
+                    w,
+                    cx,
+                    move |_, cx| {
+                        crate::tool_window::content(
+                            move |win, cx| {
+                                let p = crate::theme::Palette::new(
+                                    gpui_component::Theme::global(cx).is_dark(),
+                                );
+                                let rows = div()
+                                    .id("bin-property-fields")
+                                    .overflow_y_scroll()
+                                    .max_h(
+                                        (win.viewport_size().height - px(30.))
+                                            .clamp(px(90.), px(275.)),
+                                    )
+                                    .children(fields.iter().enumerate().map(|(i, (k, v))| {
+                                        let text = v.clone();
+                                        div()
+                                            .id(("bin-field", i))
+                                            .group("bin-field")
+                                            .flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_h(px(32.))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .hover(move |d| d.bg(p.hover))
+                                            .child(
+                                                div()
+                                                    .w(px(86.))
+                                                    .text_color(p.muted)
+                                                    .flex_none()
+                                                    .child(tr(k)),
+                                            )
+                                            .child(div().flex_1().min_w_0().child(v.clone()))
+                                            .child(
+                                                div()
+                                                    .id(("bin-copy", i))
+                                                    .cursor_pointer()
+                                                    .flex_none()
+                                                    .opacity(0.55)
+                                                    .group_hover("bin-field", |d| d.opacity(1.))
+                                                    .child(
+                                                        crate::icons::icon("copy")
+                                                            .size(px(14.))
+                                                            .text_color(p.muted),
+                                                    )
+                                                    .tooltip(|w, cx| {
+                                                        gpui_component::tooltip::Tooltip::new(tr(
+                                                            "复制",
+                                                        ))
+                                                        .build(w, cx)
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                text.clone(),
+                                                            ),
+                                                        )
+                                                    }),
+                                            )
+                                    }));
+                                div().child(rows)
+                            },
+                            cx,
+                        )
+                    },
+                );
             }
             return;
         }

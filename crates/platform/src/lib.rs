@@ -4,6 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+mod menu_templates;
+#[cfg(windows)]
+pub use menu_templates::{archive_template, show_shell_command};
 mod file_ops;
 pub use file_ops::*;
 
@@ -266,16 +270,26 @@ pub trait MacStatusItem {
 }
 
 #[cfg(target_os = "macos")]
+pub type MacSubmenuLoader = std::rc::Rc<dyn Fn() -> Vec<(usize, String)>>;
+
+#[cfg(target_os = "macos")]
 pub enum MacMenuItem {
     Separator,
     Command {
+        system: bool,
         id: usize,
         title: String,
         enabled: bool,
     },
     Submenu {
+        system: bool,
         title: String,
         items: Vec<(usize, String)>,
+    },
+    // 只在本次 AppKit 菜单追踪期间按需构造, 不持有窗口或 GPUI 实体
+    ApplicationSubmenu {
+        title: String,
+        load: MacSubmenuLoader,
     },
 }
 
@@ -336,6 +350,13 @@ pub enum BackgroundAction {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShellLabel {
+    pub name: String,
+    pub submenu: bool,
+}
+
+#[cfg(windows)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ShellRow {
     pub id: u32,
@@ -357,36 +378,38 @@ pub enum PinnedHandler {
 
 #[cfg(windows)]
 impl PinnedHandler {
-    // 只用名称识别优先查询的候选来源, 命令仍需以本次实际菜单唯一匹配.
+    /// 只识别具名的候选来源, 命令仍需以本次实际菜单唯一匹配
+    /// 通用压缩模板没有记录来源, 文件名和目标格式都不能标识处理器
     pub fn for_label(label: &str) -> Option<Self> {
         let key = menu_label_key(label);
+        // 引号中的品牌可能只是目标文件名. 无法区分时保留普通菜单路径
+        if key.contains([
+            '"', '\\', '/', '\u{201c}', '\u{201d}', '\u{300c}', '\u{300d}',
+        ]) {
+            return None;
+        }
         let named = |name: &str| {
-            key.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            key.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | '_'))
                 .any(|word| word == name)
         };
-        if named("bandizip") {
-            Some(Self::Bandizip)
-        } else if named("7-zip") {
-            Some(Self::SevenZip)
-        } else if named("winrar") {
-            Some(Self::WinRar)
-        } else if matches!(key.as_str(), "send to" | "发送到" | "傳送到" | "送る") {
-            Some(Self::SendTo)
-        } else {
-            None
+        if matches!(key.as_str(), "send to" | "发送到" | "傳送到" | "送る") {
+            return Some(Self::SendTo);
+        }
+        match (named("bandizip"), named("7-zip"), named("winrar")) {
+            (true, false, false) => Some(Self::Bandizip),
+            (false, true, false) => Some(Self::SevenZip),
+            (false, false, true) => Some(Self::WinRar),
+            _ => None,
         }
     }
 }
 
-#[cfg(windows)]
-pub const EARLY_PINS: u32 = u32::MAX;
 #[cfg(windows)]
 pub const SHELL_READING: u32 = u32::MAX - 1;
 
 #[cfg(windows)]
 pub struct ShellBridge {
     pub priority: Option<PinnedHandler>,
-    pub pins: Vec<String>,
     pub rows: Box<dyn Fn(u32, Vec<ShellRow>) -> bool + Send>,
     pub choice: std::sync::mpsc::Receiver<u32>,
 }
@@ -504,6 +527,10 @@ pub fn shell_caption(label: &str) -> String {
 pub fn menu_label_key(label: &str) -> String {
     let label = label.split('\t').next().unwrap_or(label).trim();
     let display = label.replace('&', "");
+    #[cfg(windows)]
+    if let Some(template) = archive_template(&display) {
+        return template.to_owned();
+    }
     let display = display.trim_end_matches(['…', '.']);
     let without_mnemonic = display.rsplit_once('(').and_then(|(title, tail)| {
         let key = tail.strip_suffix(')')?;
@@ -535,6 +562,7 @@ pub enum DropFailure {
 }
 #[cfg(windows)]
 pub enum DropEvent {
+    Leave(DropKind),
     Rejected(DropKind, DropFailure),
     Hover(DropKind),
     Drop(DropFiles),
@@ -543,7 +571,7 @@ pub enum DropEvent {
 impl DropEvent {
     pub fn kind(&self) -> DropKind {
         match self {
-            Self::Hover(kind) | Self::Rejected(kind, _) => *kind,
+            Self::Leave(kind) | Self::Hover(kind) | Self::Rejected(kind, _) => *kind,
             Self::Drop(DropFiles::Paths(_)) => DropKind::Paths,
             Self::Drop(DropFiles::Device(_)) => DropKind::Device,
             Self::Drop(DropFiles::Virtual(_)) => DropKind::Virtual,
@@ -718,6 +746,15 @@ pub enum CloudStatus {
 }
 
 pub trait Platform: Send + Sync {
+    #[cfg(windows)]
+    fn computer_action(
+        &self,
+        _owner: std::num::NonZeroIsize,
+        _action: ComputerAction,
+    ) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     fn bucket_key(&self, _id: &str) -> io::Result<Vec<u8>> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -955,6 +992,10 @@ pub trait Platform: Send + Sync {
     fn shortcut_target(&self, _path: &Path) -> Option<String> {
         None
     }
+    #[cfg(windows)]
+    fn registered_git_executable(&self) -> Option<PathBuf> {
+        None
+    }
     fn preview_access(&self, _path: &Path) -> PreviewAccess {
         PreviewAccess::Unavailable
     }
@@ -1042,6 +1083,7 @@ pub trait Platform: Send + Sync {
         _view: std::ptr::NonNull<std::ffi::c_void>,
         _point: (f64, f64),
         _items: &[MacMenuItem],
+        _color_icons: Option<bool>,
     ) -> io::Result<Option<usize>> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -1233,9 +1275,6 @@ pub trait Platform: Send + Sync {
     fn set_taskbar_icon(&self, _handle: std::num::NonZeroIsize, _icon: TaskbarIcon) {}
 
     #[cfg(windows)]
-    fn warm_native_menu(&self, _parent: std::num::NonZeroIsize, _blocked: Vec<String>) {}
-
-    #[cfg(windows)]
     fn reset_menu_host(&self) {}
 
     #[cfg(windows)]
@@ -1258,7 +1297,9 @@ pub trait Platform: Send + Sync {
         &self,
         _samples: Vec<PathBuf>,
         _blocked: Vec<String>,
-    ) -> io::Result<Vec<String>> {
+        _background: bool,
+        _drive: bool,
+    ) -> io::Result<Vec<ShellLabel>> {
         Err(io::ErrorKind::Unsupported.into())
     }
     #[cfg(windows)]
@@ -1373,4 +1414,13 @@ pub trait Platform: Send + Sync {
     fn open_terminal(&self, _directory: &Path, _kind: TerminalKind) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerAction {
+    MapDrive,
+    DisconnectDrive,
+    Manage,
+    Rename,
 }

@@ -98,7 +98,7 @@ fn main_view(root: &Root, cx: &App) -> Option<Entity<Workspace>> {
 }
 
 // 设置窗口同样以 Root 为根视图, 退出和从 Dock 恢复都需要定位文件管理窗口
-fn main_window(cx: &App) -> Option<gpui::WindowHandle<Root>> {
+pub(crate) fn main_window(cx: &App) -> Option<gpui::WindowHandle<Root>> {
     #[cfg(target_os = "macos")]
     if let Some(handle) = cx.active_window().and_then(|w| w.downcast::<Root>())
         && handle
@@ -215,7 +215,9 @@ pub(crate) fn set_application_menus(cx: &App, station: bool, tags: bool) {
             name: xfm_core::tr("操作").into(),
             items: vec![
                 MenuItem::action(xfm_core::tr("批量重命名..."), BatchRename),
+                MenuItem::action(xfm_core::tr("解散文件夹..."), DissolveFolders),
                 MenuItem::action(xfm_core::tr("空间分析"), AnalyzeSpace),
+                MenuItem::action(xfm_core::tr("查找重复文件"), FindDuplicates),
                 MenuItem::action(xfm_core::tr("文件校验值"), FileChecksum),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu {
@@ -666,9 +668,7 @@ pub struct Workspace {
     pub(crate) windows_shell_menu_follows_theme: bool,
     pub(crate) windows_shell_terminals: bool,
     pub(crate) hidden_native_menu_items: Vec<String>,
-    #[cfg(windows)]
     pub(crate) menu_order: Vec<String>,
-    #[cfg(windows)]
     pub(crate) menu_groups: std::collections::BTreeMap<String, String>,
     #[cfg(windows)]
     pub(crate) menu_health: crate::settings::MenuHealth,
@@ -705,8 +705,11 @@ pub struct Workspace {
     #[cfg(target_os = "macos")]
     pub(crate) quick_look: crate::preview::quick_look::QuickLook,
     preview_pane: preview_pane::PaneState,
+    pub(crate) tool_windows: Vec<gpui::WindowHandle<Root>>,
     pub(crate) preview_handle: Option<gpui::WindowHandle<Root>>,
     pub(crate) update: crate::settings::update::State,
+    pub(crate) selection_details: bool,
+    pub(crate) updater: crate::settings::update::Updater,
     pub(crate) update_dismissed: bool,
     pub(crate) settings: Option<gpui::WindowHandle<Root>>,
     pub(crate) sidebar_visible: bool,
@@ -727,8 +730,11 @@ pub struct Workspace {
     #[cfg(windows)]
     pub(crate) device_clip: Option<computer::device::DeviceClip>,
     pub file_drag: Option<crate::file_drag::FileDrag>,
+    pub(crate) preview_press: Option<crate::file_drag::PreviewPress>,
     #[cfg(windows)]
     pub(crate) incoming: crate::file_drag::DropState,
+    pub footer_bounds: [crate::file_drag::ListBounds; 3],
+    pub(crate) favorite_bounds: crate::file_drag::ListBounds,
     pub list_bounds: [crate::file_drag::ListBounds; 3],
     pub(crate) name_bounds: [crate::file_list::NameBounds; 3],
     pub watches: [crate::watch::WatchSlot; 2],
@@ -820,9 +826,7 @@ impl Workspace {
             windows_shell_menu_follows_theme,
             windows_shell_terminals,
             hidden_native_menu_items,
-            #[cfg(windows)]
             menu_order,
-            #[cfg(windows)]
             menu_groups,
             #[cfg(windows)]
             menu_blocked,
@@ -832,6 +836,17 @@ impl Workspace {
             macos,
             ..
         } = session.load.session;
+        #[cfg(windows)]
+        let (menu_order, menu_groups, hidden_native_menu_items) = {
+            let (mut order, mut groups, mut hidden) =
+                (menu_order, menu_groups, hidden_native_menu_items);
+            crate::context_menu::windows::layout::migrate_archive_items(
+                &mut order,
+                &mut groups,
+                &mut hidden,
+            );
+            (order, groups, hidden)
+        };
         let mut marks = crate::marks::Marks::from_saved(file_marks);
         marks.restore_recent(recent_files, &desktop.view);
         let home_directory = home_directory.filter(|path| path.is_absolute());
@@ -907,7 +922,6 @@ impl Workspace {
                     #[cfg(windows)]
                     {
                         this.check_portable_devices(true, cx);
-                        this.prepare_native_menu(window);
                     }
                 }
             }),
@@ -979,9 +993,7 @@ impl Workspace {
             windows_shell_menu_follows_theme,
             windows_shell_terminals,
             hidden_native_menu_items,
-            #[cfg(windows)]
             menu_order,
-            #[cfg(windows)]
             menu_groups,
             #[cfg(windows)]
             menu_health: crate::settings::MenuHealth::new(menu_blocked, menu_checked),
@@ -1014,6 +1026,8 @@ impl Workspace {
             photo_engines: Default::default(),
             thumbnails,
             update: Default::default(),
+            selection_details: false,
+            updater: Default::default(),
             update_dismissed: false,
             settings: None,
             popup_windows,
@@ -1024,6 +1038,7 @@ impl Workspace {
             #[cfg(target_os = "macos")]
             quick_look: Default::default(),
             preview_pane: Default::default(),
+            tool_windows: Vec::new(),
             preview_handle: None,
             sidebar_visible,
             sidebar_width: sidebar_width.clamp(theme::MIN_SIDEBAR, 520.),
@@ -1043,8 +1058,11 @@ impl Workspace {
             #[cfg(windows)]
             device_clip: None,
             file_drag: None,
+            preview_press: None,
             #[cfg(windows)]
             incoming: Default::default(),
+            footer_bounds: Default::default(),
+            favorite_bounds: Default::default(),
             list_bounds: Default::default(),
             name_bounds: Default::default(),
             watches: Default::default(),
@@ -2019,17 +2037,41 @@ impl Workspace {
             && !tab.search.active()
             && tab.search.error.is_none()
             && !tab.virtual_location();
+        let highlight = stats && self.highlight_footer(id);
+        let footer = self.footer_bounds[id.index()].clone();
+        let zone = div().relative();
+        #[cfg(target_os = "macos")]
+        let zone = zone.when(
+            stats && tab.navigation.pending().is_none() && id != PaneId::Results,
+            |zone| {
+                let target = tab.id;
+                let directory = tab.path().to_owned();
+                zone.drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(p.selected))
+                    .on_drop(cx.listener(move |ws, files: &gpui::ExternalPaths, w, cx| {
+                        // Finder 投放沿用列表的复制规则, 避免目录变化后误投到新位置
+                        if ws.over_footer(id, w.mouse_position())
+                            && ws.pane(id).tab().path() == directory
+                        {
+                            ws.drop_finder_files(id, target, None, files.paths(), w, cx);
+                        }
+                    }))
+            },
+        );
         panel.child(content).child(
-            div()
+            zone
+                .when(stats && tab.navigation.pending().is_none(),|d|d
+                    .drag_over::<collection::StationDrag>(move|style,_,_,_|style.bg(p.selected))
+                    .on_drop(cx.listener(move|ws,drag:&collection::StationDrag,w,cx|ws.drop_station(drag,id,w,cx)))
+                    .child(gpui::canvas(move |b,_,_|footer.set(Some(b)),|_,(),_,_|{}).absolute().top_0().left_0().size_full()))
                 .flex()
                 .items_center()
                 .px(theme::INSET)
                 .h(theme::FOOTER)
                 .flex_shrink_0()
                 .font(theme::numeric_font())
-                .bg(p.header)
+                .bg(if highlight {p.selected}else{p.header})
                 .border_t_1()
-                .border_color(p.border)
+                .border_color(if highlight{p.accent}else{p.border})
                 .text_size(theme::SMALL_TEXT)
                 .text_color(p.muted)
                 .gap(theme::INSET)
@@ -2103,7 +2145,7 @@ impl Workspace {
                                 })
                                 .to_string(),
                                 format!("{}", count),
-                                format!("{}", tab.selection_count()),
+                                format!("{}", self.selection_count_for_bar(id, cx)),
                                 tab.search.drive_status().to_string(),
                                 hidden.to_string(),
                                 warning.to_string(),
@@ -2123,6 +2165,7 @@ impl Workspace {
                             })
                     }
                 }))
+                .when(stats && !busy, |d| d.children(self.git_footer(id, width)))
                 .children(self.instant_button(id, cx)),
         )
     }
@@ -2180,6 +2223,61 @@ impl Workspace {
             .child(format!("{percent}%"))
     }
 
+    fn selected_details(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let tab = self.pane(self.active).tab();
+        let entry = tab.listing.as_ref().and_then(|list| {
+            tab.selection
+                .cursor()
+                .and_then(|path| list.row_for(path))
+                .and_then(|n| list.entry(n))
+        });
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(theme::INSET)
+            .px(theme::INSET)
+            .py_1()
+            .bg(p.header)
+            .border_t_1()
+            .border_color(p.border)
+            .text_color(p.text);
+        if let Some(file) = entry {
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(file.path.display().to_string()),
+                )
+                .when_some(file.size, |d, n| d.child(xfm_core::format_size(n)))
+                .when_some(file.modified, |d, m| {
+                    d.child(
+                        chrono::DateTime::<chrono::Local>::from(m)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string(),
+                    )
+                });
+        } else {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .text_color(p.muted)
+                    .child(xfm_core::tr("选择文件以查看详细信息")),
+            );
+        }
+        row.child(
+            Button::new("close-details")
+                .xsmall()
+                .ghost()
+                .child(crate::icons::icon("close").size(px(13.)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.selection_details = false;
+                    cx.notify()
+                })),
+        )
+    }
     fn panel_selection(&self, id: PaneId) -> gpui::Stateful<Div> {
         let tab = self.pane(id).tab();
         if let Some(error) = self.panel_error(id) {
@@ -2239,7 +2337,10 @@ impl Workspace {
         }
         !exclusive_page(
             tab.path(),
-            self.desktop.dashboard.enabled && self.desktop.dashboard.exclusive,
+            self.desktop.dashboard.enabled
+                && tab
+                    .dashboard_exclusive
+                    .unwrap_or(self.desktop.dashboard.exclusive),
             self.desktop.view.computer_exclusive,
         )
     }
@@ -2265,6 +2366,7 @@ fn exclusive_layout_follows_only_the_selected_page() {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dual = self.dual_visible();
+        self.sync_git(dual, cx);
         if !dual {
             self.list_bounds[self.active.other().index()].set(None);
             self.stack_bounds.set(None);
@@ -2296,11 +2398,24 @@ impl Render for Workspace {
         let drag_action = self.drag_action_label(window);
         let compact_footer = window.viewport_size().width < px(1120.);
         let task_status = operations::task_status(self, None, compact_footer, cx);
+        let footer_crowded =
+            task_status.is_some() || drag_action.is_some() || self.backup.error.is_some();
         let footer_hint = drag_action
             .or(self
                 .session_save_failed
                 .then_some(xfm_core::tr("无法保存会话配置")))
-            .or(self.session_warning);
+            .or(self.session_warning)
+            .or(self
+                .backup
+                .error
+                .is_some()
+                .then_some(xfm_core::tr("请检查备份与还原")));
+        let backup_hint = footer_hint.is_some_and(|hint| {
+            hint == xfm_core::tr("请检查备份与还原")
+                || hint == xfm_core::tr("上次退出时备份失败, 请检查备份目录")
+                || hint == xfm_core::tr("备份成功, 部分旧备份未能清理")
+        });
+
         let p = self.palette;
         if self.toolbar_settings.separate_results
             && !self.pane(PaneId::Results).tab().search.active()
@@ -2443,12 +2558,19 @@ impl Render for Workspace {
         } else {
             files = files.child(self.panel(self.active, left, window, cx));
         }
+        // 分栏先用上一帧的状态栏位置计算拖放高亮, 本帧预绘制时只登记仍可见的区域
+        for footer in &self.footer_bounds {
+            footer.set(None);
+        }
         let docked = self.dock_tools(files, dock, dock_width, window, cx);
         main = main.child(if let Some(frame) = frame {
             self.wrap_preview(docked, frame, cx)
         } else {
             docked
         });
+        if !self.sidebar_visible {
+            self.favorite_bounds.set(None);
+        }
         if self.sidebar_visible {
             let side = if self.sidebar_right() {
                 main = main.child(sidebar::render(self, sidebar, cx));
@@ -2494,6 +2616,7 @@ impl Render for Workspace {
             .key_context(
                 if self.marks.brush.is_some()
                     || self.file_drag.is_some()
+                    || self.preview_press.is_some()
                     || (cfg!(windows) && self.marquee.is_some())
                 {
                     "Xfm XfmDraggingFile"
@@ -2628,6 +2751,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FileDetails, w, cx| {
                 this.show_inspector(crate::inspector::Tool::FileDetails, None, w, cx)
             }))
+            .on_action(cx.listener(|this, _: &FindDuplicates, w, cx| this.show_duplicates(w, cx)))
             .on_action(cx.listener(|this, _: &AnalyzeSpace, w, cx| {
                 this.show_inspector(crate::inspector::Tool::AnalyzeSpace, None, w, cx)
             }))
@@ -2710,6 +2834,15 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &NavigateForward, window, cx| this.step(true, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &DuplicateWindow, w, cx| this.duplicate_window(w, cx)))
+            .on_action(cx.listener(|this, _: &FitColumns, w, cx| {
+                let id = this.active;
+                for col in this.columns(id) {
+                    this.fit_column(id, col.key, w)
+                }
+                this.remember(w);
+                cx.notify()
+            }))
             .on_action(cx.listener(|this, _: &NavigateUp, window, cx| this.up(window, cx)))
             .on_action(cx.listener(|this, _: &RefreshDirectory, window, cx| {
                 this.refresh_directory(this.file_target(), window, cx);
@@ -2787,6 +2920,7 @@ impl Render for Workspace {
                     cx,
                 )
             }))
+            .on_action(cx.listener(|this, _: &DissolveFolders, w, cx| this.dissolve_folders(w, cx)))
             .on_action(cx.listener(|this, _: &BatchRename, window, cx| {
                 this.file_command(
                     this.file_target(),
@@ -2864,6 +2998,9 @@ impl Render for Workspace {
                 main.relative()
                     .children(Root::render_notification_layer(window, cx)),
             )
+            .when(self.selection_details && !self.privacy.active(), |d| {
+                d.child(self.selected_details(cx))
+            })
             .child(
                 div()
                     .flex()
@@ -2907,7 +3044,6 @@ impl Render for Workspace {
                         },
                     )
                     .children(self.privacy_footer(cx))
-                    .children(self.update_notice(cx))
                     .when(
                         !self.desktop.view.hide_collection
                             && self.desktop.quick_tools.footer.collection
@@ -2921,6 +3057,11 @@ impl Render for Workspace {
                     .children(footer_hint.map(|hint| {
                         div()
                             .id("footer-hint")
+                            .when(backup_hint, |d| {
+                                d.cursor_pointer().on_click(
+                                    cx.listener(|ws, _, w, cx| ws.open_backup_settings(w, cx)),
+                                )
+                            })
                             .flex()
                             .items_center()
                             .min_w_0()
@@ -2943,6 +3084,7 @@ impl Render for Workspace {
                                 })),
                         )
                     })
+                    .children(self.update_notice(compact_footer || footer_crowded, cx))
                     .child(self.footer_buttons(cx)),
             )
             .children(self.queue_panel(window, cx))
@@ -2999,6 +3141,9 @@ impl Workspace {
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.protect_tool_writes(cx) {
+            return false;
+        }
         if self.protect_zip(true, window, cx, |ws, w, cx| {
             if ws.request_close(w, cx) {
                 w.remove_window();
@@ -3011,6 +3156,7 @@ impl Workspace {
             && self.mac_window_action(window, xfm_platform::MacWindowAction::Hide)
         {
             self.remember(window);
+            self.close_tools(cx);
             self.close_preview(cx);
             self.close_settings(cx);
             return false;

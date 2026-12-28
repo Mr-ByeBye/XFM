@@ -1,125 +1,146 @@
 use super::*;
 use gpui_component::input::Input;
+use xfm_core::tr;
 use xfm_platform::menu_label_key as key;
 
+#[cfg(target_os = "macos")]
+use crate::context_menu::layout;
 #[cfg(windows)]
+use crate::context_menu::windows::layout;
 mod editor;
+mod plan;
+#[cfg(windows)]
+mod samples;
 #[derive(Default)]
 pub(super) struct Catalog {
     labels: Vec<String>,
-    selected: Option<(bool, String)>,
     loading: bool,
     #[cfg(windows)]
     pub(super) decision: Option<String>,
     #[cfg(windows)]
     pub(super) detail: Option<String>,
+    #[cfg(windows)]
+    mixed_parents: bool,
+    #[cfg(windows)]
+    submenus: std::collections::HashSet<String>,
+    #[cfg(target_os = "macos")]
+    applications: Option<gpui::Task<()>>,
     failed: bool,
-    #[cfg(windows)]
     sample: String,
-    #[cfg(windows)]
     editor: editor::Editor,
 }
 
 impl Catalog {
     pub(super) fn reset_selection(&mut self) {
-        self.selected = None;
+        self.editor.at = None;
+        self.editor.origin = plan::Origin::All;
+    }
+    pub(super) fn search_changed(&mut self) {
+        self.editor
+            .source_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.editor.at = None;
+        self.editor.revision = self.editor.revision.wrapping_add(1);
     }
 }
+
 impl Settings {
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     pub(super) fn load_catalog(&mut self, cx: &mut Context<Self>) {
-        if self.catalog.loading {
-            return;
-        }
+        use plan::Scope;
+        use xfm_core::Kind;
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let main = owner.read(cx);
-        let tab = main.pane(main.active).tab();
-        let platform = main.browser.platform.clone();
-        let mut paths = vec![if tab.virtual_location() {
-            main.home().to_owned()
+        cx.notify();
+        let ws = owner.read(cx);
+        let tab = ws.pane(ws.active).tab();
+        let scope = self.catalog.editor.scope;
+        let list = tab.visible();
+        let selected = tab.selection.paths().next().and_then(|path| {
+            let list = list?;
+            list.entry(list.row_for(path)?)
+        });
+        let kind = match scope {
+            Scope::All | Scope::Current => match selected {
+                Some(entry) if entry.kind == Kind::Directory => Scope::Folder,
+                Some(_) => Scope::File,
+                None => Scope::Blank,
+            },
+            other => other,
+        };
+        self.catalog.applications = None;
+        self.catalog.loading = false;
+        self.catalog.reset_selection();
+        self.catalog.search_changed();
+        self.catalog.editor.kind = kind;
+        self.catalog.editor.multi =
+            matches!(scope, Scope::All | Scope::Current) && tab.selection.len() > 1;
+        let native = ws.macos_settings.native_menu && ws.active != PaneId::Results;
+        self.catalog.labels = if native && scope == Scope::All {
+            ws.mac_app_labels.clone()
         } else {
-            tab.path().to_owned()
-        }];
-        if let Some(path) = tab.selection.paths().next() {
-            paths.push(path.to_owned());
-        }
-        if let Some(list) = tab.visible() {
-            // 只取一个当前类型的文件样本,不遍历大目录.
-            let first_file = list
-                .directory
-                .entries
-                .iter()
-                .take(128)
-                .find(|e| e.kind == xfm_core::Kind::File);
-            if let Some(entry) = first_file
-                && !paths.contains(&entry.path)
-            {
-                paths.push(entry.path.clone());
-            }
-        }
-        self.catalog.sample = paths
-            .iter()
-            .skip(1)
-            .filter_map(|p| p.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if let Ok(exe) = std::env::current_exe() {
-            paths.push(exe);
-        }
-        let blocked = main.menu_health.ids();
-        let mut labels = platform.recent_shell_labels();
-        use crate::context_menu::windows::layout;
-        labels.extend(
-            layout::order(&owner.read(cx).menu_order)
-                .iter()
-                .filter(|s| *s != "|")
-                .map(|id| layout::title(id)),
-        );
-        // 静态命令先显示, 即使系统扩展读取失败也可以管理
-        self.catalog.labels.clone_from(&labels);
-        self.catalog.loading = true;
-        self.catalog.selected = None;
-        let (tx, rx) = async_channel::bounded(1);
-        let launched = std::thread::Builder::new()
-            .name("xfm-menu-catalog".into())
-            .spawn(move || {
-                let _ = tx.try_send(platform.shell_labels(paths, blocked));
-            });
-        if launched.is_err() {
-            self.catalog.loading = false;
-            self.catalog.failed = true;
-            cx.notify();
+            Vec::new()
+        };
+        self.catalog.sample = if native { "macOS" } else { "XFM" }.into();
+        // 仅在编辑菜单时采样一个本地文件, 不扫描目录, 不从设置读取应用路径
+        if !native
+            || kind != Scope::File
+            || self.catalog.editor.multi
+            || tab.virtual_location()
+            || ws.privacy.active()
+        {
             return;
         }
-        cx.spawn(async move |weak, cx| {
-            let result = rx.recv().await;
+        let sample = selected
+            .filter(|entry| entry.kind == Kind::File)
+            .or_else(|| {
+                if scope != Scope::File {
+                    return None;
+                }
+                list?
+                    .directory
+                    .entries
+                    .iter()
+                    .take(128)
+                    .find(|entry| entry.kind == Kind::File && !entry.symlink)
+            });
+        let Some(sample) = sample.filter(|entry| {
+            !entry.symlink
+                && crate::browser::drive_for(&ws.browser.places, &entry.path)
+                    != Some(xfm_platform::DriveKind::Network)
+        }) else {
+            if scope == Scope::File {
+                self.catalog.sample = tr("请先在文件列表中选择一个文件").into();
+            }
+            return;
+        };
+        let path = sample.path.clone();
+        self.catalog.sample = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let platform = ws.browser.platform.clone();
+        self.catalog.loading = true;
+        let job = cx.background_spawn(async move {
+            let mut apps = platform.mac_open_with_apps(&path);
+            apps.sort_unstable();
+            apps.chunk_by(|a, b| a.0 == b.0)
+                .filter(|chunk| chunk.len() == 1)
+                .take(128)
+                .map(|chunk| chunk[0].0.clone())
+                .collect::<Vec<_>>()
+        });
+        self.catalog.applications = Some(cx.spawn(async move |weak, cx| {
+            let labels = job.await;
             let _ = weak.update(cx, |this, cx| {
                 this.catalog.loading = false;
-                this.catalog.failed = true;
-                if let Ok(Ok(names)) = result {
-                    this.catalog.failed = names.is_empty();
-                    labels.extend(names);
-                }
-                let mut seen = std::collections::HashSet::new();
-                labels.retain(|text| seen.insert(key(text)));
                 this.catalog.labels = labels;
+                this.catalog.search_changed();
                 cx.notify();
             });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn load_catalog(&mut self, cx: &mut Context<Self>) {
-        if let Some(owner) = self.owner.upgrade() {
-            self.catalog.labels = owner.read(cx).mac_menu_labels();
-            self.catalog.selected = None;
-            cx.notify();
-        }
+        }));
     }
 
     fn transfer(
@@ -132,266 +153,55 @@ impl Settings {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
+        #[cfg(windows)]
+        let label = xfm_platform::archive_template(&label).map_or(label, str::to_owned);
         let mut saved = owner.read(cx).hidden_native_menu_items.clone();
         let name = key(&label);
         if name.is_empty() {
             return;
         }
-        saved.retain(|item| key(item) != name);
+        saved.retain(|item| {
+            key(item) != name && (!cfg!(windows) || key(item) != key(&format!("XFM - {label}")))
+        });
         if !hidden {
-            saved.push(label.clone());
+            saved.push(label);
         }
-        if !self.catalog.labels.iter().any(|item| key(item) == name) {
-            self.catalog.labels.push(label);
-        }
-        self.catalog.selected = None;
         self.apply(Change::HiddenNativeMenuItems(saved), window, cx);
     }
 
-    fn menu_column(
-        &self,
-        hidden: bool,
-        labels: Vec<String>,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let title = if hidden {
-            xfm_core::tr("已隐藏")
-        } else {
-            xfm_core::tr("可用菜单项")
-        };
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(theme::GAP)
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{title} ({})", labels.len())),
-            )
-            .child(
-                div()
-                    .id(("menu-list", usize::from(hidden)))
-                    .h(px(260.))
-                    .overflow_y_scroll()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.canvas)
-                    .rounded(theme::RADIUS)
-                    .when(labels.is_empty(), |list| {
-                        list.child(div().p(theme::INSET).text_color(p.muted).child(if hidden {
-                            xfm_core::tr("尚未隐藏菜单项")
-                        } else if self.catalog.loading {
-                            xfm_core::tr("正在读取系统菜单")
-                        } else {
-                            xfm_core::tr("暂无可用项")
-                        }))
-                    })
-                    .children(labels.into_iter().enumerate().map(|(i, label)| {
-                        let selected = self
-                            .catalog
-                            .selected
-                            .as_ref()
-                            .is_some_and(|(side, name)| *side == hidden && *name == label);
-                        div()
-                            .id((
-                                if hidden {
-                                    "hidden-label"
-                                } else {
-                                    "visible-label"
-                                },
-                                i,
-                            ))
-                            .min_h(theme::ROW)
-                            .py(px(3.))
-                            .flex()
-                            .items_center()
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .when(selected, |item| item.bg(p.selected).text_color(p.accent))
-                            .when(!selected, |item| item.hover(|style| style.bg(p.hover)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(label.clone()),
-                            )
-                            .on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, window, cx| {
-                                    if event.click_count() == 2 {
-                                        this.transfer(hidden, label.clone(), window, cx);
-                                    } else {
-                                        this.catalog.selected = Some((hidden, label.clone()));
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                    })),
-            )
-    }
-
     pub(super) fn menu_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
-        #[cfg(windows)]
-        {
-            self.edit_layout(p, cx)
-        }
-        #[cfg(not(windows))]
-        {
-            self.visibility(p, cx)
-        }
-    }
-    fn visibility(&self, p: Palette, cx: &Context<Self>) -> Div {
         let Some(owner) = self.owner.upgrade() else {
             return div();
         };
-        let hidden = owner.read(cx).hidden_native_menu_items.clone();
-        let keys = hidden
-            .iter()
-            .map(|s| key(s))
-            .collect::<std::collections::HashSet<_>>();
-        let available = self
-            .catalog
-            .labels
-            .iter()
-            .filter(|s| !keys.contains(&key(s)))
-            .filter(|s| {
-                #[cfg(windows)]
-                {
-                    !s.starts_with("XFM - ") && !crate::context_menu::windows::layout::builtin(s)
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = s;
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        let buttons = div()
-            .flex()
-            .flex_col()
-            .gap(theme::GAP)
-            .children([false, true].map(|side| {
-                Button::new(if side { "menu-restore" } else { "menu-hide" })
-                    .small()
-                    .outline()
-                    .child(crate::icons::icon(if side { "back" } else { "forward" }))
-                    .tooltip(if side {
-                        xfm_core::tr("恢复选中项")
-                    } else {
-                        xfm_core::tr("隐藏选中项")
-                    })
-                    .disabled(self.catalog.selected.as_ref().is_none_or(|v| v.0 != side))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some((hidden, label)) = this.catalog.selected.clone()
-                            && hidden == side
-                        {
-                            this.transfer(hidden, label, window, cx);
-                        }
-                    }))
-            }));
+        let choices = [None, Some(false), Some(true)];
+        let view = &owner.read(cx).desktop.view;
+        let current = if view.hide_menu_icons {
+            Some(choices.len())
+        } else {
+            choices
+                .iter()
+                .position(|choice| *choice == view.menu_color_icons)
+        };
         div()
-            .flex()
-            .flex_col()
-            .p(theme::INSET)
-            .gap(theme::INSET)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::GAP)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(p.muted)
-                            .child(xfm_core::tr(
-                                "点击箭头或双击移动菜单项, 右侧项目仅在 XFM 中隐藏, 修改立即保存",
-                            )),
+            .child(setting_row(
+                tr("右键菜单图标"),
+                tr("仅影响文件和文件夹的右键菜单"),
+                p,
+                RadioGroup::horizontal("menu-icon-style")
+                    .children(
+                        [tr("跟随外观"), tr("线框"), tr("彩色"), tr("无图标")]
+                            .map(|name| Radio::new(name).small().label(name)),
                     )
-                    .child(
-                        Button::new("sync-shell")
-                            .small()
-                            .flex_shrink_0()
-                            .outline()
-                            .label(xfm_core::tr("重新读取"))
-                            .disabled(self.catalog.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx))),
-                    ),
-            )
-            .map(|d| {
-                #[cfg(windows)]
-                let d = d.child(
-                    div()
-                        .text_size(theme::SMALL_TEXT)
-                        .text_color(p.muted)
-                        .whitespace_normal()
-                        .child(if self.catalog.sample.is_empty() {
-                            xfm_core::tr("系统菜单采样包含当前目录和 XFM").to_owned()
-                        } else {
-                            format!(
-                                "{} · {}",
-                                xfm_core::tr("系统菜单采样包含当前目录和 XFM"),
-                                self.catalog.sample
-                            )
-                        }),
-                );
-                d
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::GAP)
-                    .child(self.menu_column(false, available, p, cx))
-                    .child(buttons)
-                    .child(self.menu_column(true, hidden, p, cx)),
-            )
-            .child(
-                div()
-                    .text_color(if self.catalog.failed {
-                        p.error
-                    } else {
-                        p.muted
-                    })
-                    .text_size(theme::SMALL_TEXT)
-                    .child(if self.catalog.failed {
-                        xfm_core::tr("部分菜单读取失败, 请重新读取或按名称补充")
-                    } else if cfg!(windows) {
-                        xfm_core::tr("包含 XFM 命令和 Windows 菜单项, 可选中文件后重新读取系统菜单")
-                    } else {
-                        xfm_core::tr("包含 AppKit 菜单命令和最近打开的应用列表, 可按名称补充")
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::GAP)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.hidden_menu_input).small()),
-                    )
-                    .child(
-                        Button::new("manual-hide")
-                            .small()
-                            .outline()
-                            .label(xfm_core::tr("按名称隐藏"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let label =
-                                    this.hidden_menu_input.read(cx).value().trim().to_owned();
-                                this.transfer(false, label, window, cx);
-                                this.hidden_menu_input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                            })),
-                    ),
-            )
+                    .selected_index(current)
+                    .on_click(cx.listener(move |this, index, w, cx| {
+                        if *index == choices.len() {
+                            this.apply(Change::HideMenuIcons, w, cx);
+                        } else if let Some(&choice) = choices.get(*index) {
+                            this.apply(Change::MenuIconStyle(choice), w, cx);
+                        }
+                    })),
+            ))
+            .child(divider(p))
+            .child(self.edit_layout(p, cx))
     }
 }

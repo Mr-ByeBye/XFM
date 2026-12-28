@@ -300,6 +300,49 @@ impl Record {
     }
 }
 
+pub(crate) fn member(
+    file: &mut (impl Read + Seek),
+    r: &Record,
+    end: u64,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    if r.flags() & 1 != 0 || r.size > limit || r.packed > limit || r.offset >= end {
+        return None;
+    }
+    file.seek(SeekFrom::Start(r.offset)).ok()?;
+    let mut h = [0; 30];
+    file.read_exact(&mut h).ok()?;
+    if &h[..4] != b"PK\x03\x04"
+        || word(&h, 6).ok()? != r.flags()
+        || word(&h, 8).ok()? != r.method()
+        || usize::from(word(&h, 26).ok()?) != r.name.len()
+    {
+        return None;
+    }
+    let mut name = vec![0; r.name.len()];
+    file.read_exact(&mut name).ok()?;
+    let offset = file
+        .seek(SeekFrom::Current(i64::from(word(&h, 28).ok()?)))
+        .ok()?;
+    if name != r.name || offset.checked_add(r.packed)? > end {
+        return None;
+    }
+    let mut src = file.take(r.packed);
+    let mut data = Vec::with_capacity(r.size as usize);
+    match r.method() {
+        0 if r.size == r.packed => src.read_to_end(&mut data).ok()?,
+        8 => flate2::read::DeflateDecoder::new(src)
+            .take(r.size + 1)
+            .read_to_end(&mut data)
+            .ok()?,
+        _ => return None,
+    };
+    if data.len() as u64 != r.size || crc32fast::hash(&data) != r.crc() {
+        return None;
+    }
+    Some(data)
+}
+
 pub(crate) fn index(bytes: &[u8], cancel: &dyn Fn() -> bool) -> io::Result<Index> {
     let dir = Directory::read(&mut io::Cursor::new(bytes), cancel)?;
     let mut entries = Vec::with_capacity(dir.count);

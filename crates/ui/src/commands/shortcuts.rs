@@ -14,7 +14,18 @@ pub(crate) struct Shortcut {
 pub(super) fn new_default(id: &str) -> bool {
     matches!(
         id,
-        "NewWorkspace"
+        "TabNumber1"
+            | "TabNumber2"
+            | "TabNumber3"
+            | "TabNumber4"
+            | "TabNumber5"
+            | "TabNumber6"
+            | "TabNumber7"
+            | "TabNumber8"
+            | "TabNumber9"
+            | "SelectionDetails"
+            | "ExpandSelectionTree"
+            | "NewWorkspace"
             | "PasteMoveItems"
             | "ManageWorkspaces"
             | "CommandPalette"
@@ -32,6 +43,16 @@ pub(super) fn new_default(id: &str) -> bool {
             | "RedoFile"
             | "ListContextMenu.alternate"
             | "ExtendedListMenu"
+            | "DuplicateWindow"
+            | "FitColumns"
+            | "ZoomWindow"
+            | "RecycleSelected"
+            | "RecycleSelected.alternate"
+            | "NavigateUp.backspace"
+            | "FocusAddress.alternate"
+            | "FocusAddress.f4"
+            | "FocusSearch.f3"
+            | "FocusSearch.alternate"
     )
 }
 
@@ -56,6 +77,52 @@ pub(crate) fn preview_keys(overrides: &Overrides) -> [&str; 2] {
 }
 
 impl Shortcut {
+    pub(crate) fn native(&self) -> bool {
+        let base = self.id.split('.').next().unwrap_or_default();
+        base.starts_with("TabNumber")
+            || super::views::is_view(base)
+            || matches!(
+                base,
+                "NewDirectoryTab"
+                    | "CloseDirectoryTab"
+                    | "NextDirectoryTab"
+                    | "PreviousDirectoryTab"
+                    | "DuplicateWindow"
+                    | "ZoomWindow"
+                    | "FitColumns"
+                    | "FocusAddress"
+                    | "NavigateBack"
+                    | "NavigateForward"
+                    | "NavigateUp"
+                    | "RefreshDirectory"
+                    | "TogglePreviewPane"
+                    | "FocusSearch"
+                    | "SelectAll"
+                    | "CreateFolder"
+                    | "RenameItem"
+                    | "CutItems"
+                    | "CopyItems"
+                    | "PasteItems"
+                    | "UndoFile"
+                    | "RedoFile"
+                    | "ClearSelection"
+                    | "ExtendedListMenu"
+                    | "ListContextMenu"
+                    | "OpenSelection"
+                    | "OpenDirectorySelection"
+                    | "FileDetails"
+                    | "DeleteSelected"
+                    | "PermanentDelete"
+                    | "RecycleSelected"
+                    | "ExpandSelectionTree"
+                    | "SelectionDetails"
+                    | "CycleFocus"
+                    | "CancelInlineRename"
+                    | "CancelFileDrag"
+            )
+            || base.starts_with("Row")
+            || base.starts_with("Extend")
+    }
     pub fn value<'a>(&'a self, overrides: &'a Overrides) -> &'a str {
         assigned(&self.id, &self.default, overrides)
     }
@@ -74,6 +141,8 @@ fn title(action: &str, key: &str) -> &'static str {
         "QuickPreview" => xfm_core::tr("快速预览"),
         "AlternatePreview" => xfm_core::tr("使用另一种方式预览"),
         "FileDetails" => xfm_core::tr("属性"),
+        "DissolveFolders" => xfm_core::tr("解散文件夹"),
+        "FindDuplicates" => xfm_core::tr("查找重复文件"),
         "AnalyzeSpace" => xfm_core::tr("空间分析"),
         "FileChecksum" => xfm_core::tr("文件校验值"),
         "BrowseComputer" => xfm_core::tr("此电脑"),
@@ -90,6 +159,22 @@ fn title(action: &str, key: &str) -> &'static str {
         "CloseDirectoryTab" => xfm_core::tr("关闭标签页"),
         "NextDirectoryTab" => xfm_core::tr("下一标签页"),
         "PreviousDirectoryTab" => xfm_core::tr("上一标签页"),
+        "DuplicateWindow" => xfm_core::tr("在新窗口打开当前目录"),
+        "TabNumber1" => xfm_core::tr("切换到标签页 1"),
+        "TabNumber2" => xfm_core::tr("切换到标签页 2"),
+        "TabNumber3" => xfm_core::tr("切换到标签页 3"),
+        "TabNumber4" => xfm_core::tr("切换到标签页 4"),
+        "TabNumber5" => xfm_core::tr("切换到标签页 5"),
+        "TabNumber6" => xfm_core::tr("切换到标签页 6"),
+        "TabNumber7" => xfm_core::tr("切换到标签页 7"),
+        "TabNumber8" => xfm_core::tr("切换到标签页 8"),
+        "TabNumber9" => xfm_core::tr("切换到标签页 9"),
+        "SelectionDetails" => xfm_core::tr("显示 / 隐藏详细信息窗格"),
+        "ExpandSelectionTree" => xfm_core::tr("在树形列表展开选中目录"),
+        "CycleFocus" => xfm_core::tr("循环切换窗口控件"),
+        "ZoomWindow" => xfm_core::tr("最大化或还原窗口"),
+        "FitColumns" => xfm_core::tr("自动调整所有列宽"),
+        "FocusAddress" if key == "f4" || key == "alt-d" => xfm_core::tr("聚焦地址栏(备用)"),
         "FocusAddress" => xfm_core::tr("聚焦地址栏"),
         "NavigateBack" => xfm_core::tr("后退"),
         "NavigateForward" => xfm_core::tr("前进"),
@@ -114,6 +199,9 @@ fn title(action: &str, key: &str) -> &'static str {
         "ToggleTools" => xfm_core::tr("显示 / 隐藏工具面板"),
         "ToggleCollection" => xfm_core::tr("显示 / 隐藏文件驿站"),
         "AddToCollection" => xfm_core::tr("加入文件驿站"),
+        "FocusSearch" if key == "f3" || key == "ctrl-e" => {
+            xfm_core::tr("搜索当前目录及子目录(备用)")
+        }
         "FocusSearch" => xfm_core::tr("搜索当前目录及子目录"),
         "FocusFilter" => xfm_core::tr("聚焦搜索栏"),
         "CloseFilter" => xfm_core::tr("清除搜索"),
@@ -191,7 +279,12 @@ pub(crate) fn catalog() -> Vec<Shortcut> {
             } else {
                 action
             };
-            let id = if seen.insert(action) {
+            let id = if matches!(
+                (action, default.as_str()),
+                ("NavigateUp", "backspace") | ("FocusSearch", "f3") | ("FocusAddress", "f4")
+            ) {
+                format!("{action}.{default}")
+            } else if seen.insert(action) {
                 action.to_owned()
             } else {
                 format!("{action}.alternate")
@@ -588,6 +681,21 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn windows_commands_respect_existing_keys() {
+        let entries = catalog();
+        let item = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(item("TabNumber2").default, "");
+        assert_eq!(item("ToggleDual").default, "ctrl-2");
+        assert!(!item("ToggleDual").native());
+        assert!(item("SelectionDetails").native());
+        let saved = Overrides::from([("OpenSettings".into(), "ctrl-1".into())]);
+        assert_eq!(item("TabNumber1").value(&saved), "");
+        assert_eq!(item("TabNumber9").value(&saved), "ctrl-9");
+        assert_eq!(item("SwitchPane").default, "f6");
+        assert_eq!(item("FocusFilter").default, "ctrl-f");
+    }
     #[test]
     fn every_action_has_a_distinct_editable_slot() {
         let entries = catalog();

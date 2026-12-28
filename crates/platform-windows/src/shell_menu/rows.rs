@@ -16,7 +16,12 @@ struct Item {
     enabled: bool,
 }
 
-pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, pins: &[String]) -> Result<u32> {
+fn valid_command(command: u32, end: u32, is_background: bool) -> bool {
+    (FIRST_SHELL..end).contains(&command)
+        || (is_background && background::action(command).is_some())
+}
+
+pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, is_background: bool) -> Result<u32> {
     let mut table = Vec::new();
     let mut parent = 0;
     let mut menu = ctx.root;
@@ -24,8 +29,6 @@ pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, pins: &[String]) -> Res
     // 同一 STA 内同步发送初始化消息给私有 owner, 在菜单及子类销毁前结束所有读取.
     loop {
         let mut rows = Vec::new();
-        let priority = parent == 0 && !pins.is_empty();
-        let mut early = Vec::new();
         unsafe {
             for pos in 0..GetMenuItemCount(Some(menu)).min(LIMIT as i32) {
                 if table.len() >= LIMIT {
@@ -42,18 +45,14 @@ pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, pins: &[String]) -> Res
                 let command = GetMenuItemID(menu, pos);
                 if !separator
                     && (label.trim().is_empty()
-                        || (!submenu
-                            && !(FIRST_SHELL..ctx.end).contains(&command)
-                            && background::action(command).is_none()))
+                        || (!submenu && !valid_command(command, ctx.end, is_background)))
                 {
                     continue;
                 }
                 let enabled = !separator
                     && flags & (MF_DISABLED.0 | MF_GRAYED.0) == 0
                     && (!submenu || depth < 6);
-                let pinned =
-                    priority && !separator && pins.contains(&xfm_platform::menu_label_key(&label));
-                let verb = if (!priority || pinned) && !separator && !submenu && command < ctx.end {
+                let verb = if !separator && !submenu && (FIRST_SHELL..ctx.end).contains(&command) {
                     verb(ctx.context, command).unwrap_or_default()
                 } else {
                     String::new()
@@ -67,38 +66,18 @@ pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, pins: &[String]) -> Res
                     enabled,
                 });
                 let id = table.len() as u32 + if submenu { SUB } else { 0 };
-                let row = ShellRow {
+                rows.push(ShellRow {
                     id,
                     label,
                     verb,
                     submenu,
                     enabled,
                     checked: flags & MF_CHECKED.0 != 0,
-                };
-                if pinned {
-                    early.push(row.clone())
-                }
-                rows.push(row);
-            }
-        }
-        // 先完成固定项的命令查询. 不等其他扩展逐项返回 GetCommandString.
-        // 两次回包共用本次 table, 提前收到的选择仍须在下面复核.
-        if priority {
-            if !early.is_empty() {
-                host::pins(early)?;
-            }
-            for (row, item) in rows.iter_mut().zip(&table) {
-                if !row.submenu
-                    && !row.label.is_empty()
-                    && item.command < ctx.end
-                    && !pins.contains(&xfm_platform::menu_label_key(&row.label))
-                {
-                    row.verb = verb(ctx.context, item.command).unwrap_or_default();
-                }
+                });
             }
         }
         let id = host::present(parent, rows)?;
-        if id == 0 {
+        if id == 0 || id >= 2 * SUB {
             return Ok(0);
         }
         let Some(&item) = table.get(((id & 0xffff) as usize).wrapping_sub(1)) else {
@@ -132,5 +111,20 @@ pub(super) fn choose(hwnd: HWND, ctx: &MenuMessages<'_>, pins: &[String]) -> Res
                 Some(LPARAM(item.pos as isize)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_commands_cannot_claim_xfm_or_background_ids() {
+        for id in [0, 13, COPY_PATH, REVEAL, 0x7100, SUB, u32::MAX] {
+            assert!(!valid_command(id, 13, false));
+        }
+        assert!(valid_command(FIRST_SHELL, 13, false));
+        assert!(valid_command(12, 13, false));
+        assert!(valid_command(0x7100, 13, true));
     }
 }

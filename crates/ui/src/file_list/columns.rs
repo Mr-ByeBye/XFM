@@ -14,7 +14,7 @@ fn minimum(key: SortKey) -> f32 {
         Modified | Created | Accessed => 128.,
         Size => 72.,
         Parent | LinkTarget => 144.,
-        Tags | Dimensions | Duration => 96.,
+        GitStatus | Tags | Dimensions | Duration => 96.,
         Extension | Attributes => 86.,
         Kind => 66.,
         FullPath | RelativePath | Sha256 | Sha512 | Md5 | Blake3 | Sha1 => 200.,
@@ -249,6 +249,30 @@ impl Render for ColumnGhost {
     }
 }
 
+fn menu_columns(
+    prefs: &xfm_core::FolderViews,
+    shown: &[SortKey],
+    tags: bool,
+    search: bool,
+) -> Vec<SortKey> {
+    let Some(custom) = prefs.header_columns() else {
+        return header_columns(shown, tags, search);
+    };
+    let mut keys = Vec::new();
+    for column in custom {
+        let key = column.key;
+        if (tags || key != Tags)
+            && (!cfg!(target_os = "macos") || crate::folder_views::portable_column(key))
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    if !keys.contains(&Name) {
+        keys.insert(0, Name);
+    }
+    keys
+}
 fn header_columns(shown: &[SortKey], tags: bool, search: bool) -> Vec<SortKey> {
     // 先按列表顺序显示已选列, 再按设置页的常规分类补齐可选项
     let mut keys = shown
@@ -539,16 +563,16 @@ impl Layout {
                     .into_iter()
                     .map(|c| c.key)
                     .collect::<Vec<_>>();
-                (
-                    header_columns(
-                        &shown,
-                        !ws.desktop.quick_tools.disable_tags,
-                        tab.search.active() || id == PaneId::Results,
-                    ),
-                    shown,
-                    tab.id,
-                    tab.path().to_owned(),
-                )
+                let mut menu = menu_columns(
+                    &ws.desktop.view.folders,
+                    &shown,
+                    !ws.desktop.quick_tools.disable_tags,
+                    tab.search.active() || id == PaneId::Results,
+                );
+                if !ws.desktop.git_enabled() {
+                    menu.retain(|&key| key != GitStatus);
+                }
+                (menu, shown, tab.id, tab.path().to_owned())
             }) else {
                 return menu;
             };
@@ -584,29 +608,28 @@ impl Layout {
                 });
             }
             let view = view.clone();
-            menu.separator()
-                .item(
-                    PopupMenuItem::new(xfm_core::tr("恢复默认列")).on_click(move |_, w, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            let slot = this.column_slot(id);
-                            if slot != 2 && !this.pane(id).tab().search.active() {
-                                let mut r = this.capture_folder(id);
-                                r.view.columns = defaults(false);
-                                r.options.tag_column = None;
-                                r.options.align.clear();
-                                this.install_folder(id, r, w, cx);
-                            }
-                            this.write_columns(id, slot, Vec::new());
-                            if slot != 2 {
-                                this.panes[id.index()].column_weights = xfm_core::DEFAULT_COLUMNS;
-                            }
-                            this.panes[id.index()]
-                                .column_scroll
-                                .set_offset(Default::default());
-                            this.finish_columns(id, w, cx);
-                        });
-                    }),
-                )
+            crate::folder_views::column_schemes(menu.separator(), view.clone(), id, w, cx).item(
+                PopupMenuItem::new(xfm_core::tr("恢复默认列")).on_click(move |_, w, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let slot = this.column_slot(id);
+                        if slot != 2 && !this.pane(id).tab().search.active() {
+                            let mut r = this.capture_folder(id);
+                            r.view.columns = defaults(false);
+                            r.options.tag_column = None;
+                            r.options.align.clear();
+                            this.install_folder(id, r, w, cx);
+                        }
+                        this.write_columns(id, slot, Vec::new());
+                        if slot != 2 {
+                            this.panes[id.index()].column_weights = xfm_core::DEFAULT_COLUMNS;
+                        }
+                        this.panes[id.index()]
+                            .column_scroll
+                            .set_offset(Default::default());
+                        this.finish_columns(id, w, cx);
+                    });
+                }),
+            )
         })
     }
 }
@@ -621,6 +644,15 @@ impl Workspace {
     }
 
     pub(crate) fn columns(&self, id: PaneId) -> Vec<DetailColumn> {
+        let mut columns = self.configured_columns(id);
+        if !self.desktop.git_enabled() {
+            columns.retain(|c| c.key != GitStatus);
+        }
+        columns
+    }
+
+    // 编辑列方案时保留暂时隐藏的列和列宽
+    pub(crate) fn configured_columns(&self, id: PaneId) -> Vec<DetailColumn> {
         let mut columns = self.saved_columns(id);
         let tab = self.pane(id).tab();
         let choice = self
@@ -656,17 +688,21 @@ impl Workspace {
     }
 
     fn saved_columns(&self, id: PaneId) -> Vec<DetailColumn> {
+        normalized(
+            self.saved_column_keys(id),
+            self.column_slot(id) == PaneId::Results.index(),
+        )
+    }
+
+    pub(super) fn saved_column_keys(&self, id: PaneId) -> &[DetailColumn] {
         let slot = self.column_slot(id);
         if slot != PaneId::Results.index()
             && !self.pane(id).tab().search.active()
             && let Some(v) = self.desktop.view.directory_view(self.pane(id).tab().path())
         {
-            return normalized(&v.columns, false);
+            return &v.columns;
         }
-        normalized(
-            &self.desktop.view.detail_columns[slot],
-            slot == PaneId::Results.index(),
-        )
+        &self.desktop.view.detail_columns[slot]
     }
 
     fn write_columns(&mut self, id: PaneId, slot: usize, cols: Vec<DetailColumn>) {
@@ -679,7 +715,7 @@ impl Workspace {
 
     fn finish_columns(&mut self, id: PaneId, w: &mut Window, cx: &mut Context<Self>) {
         let key = self.pane(id).tab().sort.key;
-        if !self.columns(id).iter().any(|c| c.key == key) {
+        if !self.configured_columns(id).iter().any(|c| c.key == key) {
             self.sort_by(id, Name, w, cx);
         } else {
             self.remember(w);
@@ -695,7 +731,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut cols = self.columns(id);
+        let mut cols = self.configured_columns(id);
         let slot = self.column_slot(id);
         let (Some(i), Some(j)) = (
             cols.iter().position(|c| c.key == from),
@@ -717,7 +753,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if key == Name {
+        if key == Name || (key == GitStatus && !self.desktop.git_enabled()) {
             return;
         }
         if key == Tags && !self.pane(id).tab().search.active() && id != PaneId::Results {
@@ -736,7 +772,7 @@ impl Workspace {
             return;
         }
         let slot = self.column_slot(id);
-        let mut cols = self.columns(id);
+        let mut cols = self.configured_columns(id);
         if let Some(i) = cols.iter().position(|c| c.key == key) {
             cols.remove(i);
         } else {
@@ -748,13 +784,18 @@ impl Workspace {
 
     pub(crate) fn set_column_width(&mut self, id: PaneId, key: SortKey, width: f32) {
         let slot = self.column_slot(id);
-        let mut cols = self.columns(id);
+        let mut cols = self.configured_columns(id);
         // 固定分隔线左侧已经排好的列, 避免剩余宽度重新分配时拖动位置漂移
         if let Some(index) = cols.iter().position(|c| c.key == key) {
             if cols[..index].iter().any(|c| c.width.is_none()) {
                 let viewport = self.pane(id).column_scroll.bounds().size.width;
                 let layout = Layout::new(self, id, viewport.into());
-                for (c, (_, w)) in cols[..index].iter_mut().zip(layout.cells) {
+                let git_enabled = self.desktop.git_enabled();
+                for (c, (_, w)) in cols[..index]
+                    .iter_mut()
+                    .filter(|c| git_enabled || c.key != GitStatus)
+                    .zip(layout.cells)
+                {
                     c.width = Some(w.round() as u16);
                 }
             }
@@ -820,6 +861,28 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn header_set_is_independent_of_shown_columns() {
+        let mut prefs = xfm_core::FolderViews::default();
+        let shown = [Name, Modified, Kind];
+        let keys = vec![Name, Size, Tags, Size]
+            .into_iter()
+            .map(|key| xfm_core::DetailColumn { key, width: None })
+            .collect();
+        prefs.header_sets.push(("photos".into(), keys));
+        assert!(menu_columns(&prefs, &shown, false, false).contains(&Kind));
+        prefs.header_set = Some("photos".into());
+        assert_eq!(
+            menu_columns(&prefs, &shown, true, false),
+            vec![Name, Size, Tags]
+        );
+        assert_eq!(menu_columns(&prefs, &shown, false, true), vec![Name, Size]);
+        prefs.header_sets.clear();
+        assert_eq!(
+            menu_columns(&prefs, &shown, false, false),
+            header_columns(&shown, false, false)
+        );
+    }
 
     #[test]
     fn automatic_tags_follow_name_and_preserve_manual_width_and_position() {
@@ -880,10 +943,12 @@ mod tests {
         assert_eq!(inline_columns(580., 13), 11);
         assert_eq!(inline_columns(200., 12), 0);
         assert_eq!(inline_columns(900., keys.len()), keys.len());
-        // Mac 不提供 Windows 所有者列, 此例正好占满 12 行. 再加路径列时两端都必须折叠
-        assert_eq!(keys.len(), if cfg!(windows) { 13 } else { 12 });
+        // 保留原来的高度边界测试, 加入 Git 后两个平台均须折叠
+        assert_eq!(keys.iter().filter(|&&k| k == GitStatus).count(), 1);
+        assert_eq!(keys.len(), if cfg!(windows) { 14 } else { 13 });
+        assert_eq!(inline_columns(600., keys.len()), 11);
         assert_eq!(
-            inline_columns(600., keys.len()),
+            inline_columns(600., keys.len() - 1),
             if cfg!(windows) { 11 } else { 12 }
         );
         let overflow = header_columns(&[Name, Duration, Size, Rating, FullPath], false, false);

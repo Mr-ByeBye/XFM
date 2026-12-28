@@ -22,7 +22,7 @@ fn format_limit(ext: &str) -> (usize, &'static str) {
             128 * MIB,
             tr("无法读取 PDF, 可能已加密, 损坏或超过 128 MiB"),
         )
-    } else if matches!(ext, "docx" | "xlsx" | "pptx") {
+    } else if xfm_core::office_family(ext).is_some() {
         (
             32 * MIB,
             tr("无法读取目录或文档, 文件可能已加密, 损坏或超出预览限制"),

@@ -36,7 +36,7 @@ mod detach;
 pub(crate) mod groups;
 mod pair;
 mod viewport;
-use xfm_core::{TabClose, TabColor, TabOutlines};
+use xfm_core::{TabButton, TabClose, TabColor, TabOutlines};
 
 use crate::{
     icons::icon,
@@ -123,18 +123,26 @@ impl HitAreas {
     }
 }
 
-impl Workspace {
-    pub(crate) fn tab_at(&self, pane: PaneId, cursor: Point<Pixels>) -> Option<usize> {
-        let areas = self.tab_targets[pane.index()].borrow();
-        areas.strip.filter(|strip| strip.contains(&cursor))?;
-        if !areas.scroll.bounds().contains(&cursor) {
+impl HitAreas {
+    pub(crate) fn tab_at(&self, cursor: Point<Pixels>) -> Option<usize> {
+        self.strip.filter(|strip| strip.contains(&cursor))?;
+        if !self.scroll.bounds().contains(&cursor) {
             return None;
         }
-        areas
-            .tabs
+        let offset = self.axis(cursor);
+        self.tabs
             .iter()
-            .find(|tab| areas.axis(cursor) >= tab.left && areas.axis(cursor) < tab.right)
+            .find(|tab| offset >= tab.left && offset < tab.right)
             .map(|tab| tab.id)
+    }
+}
+
+impl Workspace {
+    pub(crate) fn tab_at(&self, pane: PaneId, cursor: Point<Pixels>) -> Option<usize> {
+        self.tab_targets[pane.index()]
+            .try_borrow()
+            .ok()?
+            .tab_at(cursor)
     }
 
     pub(crate) fn move_tab_drag(&mut self, cursor: Point<Pixels>, cx: &mut Context<Self>) {
@@ -451,6 +459,7 @@ pub(crate) fn render(
         };
     }
     let scroll = targets.borrow().scroll.clone();
+    let file_target = workspace.highlight_drop_tab(id);
     let drop = workspace
         .tab_drag
         .as_ref()
@@ -534,204 +543,214 @@ pub(crate) fn render(
         } else {
             8.
         };
-        div()
-            .id(("directory-tab", tab_id))
-            .when(
-                tab.path().is_absolute()
-                    && !tab.virtual_location()
-                    && !tab.search.active()
-                    && tab.preview.is_none(),
-                |d| {
-                    d.drag_over::<crate::window::network::ObjectDrag>(move |s, _, _, _| {
-                        s.bg(p.selected)
-                    })
-                    .on_drop(cx.listener(
-                        move |ws, drag: &crate::window::network::ObjectDrag, _, cx| {
-                            ws.drop_objects(drag, id, tab_id, cx)
-                        },
-                    ))
-                },
-            )
-            .when(vertical, |d| d.w_full().min_w_0().overflow_hidden())
-            .when(hover_close, |d| d.group("directory-tab"))
-            .relative()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .h(theme::TAB_HEIGHT)
-            .pl(px(if left { 7. } else { 8. }))
-            .pr(px(end_padding - if right { 1. } else { 0. }))
-            .border_t_1()
-            .pb(px(1.))
-            .border_color(if outlined {
-                p.border
-            } else {
-                p.border.opacity(0.)
-            })
-            .when(left, |d| d.border_l_1())
-            .when(right, |d| d.border_r_1())
-            .when(
-                outlined && (first || outlines == TabOutlines::Selected),
-                |d| d.rounded_tl(theme::RADIUS),
-            )
-            .when(
-                outlined && (last || outlines == TabOutlines::Selected),
-                |d| d.rounded_tr(theme::RADIUS),
-            )
-            .when(vertical, |d| {
-                d.rounded_none()
-                    .border_0()
-                    .when(outlined, |b| b.border_b_1())
-                    .pl(px(if group_color.is_some() { 17. } else { 8. }))
-                    .pr(px(end_padding))
-            })
-            .text_color(if selected { p.text } else { p.muted })
-            .cursor_default()
-            .when(!selected, |d| d.hover(|h| h.bg(p.hover)))
-            .when(selected, |d| {
-                d.bg(p.selected_tab_background(vertical, active)).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .map(|line| {
-                            if vertical {
-                                line.bottom_0().w(px(3.))
-                            } else {
-                                line.right_0().h(px(2.))
-                            }
-                        })
-                        .bg(indicator),
-                )
-            })
-            .child(
+        let item = div().id(("directory-tab", tab_id));
+        #[cfg(target_os = "macos")]
+        let item = item.when_some(tab.drop_folder(), |d, path| {
+            let directory = path.to_owned();
+            d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(p.selected))
+                .on_drop(cx.listener(move |ws, files: &gpui::ExternalPaths, w, cx| {
+                    ws.drop_finder_files(id, tab_id, Some(&directory), files.paths(), w, cx);
+                }))
+        });
+        item.when(
+            tab.path().is_absolute()
+                && !tab.virtual_location()
+                && !tab.search.active()
+                && tab.preview.is_none(),
+            |d| {
+                d.drag_over::<crate::window::network::ObjectDrag>(move |s, _, _, _| {
+                    s.bg(p.selected)
+                })
+                .on_drop(cx.listener(
+                    move |ws, drag: &crate::window::network::ObjectDrag, _, cx| {
+                        ws.drop_objects(drag, id, tab_id, cx)
+                    },
+                ))
+            },
+        )
+        .when(vertical, |d| d.w_full().min_w_0().overflow_hidden())
+        .when(hover_close, |d| d.group("directory-tab"))
+        .relative()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(theme::TAB_HEIGHT)
+        .pl(px(if left { 7. } else { 8. }))
+        .pr(px(end_padding - if right { 1. } else { 0. }))
+        .border_t_1()
+        .pb(px(1.))
+        .border_color(if outlined {
+            p.border
+        } else {
+            p.border.opacity(0.)
+        })
+        .when(left, |d| d.border_l_1())
+        .when(right, |d| d.border_r_1())
+        .when(
+            outlined && (first || outlines == TabOutlines::Selected),
+            |d| d.rounded_tl(theme::RADIUS),
+        )
+        .when(
+            outlined && (last || outlines == TabOutlines::Selected),
+            |d| d.rounded_tr(theme::RADIUS),
+        )
+        .when(vertical, |d| {
+            d.rounded_none()
+                .border_0()
+                .when(outlined, |b| b.border_b_1())
+                .pl(px(if group_color.is_some() { 17. } else { 8. }))
+                .pr(px(end_padding))
+        })
+        .text_color(if selected { p.text } else { p.muted })
+        .cursor_default()
+        .when(!selected && file_target != Some(tab_id), |d| {
+            d.hover(|h| h.bg(p.hover))
+        })
+        .when(selected, |d| {
+            d.bg(p.selected_tab_background(vertical, active)).child(
                 div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(16.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .when(hover_close, |b| {
-                                        b.group_hover("directory-tab", |s| s.opacity(0.))
-                                    })
-                                    .child(
-                                        if matches!(symbol, "folder" | "disk")
-                                            && tab.analysis.is_none()
-                                            && !tab.locked
-                                            && let Some(row) = clouds.root(tab.path())
-                                        {
-                                            clouds.glyph(row, 16.)
-                                        } else {
-                                            icon(symbol)
-                                                .monochrome(tab.color != TabColor::Default)
-                                                .text_color(
-                                                    if tab.locked_path.is_some()
-                                                        && tab.color == TabColor::Default
-                                                    {
-                                                        p.accent
-                                                    } else if root && tab.color == TabColor::Default
-                                                    {
-                                                        p.muted
-                                                    } else {
-                                                        color
-                                                    },
-                                                )
-                                                .into_any_element()
-                                        },
-                                    ),
-                            )
-                            .when(hover_close, |b| {
-                                b.child(
-                                    div()
-                                        .absolute()
-                                        .opacity(0.)
-                                        .group_hover("directory-tab", |s| s.opacity(1.))
-                                        .child(close(cx)),
-                                )
-                            }),
-                    )
-                    .when(root && tab.locked_path.is_none() && tab.locked, |b| {
-                        b.child(
-                            icon("lock")
-                                .monochrome(tab.color != TabColor::Default)
-                                .size(px(11.))
-                                .text_color(color),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .map(|d| {
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .map(|line| {
                         if vertical {
-                            d.flex_1().min_w_0()
+                            line.bottom_0().w(px(3.))
                         } else {
-                            d.max_w(px(232.))
+                            line.right_0().h(px(2.))
                         }
                     })
-                    .when_some(group_color, |label, color| {
-                        label.border_b_1().border_color(color)
-                    })
-                    .truncate()
-                    .when(tab.color != TabColor::Default, |label| {
-                        label.text_color(color)
-                    })
-                    .child(workspace.tab_title(tab)),
+                    .bg(indicator),
             )
-            .when(show_tips, |tab| {
-                tab.tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                })
-            })
-            .when(close_mode == TabClose::Always, |d| d.child(close(cx)))
-            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
-                if this.tab_drag.as_ref().is_some_and(|drag| drag.moved) {
-                    return;
-                }
-                let Some(index) = this.pane(id).tabs.iter().position(|tab| tab.id == tab_id) else {
-                    return;
-                };
-                if click.click_count() == 2 && this.desktop.view.double_click_close {
-                    this.close_tab(id, index, window, cx);
-                } else {
-                    this.switch_tab(id, index, window, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    if can_close
-                        && let Some(index) =
-                            this.pane(id).tabs.iter().position(|tab| tab.id == tab_id)
-                    {
-                        this.close_tab(id, index, w, cx);
+        })
+        .when(file_target == Some(tab_id), |d| {
+            d.bg(p.selected).border_color(p.accent)
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(16.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .when(hover_close, |b| {
+                                    b.group_hover("directory-tab", |s| s.opacity(0.))
+                                })
+                                .child(
+                                    if matches!(symbol, "folder" | "disk")
+                                        && tab.analysis.is_none()
+                                        && !tab.locked
+                                        && let Some(row) = clouds.root(tab.path())
+                                    {
+                                        clouds.glyph(row, 16.)
+                                    } else {
+                                        icon(symbol)
+                                            .monochrome(tab.color != TabColor::Default)
+                                            .text_color(
+                                                if tab.locked_path.is_some()
+                                                    && tab.color == TabColor::Default
+                                                {
+                                                    p.accent
+                                                } else if root && tab.color == TabColor::Default {
+                                                    p.muted
+                                                } else {
+                                                    color
+                                                },
+                                            )
+                                            .into_any_element()
+                                    },
+                                ),
+                        )
+                        .when(hover_close, |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .opacity(0.)
+                                    .group_hover("directory-tab", |s| s.opacity(1.))
+                                    .child(close(cx)),
+                            )
+                        }),
+                )
+                .when(root && tab.locked_path.is_none() && tab.locked, |b| {
+                    b.child(
+                        icon("lock")
+                            .monochrome(tab.color != TabColor::Default)
+                            .size(px(11.))
+                            .text_color(color),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .map(|d| {
+                    if vertical {
+                        d.flex_1().min_w_0()
+                    } else {
+                        d.max_w(px(232.))
                     }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
-                    this.tab_drag = Some(TabDrag {
-                        source: id,
-                        id: tab_id,
-                        origin: event.position,
-                        cursor: event.position,
-                        edge_scroll: None,
-                        moved: false,
-                        destination: None,
-                    });
-                }),
-            )
+                })
+                .when_some(group_color, |label, color| {
+                    label.border_b_1().border_color(color)
+                })
+                .truncate()
+                .when(tab.color != TabColor::Default, |label| {
+                    label.text_color(color)
+                })
+                .child(workspace.tab_title(tab)),
+        )
+        .when(show_tips, |tab| {
+            tab.tooltip(move |w, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+            })
+        })
+        .when(close_mode == TabClose::Always, |d| d.child(close(cx)))
+        .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+            if this.tab_drag.as_ref().is_some_and(|drag| drag.moved) {
+                return;
+            }
+            let Some(index) = this.pane(id).tabs.iter().position(|tab| tab.id == tab_id) else {
+                return;
+            };
+            if click.click_count() == 2 && this.desktop.view.double_click_close {
+                this.close_tab(id, index, window, cx);
+            } else {
+                this.switch_tab(id, index, window, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                if can_close
+                    && let Some(index) = this.pane(id).tabs.iter().position(|tab| tab.id == tab_id)
+                {
+                    this.close_tab(id, index, w, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                this.tab_drag = Some(TabDrag {
+                    source: id,
+                    id: tab_id,
+                    origin: event.position,
+                    cursor: event.position,
+                    edge_scroll: None,
+                    moved: false,
+                    destination: None,
+                });
+            }),
+        )
     });
     let view = cx.weak_entity();
     let switcher = view.clone();
@@ -862,23 +881,59 @@ pub(crate) fn render(
                         .child(viewport::arrow(id, true, overflow.right, show_tips, cx))
                 })
                 .child(more)
-                .when(!workspace.desktop.view.hide_column_button, |d| {
-                    let tab = pane.tab();
-                    let disabled = !tab.can_columns();
-                    d.child(
-                        strip_button("tab-columns", "columns", 17., cx)
-                            .when(show_tips, |b| b.tooltip(tab.columns_tip(cx)))
-                            .selected(tab.columns_active())
-                            .disabled(disabled)
-                            .when(disabled, |b| b.opacity(0.42))
-                            .on_click(
-                                cx.listener(move |ws, _, w, cx| ws.toggle_columns(id, w, cx)),
-                            ),
-                    )
-                })
-                .when(!workspace.desktop.view.hide_tree_button, |d| {
-                    d.child(tree_button(id, pane.tab(), targets, cx))
-                })
+                .children(
+                    workspace
+                        .toolbar_settings
+                        .tab_buttons()
+                        .into_iter()
+                        .filter_map(|button| {
+                            let tab = pane.tab();
+                            let view = &workspace.desktop.view;
+                            match button {
+                                TabButton::Display if view.tab_display => {
+                                    use gpui_component::menu::DropdownMenu;
+                                    let symbol = if tab.columns_active() {
+                                        "columns"
+                                    } else {
+                                        tab.display.item().0
+                                    };
+                                    Some(
+                                        strip_button("tab-display", symbol, 17., cx)
+                                            .disabled(
+                                                tab.analysis.is_some()
+                                                    || xfm_core::is_bin(tab.path()),
+                                            )
+                                            .when(show_tips, |b| {
+                                                b.tooltip(xfm_core::tr("切换显示方式"))
+                                            })
+                                            .dropdown_menu_with_anchor(
+                                                gpui::Corner::TopRight,
+                                                workspace.display_menu(id, cx),
+                                            )
+                                            .into_any_element(),
+                                    )
+                                }
+                                TabButton::Columns if !view.hide_column_button => {
+                                    let disabled = !tab.can_columns();
+                                    Some(
+                                        strip_button("tab-columns", "columns", 17., cx)
+                                            .when(show_tips, |b| b.tooltip(tab.columns_tip(cx)))
+                                            .selected(tab.columns_active())
+                                            .disabled(disabled)
+                                            .when(disabled, |b| b.opacity(0.42))
+                                            .on_click(cx.listener(move |ws, _, w, cx| {
+                                                ws.toggle_columns(id, w, cx)
+                                            }))
+                                            .into_any_element(),
+                                    )
+                                }
+                                TabButton::Tree if !view.hide_tree_button => Some(
+                                    tree_button(id, tab, targets.clone(), cx).into_any_element(),
+                                ),
+                                _ => None,
+                            }
+                        }),
+                )
                 .when(!follow, |d| d.child(plus())),
         )
         .when_some(

@@ -32,7 +32,10 @@ impl Workspace {
             self.shell_menu_feedback(xfm_core::tr("当前无法拖入, 未复制"), cx);
             return;
         };
-        let source = self.pane(id).tab().path().to_owned();
+        let Some(source) = self.pane(id).tabs.iter().find(|t| t.id == tab) else {
+            return;
+        };
+        let source = source.path().to_owned();
         let platform = self.browser.platform.clone();
         let target = parent.clone();
         self.open_wait_feedback(xfm_core::tr("正在接收附件..."), cx);
@@ -65,7 +68,7 @@ impl Workspace {
             let _=weak.update_in(cx,|ws,w,cx|{
                 if ws.privacy.active() {cx.background_spawn(async move{drop(result)}).detach();return}
                 match result{
-                    Ok(files) if ws.pane(id).tab().id==tab && ws.pane(id).tab().path()==source && ws.operations.can_transfer()=>{
+                    Ok(files) if ws.pane(id).tabs.iter().any(|t| t.id == tab && t.path() == source && t.navigation.pending().is_none() && !t.virtual_location() && !t.search.active()) && ws.operations.can_transfer()=>{
                         ws.enqueue_staged(files,parent,w,cx);
                     }
                     other=>{

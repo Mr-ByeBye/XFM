@@ -17,6 +17,7 @@ fn item(action: Action, label: &'static str) -> PopupMenuItem {
         ),
         CopyList => ("view-list", ""),
         Add => ("plus", ""),
+        AddFolder => ("folder", ""),
         Rename => ("rename", "f2"),
         Replace => ("swap", ""),
         Remove => ("trash", "delete"),
@@ -96,6 +97,7 @@ impl Preview {
                 }
                 if can(Add) {
                     actions.push((Add, "添加文件", true));
+                    actions.push((AddFolder, "添加文件夹", true));
                     if row.is_some() {
                         actions.extend([
                             (Rename, "重命名", can(Rename)),

@@ -3,7 +3,30 @@ use crate::window::toolbar::{
     ROW_BREAK, auto_rows, can_add_gap, can_add_separator, fix_rows, insert_gap, insert_separator,
     is_fixed, is_gap, is_separator, ordered, remove_gap, reposition,
 };
-use xfm_core::ToolbarSettings;
+use xfm_core::{TabButton, ToolbarSettings};
+
+struct TabDrag {
+    button: TabButton,
+    index: usize,
+}
+
+struct TabPreview(&'static str, &'static str, Palette);
+
+impl Render for TabPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(theme::INSET)
+            .py_1()
+            .rounded(theme::RADIUS)
+            .bg(self.2.selected)
+            .text_color(self.2.text)
+            .child(icon(self.0).size(px(16.)))
+            .child(self.1)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Edit {
@@ -122,53 +145,110 @@ impl Settings {
                 .w(px(108.))
                 .flex_none()
         };
-        let row = || div().flex().items_center().gap_2().py_2();
+        let order = toolbar.tab_buttons();
+        let row = || div().flex().items_center().gap_2().h(px(36.));
         let mut body = div().px(theme::INSET).pb_2().child(
             row()
                 .text_color(p.muted)
-                .child(div().flex_1().child(tr("按钮")))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tr("按钮"))
+                        .when(order != TabButton::DEFAULT, |d| {
+                            d.child(
+                                Button::new("reset-tab-order")
+                                    .xsmall()
+                                    .ghost()
+                                    .text_color(p.accent)
+                                    .label(tr("恢复默认顺序"))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        let Some(owner) = s.owner.upgrade() else {
+                                            return;
+                                        };
+                                        let mut opts = owner.read(cx).toolbar_settings.clone();
+                                        opts.tab_button_order.clear();
+                                        s.apply(Change::ToolbarLayout(opts), w, cx)
+                                    })),
+                            )
+                        }),
+                )
                 .child(cell().child(tr("标签栏")))
                 .child(cell().child(tr("工具栏"))),
         );
-        for (tree, id, label, tab, bar) in [
-            (
-                true,
-                "tree",
-                "树形列表",
-                !view.hide_tree_button,
-                toolbar.show_tree,
-            ),
-            (
-                false,
-                "columns",
-                "分栏浏览",
-                !view.hide_column_button,
-                toolbar.show_columns,
-            ),
-        ] {
-            let key = if tree {
-                visibility::OptionKey::TreeButton
-            } else {
-                visibility::OptionKey::ColumnButton
+        for (index, button) in order.into_iter().enumerate() {
+            let id = button.id();
+            let idx = button as usize;
+            let (key, symbol, label, tab, bar) = match button {
+                TabButton::Tree => (
+                    visibility::OptionKey::TreeButton,
+                    id,
+                    tr("树形列表"),
+                    !view.hide_tree_button,
+                    toolbar.show_tree,
+                ),
+                TabButton::Columns => (
+                    visibility::OptionKey::ColumnButton,
+                    id,
+                    tr("分栏浏览"),
+                    !view.hide_column_button,
+                    toolbar.show_columns,
+                ),
+                TabButton::Display => (
+                    visibility::OptionKey::TabDisplay,
+                    "view-details",
+                    tr("切换显示方式"),
+                    view.tab_display,
+                    !toolbar.hidden.contains(id),
+                ),
             };
             body = body.child(divider(p)).child(
                 row()
+                    .drag_over::<TabDrag>(move |style, drag, _, _| {
+                        if drag.index == index {
+                            return style;
+                        }
+                        let style = style.bg(p.selected).border_color(p.accent);
+                        if drag.index < index {
+                            style.border_b_2()
+                        } else {
+                            style.border_t_2()
+                        }
+                    })
+                    .on_drop(cx.listener(move |s, drag: &TabDrag, w, cx| {
+                        if drag.button == button {
+                            return;
+                        }
+                        let Some(owner) = s.owner.upgrade() else {
+                            return;
+                        };
+                        let mut opts = owner.read(cx).toolbar_settings.clone();
+                        opts.move_tab_button(drag.button, button);
+                        s.apply(Change::ToolbarLayout(opts), w, cx)
+                    }))
                     .child(
                         div()
+                            .id(("move-tab-button", idx))
                             .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                crate::icons::icon(id)
-                                    .size(px(17.))
-                                    .monochrome(!view.color_icons),
-                            )
-                            .child(tr(label)),
+                            .cursor(gpui::CursorStyle::OpenHand)
+                            .hover(move |d| d.bg(p.hover))
+                            .child(icon("grip").size(px(17.)).text_color(p.muted))
+                            .child(icon(symbol).size(px(17.)).monochrome(!view.color_icons))
+                            .child(div().min_w_0().truncate().child(label))
+                            .on_drag(TabDrag { button, index }, move |_, _, _, cx| {
+                                cx.new(|_| TabPreview(symbol, label, p))
+                            }),
                     )
                     .child(
                         cell().child(
-                            Switch::new(("show-tab", usize::from(tree)))
+                            Switch::new(("show-tab", idx))
                                 .small()
                                 .checked(tab)
                                 .on_click(cx.listener(move |s, on, w, cx| {
@@ -178,7 +258,7 @@ impl Settings {
                     )
                     .child(
                         cell().child(
-                            Switch::new(("show-tool", usize::from(tree)))
+                            Switch::new(("show-tool", idx))
                                 .small()
                                 .checked(bar)
                                 .on_click(cx.listener(move |s, on, w, cx| {
@@ -186,11 +266,7 @@ impl Settings {
                                         return;
                                     };
                                     let mut opts = main.read(cx).toolbar_settings.clone();
-                                    if tree {
-                                        opts.show_tree = *on
-                                    } else {
-                                        opts.show_columns = *on
-                                    }
+                                    opts.set_button(id, *on);
                                     s.apply(Change::ToolbarLayout(opts), w, cx);
                                 })),
                         ),
@@ -201,7 +277,9 @@ impl Settings {
             div()
                 .text_size(theme::SMALL_TEXT)
                 .text_color(p.muted)
-                .child(tr("两个位置可独立开关, 工具栏中的顺序可在工具栏布局中调整")),
+                .child(tr(
+                    "拖动左侧按钮调整标签栏顺序, 工具栏顺序在工具栏布局中调整",
+                )),
         )
     }
 

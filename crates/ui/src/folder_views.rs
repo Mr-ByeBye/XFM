@@ -48,7 +48,10 @@ const PRESETS: &[(&str, &[SortKey])] = &[
     ("压缩包", &[Name, Size, Unpacked, Ratio, Modified]),
     ("存储分析", &[Name, Size, SizeBar, Allocated, FileCount]),
     ("校验值", &[Name, Size, Crc32, Md5, Sha256]),
-    ("开发", &[Name, Extension, Size, Modified, RelativePath]),
+    (
+        "开发",
+        &[Name, GitStatus, Extension, Size, Modified, RelativePath],
+    ),
 ];
 pub(crate) fn upgrade_preset_tags(prefs: &mut xfm_core::FolderViews) {
     if prefs.tag_column_migrated {
@@ -126,7 +129,7 @@ impl Workspace {
                 key: t.sort.key,
                 descending: t.sort.descending,
                 extra: t.sort.extra,
-                columns: self.columns(id),
+                columns: self.configured_columns(id),
             },
             scope: ViewScope::Here,
             label: old.map(|r| r.label.clone()).unwrap_or_default(),
@@ -271,7 +274,7 @@ pub(crate) fn shortcuts(mut menu: PopupMenu, view: WeakEntity<Workspace>, id: Pa
 }
 
 // 只限制新选择, 读取已有视图时保留跨平台保存的列和顺序
-fn portable_column(key: SortKey) -> bool {
+pub(crate) fn portable_column(key: SortKey) -> bool {
     !key.metadata()
         || matches!(
             key,
@@ -361,6 +364,59 @@ pub(crate) fn column_choices<'a>(
         })
 }
 
+pub(crate) fn column_schemes(
+    mut menu: PopupMenu,
+    view: WeakEntity<Workspace>,
+    id: PaneId,
+    w: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(owner) = view.upgrade() else {
+        return menu;
+    };
+    let ws = owner.read(cx);
+    if !ws.folder_eligible(id) {
+        return menu;
+    }
+    let t = ws.pane(id).tab();
+    let path = t.path().to_owned();
+    let recommendation = ws
+        .desktop
+        .view
+        .folders
+        .detected
+        .get(&path)
+        .copied()
+        .filter(|_| ws.desktop.view.folders.recommend);
+    for (label, full) in [("仅套用列", false), ("套用整套视图", true)] {
+        let view = view.clone();
+        let path = path.clone();
+        menu = menu.submenu(tr(label), w, cx, move |mut m, _, _| {
+            if full {
+                m = m.label(tr("同时替换列, 排序, 分组, 视图和筛选"));
+            }
+            for (i, &(title, _)) in PRESETS.iter().enumerate() {
+                let view = view.clone();
+                let path = path.clone();
+                let title = if recommendation == Some(i) {
+                    format!("{} ({})", tr(title), tr("推荐"))
+                } else {
+                    tr(title).into()
+                };
+                m = m.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                    let _ = view.update(cx, |ws, cx| {
+                        if ws.pane(id).tab().path() == path {
+                            ws.apply_preset(id, i, full, w, cx)
+                        }
+                    });
+                }));
+            }
+            m
+        });
+    }
+    menu
+}
+
 pub(crate) fn header(
     mut menu: PopupMenu,
     view: WeakEntity<Workspace>,
@@ -383,44 +439,12 @@ pub(crate) fn header(
     }
     let t = ws.pane(id).tab();
     let folders = t.sort.extra.folders;
-    let path = t.path().to_owned();
-    let recommendation = ws
-        .desktop
-        .view
-        .folders
-        .detected
-        .get(&path)
-        .copied()
-        .filter(|_| ws.desktop.view.folders.recommend);
     let tags = !ws.desktop.quick_tools.disable_tags;
     let columns = ws.columns(id);
     let can_compute = columns.iter().any(|c| c.key.digest() || c.key.count());
     let selected = t.visible_selection().len();
     let busy = ws.metadata.working(id);
     let manual = t.sort.extra.manual;
-    for (label, full) in [("应用列预设", false), ("应用完整视图", true)] {
-        let view = view.clone();
-        let path = path.clone();
-        menu = menu.submenu(tr(label), w, cx, move |mut m, _, _| {
-            for (i, &(title, _)) in PRESETS.iter().enumerate() {
-                let view = view.clone();
-                let path = path.clone();
-                let title = if recommendation == Some(i) {
-                    format!("{} ({})", tr(title), tr("推荐"))
-                } else {
-                    tr(title).into()
-                };
-                m = m.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
-                    let _ = view.update(cx, |ws, cx| {
-                        if ws.pane(id).tab().path() == path {
-                            ws.apply_preset(id, i, full, w, cx)
-                        }
-                    });
-                }));
-            }
-            m
-        });
-    }
     let order = view.clone();
     menu =
         menu.submenu(tr("排序方式"), w, cx, move |mut m, _, _| {

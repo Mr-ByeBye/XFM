@@ -1,6 +1,5 @@
 use crate::{
     icons::icon,
-    operations::dialog_drag::DialogDrag,
     theme::{self, Palette},
     window::{PaneId, Workspace},
 };
@@ -25,6 +24,7 @@ use xfm_platform::Platform;
 pub(crate) mod analysis;
 mod checks;
 pub(crate) mod columns;
+mod duplicates;
 mod properties;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +72,12 @@ impl Workspace {
                 {
                     return self.show_inspector(tool, Some(vec![root]), w, cx);
                 }
+                if tool == AnalyzeSpace {
+                    return match analysis::command_target(pane, tab) {
+                        Some(path) => self.open_usage(path, w, cx),
+                        None => self.choose_usage(self.active, w, cx),
+                    };
+                }
                 if tab.virtual_location() {
                     return;
                 }
@@ -83,6 +89,9 @@ impl Workspace {
             return;
         }
         if paths.is_empty() {
+            if tool == AnalyzeSpace {
+                return self.choose_usage(self.active, w, cx);
+            }
             if tool == FileChecksum {
                 return;
             }
@@ -96,48 +105,47 @@ impl Workspace {
         }
         let count = paths.len();
         if tool == FileChecksum && count > 1 {
-            let view = checks::create(
-                self.browser.platform.clone(),
-                Arc::new(paths),
-                cx.weak_entity(),
+            let platform = self.browser.platform.clone();
+            let owner = cx.weak_entity();
+            crate::tool_window::open(
+                "checksum-report",
+                "批量校验",
+                [750., (332. + 25. * count as f32).min(475.)],
+                [550., 345.],
                 w,
                 cx,
+                move |w, cx| checks::create(platform, Arc::new(paths), owner, w, cx),
             );
-            let drag = DialogDrag::named("checksum-report", true, cx);
-            w.open_dialog(cx, move |d, w, _| {
-                let height = 309. + f32::from(checks::list_height(count, w));
-                drag.standard(d, w, tr("批量校验"), 730., height)
-                    .overlay_closable(false)
-                    .child(view.clone())
-            });
             return;
         }
-        let view = properties::create(
-            self.browser.platform.clone(),
-            paths,
-            tool == FileChecksum,
+        let api = self.browser.platform.clone();
+        let owner = cx.weak_entity();
+        let parent = w.window_handle();
+        crate::tool_window::open(
+            "properties",
+            "属性",
+            [560., 496.],
+            [475., 365.],
             w,
             cx,
+            move |win, cx| {
+                let view =
+                    properties::create(api, paths, tool == FileChecksum, owner, parent, win, cx);
+                let weak = view.downgrade();
+                win.on_window_should_close(cx, move |_, cx| {
+                    weak.upgrade().is_none_or(|v| !v.read(cx).applying())
+                });
+                view
+            },
         );
-        w.open_dialog(cx, move |d, w, cx| {
-            let props = view.read(cx);
-            let size = props.dialog_size(w);
-            let d = d
-                .close_button(!props.applying())
-                .keyboard(!props.applying());
-            props
-                .drag
-                .standard(
-                    d.p_0(),
-                    w,
-                    tr("属性"),
-                    size.width.into(),
-                    size.height.into(),
-                )
-                .overlay_closable(false)
-                .child(view.clone())
-        });
     }
+}
+
+pub(crate) fn can_close(view: &AnyView, cx: &App) -> bool {
+    view.clone()
+        .downcast::<properties::Properties>()
+        .ok()
+        .is_none_or(|v| !v.read(cx).applying())
 }
 
 fn palette(cx: &App) -> Palette {
@@ -152,7 +160,7 @@ fn close_button() -> Button {
         .w(px(70.))
         .label(tr("关闭"))
         .primary()
-        .on_click(|_, w, cx| w.close_dialog(cx))
+        .on_click(|_, w, _| w.remove_window())
 }
 fn basename(path: &Path) -> String {
     path.file_name()

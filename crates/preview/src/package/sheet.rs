@@ -10,6 +10,7 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 mod appearance;
 mod arithmetic;
+mod conditional;
 mod grid;
 
 const MAX_SHEETS: usize = 512;
@@ -74,6 +75,7 @@ struct Book {
     families: Vec<String>,
     styles: Styles,
     appearance: Vec<Appearance>,
+    differential: Vec<conditional::Colors>,
     date1904: bool,
     partial: bool,
     legacy: bool,
@@ -214,6 +216,7 @@ impl Book {
                 self.styles = Styles::from_root(doc.root_element());
                 self.appearance =
                     Appearance::parse(doc.root_element(), &mut self.palette, &mut self.families);
+                self.differential = conditional::styles(doc.root_element(), &self.palette);
             } else {
                 self.partial = true;
             }

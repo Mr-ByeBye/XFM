@@ -74,14 +74,15 @@ impl Settings {
     }
 
     fn ready_to_move(&self, main: &Workspace, cx: &Context<Self>) -> bool {
-        main.session_writer.is_some()
-            && !main.privacy.active()
-            && !main.privacy.starting()
-            && !main.backup.busy
+        main.can_leave_workspace(cx)
+            && !main
+                .session_writer
+                .as_ref()
+                .is_some_and(|writer| writer.restoring())
             && !self.choosing_home
             && !self.backup.choosing
             && !self.integration.busy
-            && !self.pending_drafts(&main.desktop.backup, cx)
+            && !self.pending_drafts()
             && !matches!(
                 main.update,
                 update::State::Checking
@@ -89,9 +90,6 @@ impl Settings {
                     | update::State::Confirm(_)
                     | update::State::Scheduled
             )
-            && !main.collection_busy()
-            && !main.has_active_console()
-            && main.operations.can_switch_workspace(cx)
     }
 
     fn check_profile(&mut self, cx: &mut Context<Self>) {
@@ -113,7 +111,7 @@ impl Settings {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.migration.checking = false;
-                if this.category == Category::Integration && this.confirm.is_none() {
+                if this.category == Category::Backup && this.confirm.is_none() {
                     match result {
                         Ok(existing) => this.ask(Confirm::Migrate(existing), cx),
                         Err(e) => this.migration.notice = Some(e.to_string()),

@@ -643,7 +643,7 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                 })
                 .on_drop(cx.listener(
                     move |this, files: &gpui::ExternalPaths, window, cx| {
-                        this.drop_finder_files(id, target_tab, files.paths(), window, cx);
+                        this.drop_finder_files(id, target_tab, None, files.paths(), window, cx);
                     },
                 ))
             });
@@ -661,6 +661,10 @@ pub fn render(id: PaneId, workspace: &Workspace, width: f32, cx: &mut Context<Wo
                         {
                             if let Some(d) = this.file_drag.as_mut() {
                                 d.right = true;
+                            }
+                            #[cfg(windows)]
+                            if let Some(hit) = entry.as_ref() {
+                                this.press_menu(id, point, hit, e.modifiers.shift, w, cx);
                             }
                         } else {
                             this.open_platform_context_menu(id, point, entry.as_ref(), w, cx);
@@ -766,7 +770,15 @@ fn preview_key(
             Display::Thumbnails | Display::Preview | Display::Large
         ) && file.kind == Kind::Directory
             || mode.preset() == Display::Large
-                && (xfm_preview::is_image(file) || xfm_preview::album::video(file)));
+                && (xfm_preview::is_image(file)
+                    || xfm_preview::album::video(file)
+                    || file
+                        .extension
+                        .as_deref()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| {
+                            xfm_core::office_family(&s.to_ascii_lowercase()).is_some()
+                        })));
     let image = cover
         .then_some(PreviewImage::ThumbnailOnly)
         .or_else(|| preview_image(mode, file.kind, native || individual))
@@ -1439,7 +1451,14 @@ fn row(
                         && !file.symlink
                         && !file.details.attributes.is_some_and(|a| a.link || a.offline)
                         && workspace.folder_eligible(id);
-                    let text = if calculate {
+                    let git = if key == SortKey::GitStatus {
+                        workspace.metadata.git_state(id, file)
+                    } else {
+                        None
+                    };
+                    let text = if key == SortKey::GitStatus {
+                        git.map(|s| s.label().to_owned()).unwrap_or_default()
+                    } else if calculate {
                         xfm_core::tr("计算").to_owned()
                     } else if key == SortKey::RelativePath {
                         file.path
@@ -1492,7 +1511,24 @@ fn row(
                             .w(px(*width))
                             .flex_shrink_0()
                             .px(theme::INSET)
-                            .text_color(p.muted)
+                            .text_color(match git {
+                                Some(
+                                    xfm_filesystem::git_status::State::Added
+                                    | xfm_filesystem::git_status::State::Clean,
+                                ) => p.tab_color(xfm_core::TabColor::Green),
+                                Some(xfm_filesystem::git_status::State::Outgoing) => {
+                                    p.tab_color(xfm_core::TabColor::Orange)
+                                }
+                                Some(xfm_filesystem::git_status::State::Ignored) => {
+                                    p.muted.opacity(0.75)
+                                }
+                                Some(xfm_filesystem::git_status::State::Modified) => p.accent,
+                                Some(
+                                    xfm_filesystem::git_status::State::Conflict
+                                    | xfm_filesystem::git_status::State::Deleted,
+                                ) => p.error,
+                                _ => p.muted,
+                            })
                             .text_size(theme::SMALL_TEXT)
                             .when(numeric, |cell| cell.font(theme::numeric_font()))
                             .when(align == 3 || align == 0 && numeric, |cell| {

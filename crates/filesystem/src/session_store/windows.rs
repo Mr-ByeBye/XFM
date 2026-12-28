@@ -17,6 +17,10 @@ pub struct WindowSlot {
     generation: u64,
 }
 impl WindowSlot {
+    // 在重启准备期间持有全部副窗口槽, 有任一窗口在用时放弃本次重启
+    pub fn reserve_for_restart(root: &Path) -> io::Result<Vec<Self>> {
+        (0..SLOTS).map(|index| Self::lock(root, index, 0)).collect()
+    }
     fn lock(root: &Path, index: u8, generation: u64) -> io::Result<Self> {
         if index >= SLOTS {
             return Err(io::ErrorKind::InvalidInput.into());

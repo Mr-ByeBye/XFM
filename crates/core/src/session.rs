@@ -123,9 +123,7 @@ pub struct Session {
     pub windows_shell_menu_follows_theme: bool,
     pub windows_shell_terminals: bool,
     pub hidden_native_menu_items: Vec<String>,
-    #[cfg(windows)]
     pub menu_order: Vec<String>,
-    #[cfg(windows)]
     pub menu_groups: std::collections::BTreeMap<String, String>,
     #[cfg(windows)]
     pub menu_blocked: std::collections::BTreeMap<String, String>,
@@ -150,6 +148,7 @@ impl Default for Session {
             // 新会话默认用常用格式. 反序列化旧版会话时使用字段自身的保守默认值,
             // 即使整个 desktop 字段缺失也不会因为升级自动访问网络文件.
             desktop: DesktopPreferences {
+                skip_delete_prompt: [cfg!(windows), false, false],
                 preview: PreviewSettings {
                     network: NetworkOptions {
                         mode: if cfg!(windows) {
@@ -194,9 +193,7 @@ impl Default for Session {
             windows_shell_menu_follows_theme: true,
             windows_shell_terminals: false,
             hidden_native_menu_items: Vec::new(),
-            #[cfg(windows)]
             menu_order: Vec::new(),
-            #[cfg(windows)]
             menu_groups: Default::default(),
             #[cfg(windows)]
             menu_blocked: Default::default(),
@@ -395,6 +392,9 @@ fn network_layout_migrates_old_sessions_and_remembers_hidden_groups() {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_executable: Option<PathBuf>,
+    pub git_enabled: bool,
     pub quick_tools: QuickTools,
     pub quick_preview: bool,
     pub preview: PreviewSettings,
@@ -438,6 +438,9 @@ pub struct DesktopPreferences {
     pub view: ViewOptions,
     pub delete_mode: DeleteMode,
     pub delete_with_enter: bool,
+    pub allow_nonempty_without_prompt: bool,
+    pub ignored_update: String,
+    pub skip_delete_prompt: [bool; 3],
     pub zip_save_mode: ZipSaveMode,
     pub verify_copy: bool,
     pub transfer_notifications: bool,
@@ -793,6 +796,12 @@ fn search_drive_letters<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct BackupSettings {
+    pub scope: u16,
+    pub sharing: bool,
+    pub on_exit: bool,
+    pub skip_unchanged: bool,
+    pub keep: u16,
+    pub series: String,
     pub enabled: bool,
     #[serde(with = "native_path::optional")]
     pub directory: Option<PathBuf>,
@@ -803,9 +812,31 @@ pub struct BackupSettings {
     pub last_success: Option<i64>,
 }
 
+pub mod backup_groups {
+    pub const SETTINGS: u16 = 1 << 0;
+    pub const TOOLBAR: u16 = 1 << 1;
+    pub const LAYOUT: u16 = 1 << 2;
+    pub const FOLDERS: u16 = 1 << 3;
+    pub const HOME: u16 = 1 << 4;
+    pub const WORKSPACES: u16 = 1 << 5;
+    pub const TABS: u16 = 1 << 6;
+    pub const TAGS: u16 = 1 << 7;
+    pub const RENAME: u16 = 1 << 8;
+    pub const NETWORK: u16 = 1 << 9;
+    pub const HISTORY: u16 = 1 << 10;
+    pub const ALL: u16 = (HISTORY << 1) - 1;
+    pub const SHARE: u16 = SETTINGS | TOOLBAR;
+}
+
 impl Default for BackupSettings {
     fn default() -> Self {
         Self {
+            scope: backup_groups::ALL,
+            sharing: false,
+            on_exit: false,
+            skip_unchanged: true,
+            keep: 30,
+            series: String::new(),
             enabled: false,
             directory: None,
             daily: false,
@@ -925,6 +956,12 @@ pub struct ViewOptions {
     pub directory_views: Vec<DirectoryView>,
     pub folders: FolderViews,
     pub color_icons: bool,
+    /// None 跟随外观, Some 只覆盖 XFM 绘制的右键菜单
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_color_icons: Option<bool>,
+    /// 保留已有配置中的颜色偏好, 隐藏菜单图标不改变全局外观
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_menu_icons: bool,
     pub ui_scale: u16,
     pub hide_lnk_extension: bool,
     pub computer_exclusive: bool,
@@ -935,6 +972,7 @@ pub struct ViewOptions {
     pub window_generation: u64,
     pub native_icon_extensions: NativeIconExtensions,
     pub hide_column_button: bool,
+    pub tab_display: bool,
     pub hide_tree_button: bool,
     pub double_click_close: bool,
     pub tab_close: TabClose,
@@ -969,6 +1007,7 @@ pub struct ViewOptions {
     pub ask_collection_format: bool,
     pub document_line_numbers: bool,
     pub code_line_numbers: bool,
+    pub hex_line_numbers: bool,
     pub hide_lines: bool,
     pub hide_stripes: bool,
     pub network_sidebar_group: bool,
@@ -993,6 +1032,8 @@ impl Default for ViewOptions {
             directory_views: Vec::new(),
             folders: Default::default(),
             color_icons: true,
+            menu_color_icons: None,
+            hide_menu_icons: false,
             ui_scale: 100,
             hide_lnk_extension: false,
             computer_exclusive: false,
@@ -1003,6 +1044,7 @@ impl Default for ViewOptions {
             window_generation: 0,
             native_icon_extensions: NativeIconExtensions::default(),
             hide_column_button: false,
+            tab_display: false,
             hide_tree_button: false,
             double_click_close: true,
             vertical_tabs: false,
@@ -1039,6 +1081,7 @@ impl Default for ViewOptions {
             ask_collection_format: false,
             document_line_numbers: true,
             code_line_numbers: true,
+            hex_line_numbers: true,
             hide_lines: true,
             hide_stripes: true,
             network_sidebar_group: false,
@@ -1165,6 +1208,28 @@ pub struct DirectoryView {
 }
 
 #[test]
+fn tab_button_order_is_independent_and_survives_round_trip() {
+    use TabButton::*;
+    let mut t: ToolbarSettings =
+        serde_json::from_str(r#"{"order":["columns","tree"],"show_tree":true}"#).unwrap();
+    assert_eq!(t.tab_buttons(), [Display, Columns, Tree]);
+    t.move_tab_button(Tree, Display);
+    assert_eq!(t.tab_buttons(), [Tree, Display, Columns]);
+    t.move_tab_button(Display, Columns);
+    assert_eq!(t.tab_buttons(), [Tree, Columns, Display]);
+    let saved: ToolbarSettings = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+    assert_eq!(saved, t);
+    assert_eq!(saved.order, ["columns", "tree"]);
+    assert!(saved.show_tree && !saved.show_columns);
+    t.move_tab_button(Tree, Display);
+    assert_eq!(t.tab_buttons(), [Columns, Display, Tree]);
+    t.tab_button_order = vec!["tree".into(), "other".into(), "tree".into()];
+    assert_eq!(t.tab_buttons(), [Tree, Display, Columns]);
+    t.tab_button_order.clear();
+    assert_eq!(t.tab_buttons(), TabButton::DEFAULT);
+}
+
+#[test]
 fn tab_and_toolbar_buttons_persist_independently() {
     let defaults: ViewOptions = serde_json::from_str("{}").unwrap();
     assert!(!defaults.hide_tree_button && !defaults.hide_column_button);
@@ -1231,6 +1296,19 @@ fn older_layouts_inherit_flat_lists_and_hide_optional_address_controls() {
 }
 
 #[test]
+fn menu_visibility_is_backward_compatible_and_independent_of_icon_colors() -> serde_json::Result<()>
+{
+    let mut options: ViewOptions = serde_json::from_str(r#"{"menu_color_icons":false}"#)?;
+    assert!(!options.hide_menu_icons);
+    assert_eq!(options.menu_color_icons, Some(false));
+    options.hide_menu_icons = true;
+    let restored: ViewOptions = serde_json::from_str(&serde_json::to_string(&options)?)?;
+    assert_eq!(restored, options);
+    assert!(!serde_json::to_string(&ViewOptions::default())?.contains("hide_menu_icons"));
+    Ok(())
+}
+
+#[test]
 fn typed_address_only_opens_changed_paths_in_a_new_tab_when_enabled() {
     let mut options = ViewOptions::default();
     let current = std::path::Path::new("here");
@@ -1244,6 +1322,10 @@ fn typed_address_only_opens_changed_paths_in_a_new_tab_when_enabled() {
 impl ViewOptions {
     pub const DEFAULT_STATION_THUMB_SIZE: u16 = 136;
     pub const SCALES: [u16; 7] = [80, 90, 100, 110, 120, 135, 150];
+
+    pub fn menu_uses_color(&self) -> bool {
+        self.menu_color_icons.unwrap_or(self.color_icons)
+    }
 
     pub fn zoom_percent(&self) -> u16 {
         if Self::SCALES.contains(&self.ui_scale) {
@@ -1460,7 +1542,27 @@ impl QuickTools {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn git_is_opt_in_even_with_a_saved_executable() {
+    let mut desktop: DesktopPreferences =
+        serde_json::from_str(r#"{"git_executable":"git.exe"}"#).unwrap();
+    assert!(!desktop.git_enabled());
+    assert!(!DesktopPreferences::default().git_enabled());
+    for enabled in [true, false] {
+        desktop.git_enabled = enabled;
+        let saved = serde_json::to_vec(&desktop).unwrap();
+        let restored: DesktopPreferences = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.git_enabled(), enabled);
+        assert_eq!(restored.git_executable, desktop.git_executable);
+    }
+}
+
 impl DesktopPreferences {
+    pub fn git_enabled(&self) -> bool {
+        self.git_enabled
+    }
+
     pub fn upgrade_tag_settings(&mut self) {
         let tools = &mut self.quick_tools;
         if std::mem::take(&mut tools.hide_tags) {
@@ -1525,6 +1627,8 @@ fn previous_pins_do_not_duplicate_existing_commands_or_drop_tags() {
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
+            git_executable: None,
+            git_enabled: false,
             view: ViewOptions::default(),
             quick_tools: QuickTools::default(),
             quick_preview: true,
@@ -1562,6 +1666,9 @@ impl Default for DesktopPreferences {
             terminal_direct: true,
             delete_mode: DeleteMode::Recycle,
             delete_with_enter: false,
+            allow_nonempty_without_prompt: false,
+            ignored_update: String::new(),
+            skip_delete_prompt: [false; 3],
             zip_save_mode: ZipSaveMode::default(),
             verify_copy: false,
             transfer_notifications: true,
@@ -1657,6 +1764,8 @@ pub struct ToolbarSettings {
     pub remote_mode_column: bool,
     pub show_columns: bool,
     pub show_tree: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tab_button_order: Vec<String>,
     pub order: Vec<String>,
     pub hidden: std::collections::BTreeSet<String>,
     pub left_labels: bool,
@@ -1703,6 +1812,7 @@ impl Default for ToolbarSettings {
             remote_mode_column: false,
             show_columns: false,
             show_tree: false,
+            tab_button_order: Vec::new(),
             order: Vec::new(),
             hidden: Default::default(),
             left_labels: false,
@@ -1723,7 +1833,57 @@ impl Default for ToolbarSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabButton {
+    Display,
+    Columns,
+    Tree,
+}
+
+impl TabButton {
+    // 旧版标签栏从左到右的实际顺序, 隐藏按钮也保留位置
+    pub const DEFAULT: [Self; 3] = [Self::Display, Self::Columns, Self::Tree];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::Columns => "columns",
+            Self::Tree => "tree",
+        }
+    }
+}
+
 impl ToolbarSettings {
+    pub fn tab_buttons(&self) -> [TabButton; 3] {
+        let mut buttons = TabButton::DEFAULT;
+        // 仅采用第一次出现的有效标识, 缺项按默认顺序补齐
+        buttons.sort_by_key(|button| {
+            self.tab_button_order
+                .iter()
+                .position(|id| id == button.id())
+                .unwrap_or(usize::MAX)
+        });
+        buttons
+    }
+
+    pub fn move_tab_button(&mut self, source: TabButton, target: TabButton) {
+        let mut buttons = self.tab_buttons();
+        let (Some(from), Some(to)) = (
+            buttons.iter().position(|b| *b == source),
+            buttons.iter().position(|b| *b == target),
+        ) else {
+            return;
+        };
+        if from < to {
+            buttons[from..=to].rotate_left(1);
+        } else if from > to {
+            buttons[to..=from].rotate_right(1);
+        } else {
+            return;
+        }
+        self.tab_button_order = buttons.into_iter().map(|b| b.id().to_owned()).collect();
+    }
+
     pub fn opt_in(id: &str) -> bool {
         matches!(id, "sidebar" | "command-palette" | "file-tags")
     }
@@ -2087,6 +2247,21 @@ impl FavoriteList {
         true
     }
 
+    pub fn extend_targets(
+        &mut self,
+        targets: impl IntoIterator<Item = (PathBuf, String, bool)>,
+    ) -> bool {
+        let mut known: std::collections::HashSet<_> =
+            self.0.iter().map(|item| item.path.clone()).collect();
+        let start = self.0.len();
+        for (path, name, file) in targets {
+            if known.insert(path.clone()) {
+                self.0.push(Favorite { path, name, file });
+            }
+        }
+        self.0.len() != start
+    }
+
     pub fn rename(&mut self, path: &Path, name: String) -> bool {
         let Some(item) = self.0.iter_mut().find(|item| item.path == path) else {
             return false;
@@ -2257,5 +2432,28 @@ fn delete_with_enter_is_opt_in_and_survives_restart() {
         serde_json::from_slice::<DesktopPreferences>(&saved)
             .unwrap()
             .delete_with_enter
+    );
+}
+
+#[test]
+fn drop_favorites_preserves_names_order_and_file_kind() {
+    let mut list = FavoriteList::default();
+    list.add("saved".into(), "custom".into());
+    let batch = || {
+        [
+            ("saved".into(), "folder".into(), false),
+            ("doc.txt".into(), "doc".into(), true),
+            ("sub".into(), "sub".into(), false),
+            ("doc.txt".into(), "copy".into(), true),
+        ]
+    };
+    assert!(list.extend_targets(batch()));
+    assert!(!list.extend_targets(batch()));
+    assert_eq!(
+        list.items()
+            .iter()
+            .map(|v| (v.name.as_str(), v.file))
+            .collect::<Vec<_>>(),
+        [("custom", false), ("doc", true), ("sub", false)]
     );
 }

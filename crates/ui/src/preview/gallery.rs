@@ -22,9 +22,17 @@ impl Index {
     fn build(list: &Listing, path: &std::path::Path) -> Option<Self> {
         let mut position = None;
         let mut rows = Vec::new();
+        let fonts = xfm_preview::font::supports(path);
         for (row, &i) in list.order.iter().enumerate() {
             let entry = list.by_index(i);
-            if is_image(entry) {
+            let eligible = if fonts {
+                entry.kind == xfm_core::Kind::File
+                    && !entry.symlink
+                    && xfm_preview::font::supports(&entry.path)
+            } else {
+                is_image(entry)
+            };
+            if eligible {
                 if entry.path == path {
                     position = Some(rows.len());
                 }
@@ -89,6 +97,9 @@ impl Preview {
     }
 
     pub(super) fn can_browse_photo(&self, cx: &gpui::App) -> bool {
+        if self.comparing {
+            return false;
+        }
         self.pane.is_none()
             || self.album_single()
             || self
@@ -101,7 +112,7 @@ impl Preview {
         let Origin::List(pane, id) = self.origin else {
             return None;
         };
-        if !is_image(&self.entry) {
+        if !is_image(&self.entry) && !xfm_preview::font::supports(&self.entry.path) {
             return None;
         }
         self.owner
@@ -203,7 +214,8 @@ impl Preview {
         if self.dock_confirm || delta == 0 || !self.can_browse_photo(cx) {
             return;
         }
-        let images = images && is_image(&self.entry);
+        let fonts = xfm_preview::font::supports(&self.entry.path);
+        let images = images && (is_image(&self.entry) || fonts);
         #[cfg(windows)]
         if let Some(device) = &self.device.source {
             use xfm_filesystem::virtual_file::VirtualFile;
@@ -294,7 +306,7 @@ impl Preview {
             } else {
                 self.change_file(file, origin, window, cx);
             }
-        } else if images {
+        } else if images && !fonts {
             self.flash(
                 if next {
                     xfm_core::tr("最后一张")
@@ -346,6 +358,26 @@ mod tests {
         assert_eq!(gallery.moved(up), Some(0));
         list.snapshot = Arc::new(());
         assert!(!gallery.matches(&list, "03.png".as_ref()));
+    }
+
+    #[test]
+    fn font_navigation_skips_links_and_non_fonts_in_visible_order() {
+        let mut entries = ["A.ttf", "B.txt", "C.OTF", "D.jpg", "E.ttc", "F.ttf"].map(entry);
+        entries[5].symlink = true;
+        let mut list = Listing::new(
+            Directory {
+                entries: entries.into(),
+                skipped: 0,
+            },
+            Default::default(),
+        );
+        list.order = vec![4, 5, 2, 1, 3, 0].into();
+        let mut idx = Index::build(&list, "C.OTF".as_ref()).unwrap();
+        assert_eq!(idx.moved(-1), Some(0));
+        assert_eq!(idx.moved(-1), None);
+        assert_eq!(idx.moved(2), Some(5));
+        assert_eq!(idx.moved(1), None);
+        assert!(idx.matches(&list, "A.ttf".as_ref()));
     }
 
     #[test]

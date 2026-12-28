@@ -11,6 +11,21 @@ use xfm_filesystem::{SessionLoad, SessionStore};
 
 use crate::window::Workspace;
 
+// GPUI 的退出回调只有 100ms. Windows 消息循环结束后, 主进程在迁移和重启前收齐写入结果
+#[cfg(windows)]
+#[derive(Default, Clone)]
+pub struct ExitWrites(std::rc::Rc<std::cell::RefCell<Vec<gpui::Task<()>>>>);
+#[cfg(windows)]
+impl gpui::Global for ExitWrites {}
+#[cfg(windows)]
+impl ExitWrites {
+    pub fn finish(self) {
+        for task in self.0.take() {
+            futures_lite::future::block_on(task);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WindowSession {
     pub initial_read: Option<xfm_filesystem::StartupRead<crate::tab::Listing>>,
@@ -54,6 +69,7 @@ impl WindowSession {
             if let Some(view) = state.desktop.view.directory_view(path) {
                 sort.key = view.key;
                 sort.descending = view.descending;
+                sort.extra = view.extra;
             }
             self.initial_read = xfm_filesystem::StartupRead::begin(platform, path, move |dir| {
                 crate::tab::Listing::new(dir, sort)
@@ -182,7 +198,9 @@ pub(crate) fn track_child<T: 'static>(
 #[derive(Default)]
 struct Pending {
     latest: Option<Session>,
+    exporting: Option<async_channel::Receiver<()>>,
     due: SaveDue,
+    barrier: Option<Sender<bool>>,
 }
 
 #[derive(Default)]
@@ -200,7 +218,7 @@ fn flush_session(
     report: &Sender<bool>,
     save: impl FnOnce(&Session) -> std::io::Result<()>,
 ) {
-    let session = {
+    let (session, barrier) = {
         let Ok(mut state) = pending.lock() else {
             let _ = report.force_send(true);
             return;
@@ -211,7 +229,7 @@ fn flush_session(
             _ => {}
         }
         state.due = SaveDue::Idle;
-        state.latest.clone()
+        (state.latest.clone(), state.barrier.take())
     };
     if let Some(session) = session {
         let failed = save(&session).is_err();
@@ -224,6 +242,9 @@ fn flush_session(
             state.due = SaveDue::RetryOnExit;
         }
         // 只保留最近一次写入结果, 避免待处理的成功消息盖过新错误.
+        if let Some(tx) = barrier {
+            let _ = tx.try_send(!failed);
+        }
         let _ = report.force_send(failed);
     }
 }
@@ -231,14 +252,80 @@ fn flush_session(
 mod backups;
 pub(crate) use backups::BackupState;
 
+type Selection = (Arc<xfm_filesystem::snapshots::Import>, u16);
+#[derive(Default)]
+struct RestoreQueue {
+    request: Option<(Selection, Sender<Result<std::path::PathBuf, String>>)>,
+    root: std::path::PathBuf,
+    active: Option<Selection>,
+    committing: bool,
+}
+impl RestoreQueue {
+    fn writing(&self) -> bool {
+        self.committing || self.request.is_some()
+    }
+
+    fn commit(state: &Mutex<Self>, store: &SessionStore, session: &Session) -> std::io::Result<()> {
+        use xfm_filesystem::snapshots::{Kind, export};
+        let (request, active) = {
+            let mut q = state.lock().map_err(|_| std::io::ErrorKind::Other)?;
+            q.committing = q.request.is_some();
+            (q.request.take(), q.active.clone())
+        };
+        if let Some(((package, mask), report)) = request {
+            let apply = || -> std::io::Result<_> {
+                let next = package.apply(session, mask)?;
+                let directory = store.instance_profile().0.join("restore-backups");
+                std::fs::create_dir_all(&directory)?;
+                let path = export(session, &directory, Kind::Before)?;
+                store.save(&next)?;
+                Ok(path)
+            };
+            let result = apply();
+            {
+                let mut queue = state.lock().map_err(|_| std::io::ErrorKind::Other)?;
+                queue.committing = false;
+                if result.is_ok() {
+                    queue.active = Some((package, mask));
+                }
+            }
+            let ok = result.is_ok();
+            let _ = report.try_send(result.map_err(|e| e.to_string()));
+            if ok {
+                return Ok(());
+            }
+        }
+        // 重启前后续的窗口快照只能更新未还原的类别
+        if let Some((package, mask)) = active {
+            store.save(&package.apply(session, mask)?)
+        } else {
+            store.save(session)
+        }
+    }
+}
+
 pub struct SessionWriter {
+    restore: Option<Arc<Mutex<RestoreQueue>>>,
     state: Arc<Mutex<Pending>>,
     wake: Sender<()>,
 }
 
 impl SessionWriter {
     pub fn start(store: SessionStore, window: &Window, cx: &mut Context<Workspace>) -> Self {
-        Self::start_with(move |s| store.save(s), || {}, window, cx)
+        let queue = Arc::new(Mutex::new(RestoreQueue {
+            root: store.instance_profile().0.to_owned(),
+            ..Default::default()
+        }));
+        let state = queue.clone();
+        let mut writer = Self::start_with(
+            move |s| RestoreQueue::commit(&state, &store, s),
+            || {},
+            window,
+            cx,
+            Some(queue.clone()),
+        );
+        writer.restore = Some(queue);
+        writer
     }
     pub(crate) fn secondary(
         slot: xfm_filesystem::WindowSlot,
@@ -256,6 +343,7 @@ impl SessionWriter {
             },
             window,
             cx,
+            None,
         )
     }
     fn start_with(
@@ -263,6 +351,7 @@ impl SessionWriter {
         finish: impl FnOnce() + Send + 'static,
         window: &Window,
         cx: &mut Context<Workspace>,
+        primary: Option<Arc<Mutex<RestoreQueue>>>,
     ) -> Self {
         let state = Arc::new(Mutex::new(Pending::default()));
         let pending = state.clone();
@@ -282,13 +371,45 @@ impl SessionWriter {
             }
             // 关闭通道后再检查一次, 即使上次失败后没有任何新操作也能补写.
             flush_session(&pending, true, &report, &save);
+            let exporting = pending.lock().ok().and_then(|mut p| p.exporting.take());
+            if let Some(done) = exporting {
+                let _ = done.recv().await;
+            }
+            let snapshot = pending.lock().ok().and_then(|p| p.latest.clone());
+            if let Some(root) = primary.and_then(|q| {
+                q.lock()
+                    .ok()
+                    .and_then(|r| r.active.is_none().then(|| r.root.clone()))
+            }) && let Some(s) = snapshot
+                && s.desktop.backup.on_exit
+                && let Some(dir) = s.desktop.backup.directory.as_deref()
+            {
+                use xfm_filesystem::snapshots::{Kind, export_report, save_exit_status};
+                if save_exit_status(&root, "pending").is_err() {
+                    eprintln!("XFM: cannot record pending backup");
+                }
+                let status = match export_report(&s, dir, Kind::Auto) {
+                    Ok(r) if r.cleanup_failed => "cleanup",
+                    Ok(_) => "ok",
+                    Err(_) => "failed",
+                };
+                if save_exit_status(&root, status).is_err() {
+                    eprintln!("XFM: cannot record exit backup status")
+                }
+            }
             finish();
         });
         let mut join = Some(worker);
         let final_wake = wake.clone();
-        App::on_app_quit(cx, move |_| {
+        App::on_app_quit(cx, move |_app| {
             closing.close();
             final_wake.close();
+            #[cfg(windows)]
+            if let Some(queue) = _app.try_global::<ExitWrites>()
+                && let Some(worker) = join.take()
+            {
+                queue.0.borrow_mut().push(worker);
+            }
             let join = join.take();
             async move {
                 if let Some(worker) = join {
@@ -308,9 +429,65 @@ impl SessionWriter {
             }
         })
         .detach();
-        Self { state, wake }
+        Self {
+            state,
+            wake,
+            restore: None,
+        }
     }
 
+    fn track_export(&self) -> Option<Sender<()>> {
+        let mut state = self.state.lock().ok()?;
+        if self.wake.is_closed() {
+            return None;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        state.exporting = Some(rx);
+        Some(tx)
+    }
+
+    pub(crate) fn restoring(&self) -> bool {
+        self.restore.as_ref().is_some_and(|queue| {
+            queue
+                .lock()
+                .map_or(true, |q| q.writing() || q.active.is_some())
+        })
+    }
+    // 已经落盘的还原内容会在后续保存时合并, 可以正常重启, 但仍禁止迁移配置
+    pub(crate) fn restore_writing(&self) -> bool {
+        self.restore
+            .as_ref()
+            .is_some_and(|queue| queue.lock().map_or(true, |q| q.writing()))
+    }
+    pub(crate) fn restore(
+        &self,
+        session: Session,
+        selection: Selection,
+    ) -> Option<async_channel::Receiver<Result<std::path::PathBuf, String>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let mut pending = self.state.lock().ok()?;
+        let mut q = self.restore.as_ref()?.lock().ok()?;
+        if q.writing() || q.active.is_some() || self.wake.is_closed() {
+            return None;
+        }
+        q.request = Some((selection, tx));
+        pending.latest = Some(session);
+        pending.due = SaveDue::Changed;
+        let _ = self.wake.try_send(());
+        Some(rx)
+    }
+    pub(crate) fn checkpoint(&self, value: Session) -> Option<async_channel::Receiver<bool>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let mut state = self.state.lock().ok()?;
+        if self.wake.is_closed() || state.barrier.is_some() {
+            return None;
+        }
+        state.latest = Some(value);
+        state.due = SaveDue::Changed;
+        state.barrier = Some(tx);
+        let _ = self.wake.try_send(());
+        Some(rx)
+    }
     fn submit(&self, value: Session) {
         if let Ok(mut state) = self.state.lock()
             && state.latest.as_ref() != Some(&value)
@@ -347,7 +524,7 @@ impl Workspace {
         writer.submit(self.session_snapshot(window));
     }
 
-    pub(super) fn session_snapshot(&self, window: &Window) -> Session {
+    pub(crate) fn session_snapshot(&self, window: &Window) -> Session {
         let placement = window.window_bounds();
         let bounds = placement.get_bounds();
         Session {
@@ -404,9 +581,7 @@ impl Workspace {
             windows_shell_menu_follows_theme: self.windows_shell_menu_follows_theme,
             windows_shell_terminals: self.windows_shell_terminals,
             hidden_native_menu_items: self.hidden_native_menu_items.clone(),
-            #[cfg(windows)]
             menu_order: self.menu_order.clone(),
-            #[cfg(windows)]
             menu_groups: self.menu_groups.clone(),
             #[cfg(windows)]
             menu_blocked: self.menu_health.blocked.clone(),
@@ -473,10 +648,30 @@ mod tests {
     }
 
     #[test]
+    fn restart_waits_for_successful_checkpoint() {
+        let (wake, _updates) = async_channel::bounded(1);
+        let (report, _status) = async_channel::bounded(1);
+        let writer = SessionWriter {
+            restore: None,
+            state: Default::default(),
+            wake,
+        };
+        let first = writer.checkpoint(Session::default()).unwrap();
+        assert!(first.is_empty());
+        flush_session(&writer.state, false, &report, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(first.try_recv(), Ok(false));
+        let second = writer.checkpoint(Session::default()).unwrap();
+        flush_session(&writer.state, false, &report, |_| Ok(()));
+        assert_eq!(second.try_recv(), Ok(true));
+    }
+    #[test]
     fn failed_snapshot_gets_one_exit_attempt_even_without_another_change() {
         let (wake, updates) = async_channel::bounded(1);
         let (report, status) = async_channel::bounded(1);
         let writer = SessionWriter {
+            restore: None,
             state: Default::default(),
             wake,
         };
@@ -502,6 +697,7 @@ mod tests {
         let (wake, _updates) = async_channel::bounded(1);
         let (report, status) = async_channel::bounded(1);
         let writer = SessionWriter {
+            restore: None,
             state: Default::default(),
             wake,
         };
@@ -520,4 +716,37 @@ mod tests {
         assert_eq!(status.try_recv(), Ok(false));
         flush_session(&writer.state, true, &report, |_| panic!("旧快照回写"));
     }
+}
+
+#[test]
+fn restored_sections_survive_subsequent_window_saves() {
+    use xfm_filesystem::snapshots::{Kind, export, inspect};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, load) = SessionStore::open(dir.path()).unwrap();
+    let mut original = load.session;
+    original.desktop.language = "ja-JP".into();
+    let mut change = original.clone();
+    change.desktop.language = "en-US".into();
+    let json = export(&change, dir.path(), Kind::Manual).unwrap();
+    let package = Arc::new(inspect(&json).unwrap());
+    let (tx, rx) = async_channel::bounded(1);
+    let state = Mutex::new(RestoreQueue {
+        root: store.instance_profile().0.to_owned(),
+        request: Some(((package, 1), tx)),
+        committing: false,
+        active: None,
+    });
+    assert!(state.lock().unwrap().writing());
+    RestoreQueue::commit(&state, &store, &original).unwrap();
+    assert!(!state.lock().unwrap().writing());
+    assert!(state.lock().unwrap().active.is_some());
+    let rollback = rx.try_recv().unwrap().unwrap();
+    original.dual = false;
+    RestoreQueue::commit(&state, &store, &original).unwrap();
+    drop(store);
+    let (_, load) = SessionStore::open(dir.path()).unwrap();
+    assert_eq!(load.session.desktop.language, "en-US");
+    assert!(!load.session.dual);
+    let back = inspect(&rollback).unwrap().apply(&load.session, 1).unwrap();
+    assert_eq!(back.desktop.language, "ja-JP");
 }

@@ -1113,6 +1113,8 @@ mod tests {
             deferred_conflict: None,
             cancelling: false,
             deleting: false,
+            recursive_delete: false,
+            dissolving: false,
             recycling: false,
             replay: None,
             creation_draft: None,

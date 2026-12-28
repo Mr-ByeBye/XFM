@@ -306,13 +306,11 @@ fn same_parent(paths: &[PathBuf]) -> bool {
     })
 }
 
-struct Query<'a> {
-    warm: bool,
+struct Query {
     trace: bool,
     custom: bool,
     extended: bool,
     priority: Option<xfm_platform::PinnedHandler>,
-    pins: &'a [String],
 }
 
 // 仅由独立菜单进程的 OLE STA 调用. 扩展加载,子菜单和析构均不进入主进程.
@@ -323,20 +321,18 @@ fn show(
     options: ShellMenuOptions,
     labels: &[String],
     Query {
-        warm,
         trace,
         custom,
         extended,
         priority,
-        pins,
-    }: Query<'_>,
+    }: Query,
 ) -> Result<ShellMenuAction> {
     let hwnd = owner.window;
     let point = owner.point;
     // owner 与菜单子类在当前 STA 存活到跟踪和调用结束.
     unsafe {
         let (context, _view) = if let Some(source) = priority {
-            let Some(context) = pinned::context(hwnd, paths, source) else {
+            let Some(context) = pinned::context(hwnd, paths, source, &options.blocked) else {
                 return Ok(ShellMenuAction::Dismissed);
             };
             (context, None)
@@ -360,10 +356,13 @@ fn show(
             FIRST_SHELL,
             LAST_SHELL,
             flags
-                // 单独的发送到菜单必须让 Shell 在子菜单初始化消息返回前填好目标.
-                | if priority==Some(xfm_platform::PinnedHandler::SendTo){
+                // 融合菜单在 WM_INITMENUPOPUP 返回后只读取一次. 让 Shell 同步填好
+                // 当前展开的子菜单, 避免首次打开 "发送到" 时只收到首个目标
+                | if custom {
                     windows::Win32::UI::Shell::CMF_SYNCCASCADEMENU
-                }else{CMF_ASYNCVERBSTATE}
+                } else {
+                    CMF_ASYNCVERBSTATE
+                }
                 | if extended {
                     windows::Win32::UI::Shell::CMF_EXTENDEDVERBS
                 } else {
@@ -371,12 +370,8 @@ fn show(
                 },
         );
         query.ok()?;
-        if warm {
-            // 只加载处理器. 不跟踪菜单,不枚举子菜单,不保留选区或命令.
-            return Ok(ShellMenuAction::Dismissed);
-        }
         host::stage(trace, host::Stage::Reading)?;
-        let end = FIRST_SHELL + (query.0 as u32 & 0xffff);
+        let end = (FIRST_SHELL + (query.0 as u32 & 0xffff)).min(LAST_SHELL + 1);
         let removed_submenus = RefCell::new(Vec::new());
         if paths.is_empty() {
             background::adapt(menu.0, &context, &options.checked, &removed_submenus)?;
@@ -432,7 +427,7 @@ fn show(
         }
         let command = if custom {
             host::stage(trace, host::Stage::Commands)?;
-            rows::choose(hwnd, &messages, if priority.is_none() { pins } else { &[] })?
+            rows::choose(hwnd, &messages, paths.is_empty())?
         } else {
             if !owner.begin()? {
                 return Ok(ShellMenuAction::Dismissed);

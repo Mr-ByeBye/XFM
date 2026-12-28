@@ -1,7 +1,7 @@
 use super::*;
 use chrono::Local;
 use gpui::AppContext;
-use gpui_component::WindowExt;
+
 use std::time::Instant;
 
 #[derive(Default)]
@@ -34,6 +34,13 @@ impl Workspace {
             loop {
                 let now = Local::now();
                 let Ok(delay) = weak.update_in(cx, |this, w, cx| {
+                    if this
+                        .session_writer
+                        .as_ref()
+                        .is_some_and(|writer| writer.restoring())
+                    {
+                        return 60;
+                    }
                     if !this.privacy.active()
                         && !this.privacy.starting()
                         && this.desktop.backup.due(now)
@@ -42,7 +49,7 @@ impl Workspace {
                             .retry
                             .is_none_or(|retry| Instant::now() >= retry)
                     {
-                        this.backup_now(w, cx);
+                        this.run_backup(true, w, cx);
                     }
                     // 定时检查当地时钟, 休眠唤醒或系统时间改变后重新判断
                     let plan = &this.desktop.backup;
@@ -70,7 +77,13 @@ impl Workspace {
     }
 
     pub(crate) fn backup_now(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.session_writer.is_none()
+        self.run_backup(false, w, cx);
+    }
+    fn run_backup(&mut self, auto: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .session_writer
+            .as_ref()
+            .is_none_or(|writer| writer.restoring())
             || self.privacy.active()
             || self.privacy.starting()
             || self.backup.busy
@@ -78,25 +91,51 @@ impl Workspace {
         {
             return;
         }
+        let Some(exporting) = self
+            .session_writer
+            .as_ref()
+            .and_then(SessionWriter::track_export)
+        else {
+            return;
+        };
         self.backup.busy = true;
         self.backup.error = None;
         cx.notify();
+        if self.desktop.backup.series.is_empty() {
+            self.desktop.backup.series = xfm_filesystem::snapshots::series();
+        }
         let snapshot = self.session_snapshot(w);
         let plan = snapshot.desktop.backup.clone();
-        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-        // 外部目录可能离线, 不占用本地会话保存队列, 也不在退出时阻塞主配置落盘
-        let job =
-            cx.background_spawn(async move { SessionStore::export_snapshot(&snapshot, &stamp) });
+        let job = cx.background_spawn(async move {
+            let _exporting = exporting;
+            use xfm_filesystem::snapshots::{Kind, export_report};
+            let dir = snapshot
+                .desktop
+                .backup
+                .directory
+                .as_deref()
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            export_report(&snapshot, dir, if auto { Kind::Auto } else { Kind::Manual })
+        });
         cx.spawn_in(w, async move |weak, cx| {
             let result = job.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 this.backup.busy = false;
                 cx.notify();
-                if this.desktop.backup != plan {
+                let same = this.desktop.backup == plan;
+                if !same && result.as_ref().is_ok_and(|r| !r.cleanup_failed) {
                     return;
                 }
                 match result {
-                    Ok(path) => {
+                    Ok(report) => {
+                        let path = report.path;
+                        if report.cleanup_failed {
+                            this.backup.error =
+                                Some(xfm_core::tr("备份成功, 部分旧备份未能清理").into());
+                        }
+                        if !same {
+                            return;
+                        }
                         this.desktop.backup.last_success = Some(Local::now().timestamp());
                         this.backup.filename =
                             path.file_name().map(|v| v.to_string_lossy().into_owned());
@@ -105,14 +144,13 @@ impl Workspace {
                     }
                     Err(e) => {
                         if this.backup.retry.is_none() && !this.privacy.active() {
-                            w.push_notification(
-                                xfm_core::tr("配置备份失败, 请在设置中检查备份目录"),
-                                cx,
-                            );
+                            this.backup.filename = None;
                         }
                         this.backup.error =
                             Some(xfm_core::i18n::render("备份失败, {e}", &[format!("{}", e)]));
-                        this.backup.retry = Some(Instant::now() + Duration::from_secs(300));
+                        if same {
+                            this.backup.retry = Some(Instant::now() + Duration::from_secs(300));
+                        }
                     }
                 }
             });

@@ -71,6 +71,19 @@ fn text(s: &mut WordStyle, p: Node<'_, '_>) {
     }
 }
 fn paragraph(s: &mut WordStyle, p: Node<'_, '_>) {
+    if let Some(tabs) = child(p, "tabs") {
+        let mut stops = tabs
+            .children()
+            .filter(|n| n.has_tag_name("tab") && matches!(attr(*n, "val"), Some("left" | "start")))
+            .filter_map(|n| attr(n, "pos")?.parse::<u32>().ok())
+            .filter(|v| (1..=39000).contains(v))
+            .take(32)
+            .map(|v| v as f32 / 15.)
+            .collect::<Vec<_>>();
+        stops.sort_by(f32::total_cmp);
+        stops.dedup();
+        s.tabs = (!stops.is_empty()).then(|| stops.into());
+    }
     if let Some(v) = value(p, "jc") {
         s.align = Some(match v {
             "center" => Align::Center,

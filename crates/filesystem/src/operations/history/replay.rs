@@ -9,8 +9,10 @@ fn absent(path: &Path) -> bool {
 impl Undo {
     fn target(&self) -> Option<(&Path, FileId)> {
         match &self.action {
-            Reverse::Recycle => None,
-            Reverse::Rename(to, id) | Reverse::Restore(to, id) => Some((to, *id)),
+            Reverse::Recycle | Reverse::RecycleShell => None,
+            Reverse::Rename(to, id) | Reverse::Restore(to, id) | Reverse::RestoreShell(to, id) => {
+                Some((to, *id))
+            }
             Reverse::Move { to, parent, .. } => Some((to, *parent)),
         }
     }
@@ -22,7 +24,29 @@ impl Undo {
         control: &TaskControl,
         renaming: bool,
     ) -> std::result::Result<(), String> {
+        self.check_dependencies(ops, control, renaming, false)
+    }
+    fn check_dependencies(
+        &self,
+        ops: &dyn FileOps,
+        control: &TaskControl,
+        renaming: bool,
+        awaiting_parent: bool,
+    ) -> std::result::Result<(), String> {
         let src = &self.path;
+        if matches!(self.action, Reverse::RecycleShell) {
+            // 回放移动会改变目录时间. 仅此种空目录凭据允许变化, 实际回收前再次检查为空
+            if parent_id(ops, src) != Ok(self.parent)
+                || !inspect(ops, src).is_ok_and(|v| {
+                    v.id == self.stamp.id
+                        && v.kind == ObjectKind::Directory
+                        && v.attributes == self.stamp.attributes
+                })
+            {
+                return Err(conflict(src));
+            }
+            return control.check(src).map_err(|e| e.to_string());
+        }
         control.check(src).map_err(|e| e.to_string())?;
         if parent_id(ops, src) != Ok(self.parent) || inspect(ops, src) != Ok(self.stamp) {
             return Err(conflict(src));
@@ -38,7 +62,7 @@ impl Undo {
             }
         }
         if let Some((dst, id)) = self.target()
-            && (parent_id(ops, dst) != Ok(id) || !renaming && !absent(dst))
+            && ((!awaiting_parent && parent_id(ops, dst) != Ok(id)) || !renaming && !absent(dst))
         {
             return Err(conflict(dst));
         }
@@ -69,9 +93,20 @@ impl Undo {
             p.completed_roots = 0;
             p.phase = TransferPhase::Preparing;
         });
-        for item in pending.iter() {
+        let mut restoring = std::collections::HashMap::new();
+        for item in pending.iter().rev() {
             control.update(|p| p.current = Some(item.path.clone()));
-            item.check(ops, control, renaming)?;
+            // 仅允许本批中先还原且标识一致的目标父目录暂缺, 实际移动仍要求父目录已存在且标识相同
+            let awaiting_parent = match &item.action {
+                Reverse::Move { to, parent, .. } | Reverse::RestoreShell(to, parent) => to
+                    .parent()
+                    .is_some_and(|dir| restoring.get(dir) == Some(parent) && absent(dir)),
+                _ => false,
+            };
+            item.check_dependencies(ops, control, renaming, awaiting_parent)?;
+            if let Reverse::RestoreShell(path, _) = &item.action {
+                restoring.insert(path.as_path(), item.stamp.id);
+            }
         }
         // 回放会移除已完成记录. 按目标路径保存原操作之前的变更时间, 包括批量互换名称.
         let before: std::collections::HashMap<_, _> = pending
@@ -167,6 +202,19 @@ impl Undo {
         let src = &self.path;
         self.check(ops, control, false)?;
         match &self.action {
+            Reverse::RecycleShell => {
+                if !fs::read_dir(src).is_ok_and(|mut entries| entries.next().is_none()) {
+                    return Err(conflict(src));
+                }
+                self.check(ops, control, false)?;
+                let receipt = dissolve::recycle_empty(ops, src, self.stamp, control)
+                    .map_err(|e| e.to_string())?;
+                control.record_shell(ops, src, Some(&receipt), self.stamp);
+                control.committed(src, || None);
+                if !absent(src) {
+                    return Ok(Some(conflict(src)));
+                }
+            }
             Reverse::Recycle => {
                 let receipt = ops.recycle_tracked(src).map_err(|e| e.to_string())?;
                 if !absent(src) {
@@ -178,14 +226,18 @@ impl Undo {
                 }
                 control.record_trash(ops, src, receipt.as_deref(), self.stamp);
             }
-            Reverse::Restore(dst, _) => {
+            Reverse::Restore(dst, _) | Reverse::RestoreShell(dst, _) => {
                 ops.restore_recycled(src, dst).map_err(|e| e.to_string())?;
                 if !ops.inspect(dst).is_ok_and(|s| s.stamp.id == self.stamp.id) {
                     control.record(|| Err(UndoIssue::Unverified));
                     return Ok(Some(conflict(dst)));
                 }
                 control.record(|| {
-                    let item = Self::capture(ops, dst, Reverse::Recycle, control)?;
+                    let item = if matches!(self.action, Reverse::RestoreShell(..)) {
+                        Self::capture(ops, dst, Reverse::RecycleShell, &TaskControl::default())?
+                    } else {
+                        Self::capture(ops, dst, Reverse::Recycle, control)?
+                    };
                     if !same_data(item.stamp, self.stamp) || item.tree != self.tree {
                         return Err(UndoIssue::Unverified);
                     }
