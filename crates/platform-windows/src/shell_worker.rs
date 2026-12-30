@@ -50,6 +50,9 @@ fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
 
 fn request(kind: &FileIconKind) -> Option<Vec<u8>> {
     let (mut data, name): (_, &OsStr) = match kind {
+        FileIconKind::Program(_) | FileIconKind::MenuExtension(_) | FileIconKind::MenuBranch(_) => {
+            return None;
+        }
         FileIconKind::Folder => return Some(vec![FOLDER]),
         FileIconKind::File(ext) => (vec![TYPE], ext.as_deref().unwrap_or_default()),
         FileIconKind::Preview {
@@ -411,6 +414,15 @@ pub(super) fn devices() -> io::Result<Vec<PortableDevice>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_program_icon_never_starts_a_shell_job() {
+        let kind = FileIconKind::Program(r"C:\test\app.exe".into());
+        assert!(request(&kind).is_none());
+        assert!(
+            crate::icons::shortcut::program(std::path::Path::new(r"\\server\share\app.exe"))
+                .is_none()
+        );
+    }
     #[test]
     fn menu_catalog_preserves_submenus_and_rejects_invalid_frames() {
         let labels = [false, true].map(|submenu| ShellLabel {

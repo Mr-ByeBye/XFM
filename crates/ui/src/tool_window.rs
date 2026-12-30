@@ -5,6 +5,7 @@ use gpui_component::{Root, WindowExt};
 use xfm_core::tr;
 
 struct Frame {
+    key: &'static str,
     body: AnyView,
     focus: FocusHandle,
     _track: Subscription,
@@ -107,6 +108,7 @@ pub(crate) fn open<T: Render>(
             focus.focus(win);
             let body = build(win, cx).into();
             let frame = cx.new(|cx| Frame {
+                key,
                 body,
                 focus,
                 _track: crate::session::track_child(key, owner, parent, win, cx),
@@ -124,6 +126,38 @@ pub(crate) fn open<T: Render>(
 }
 
 impl Workspace {
+    // 仅底栏按钮再次点击时收起同一主窗口的对应工具, 不影响其他入口和工具
+    pub(crate) fn close_footer_tool(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let mut handled = false;
+        self.tool_windows.retain(|handle| {
+            let Ok(root) = handle.read(cx) else {
+                return false;
+            };
+            let Ok(frame) = root.view().clone().downcast::<Frame>() else {
+                return true;
+            };
+            if frame.read(cx).key != key {
+                return true;
+            }
+            handled = true;
+            // 对话框检查会读取 Root, 通过无类型句柄更新窗口以免重复借用根视图
+            AnyWindowHandle::from(*handle)
+                .update(cx, |_, win, cx| {
+                    if win.has_active_dialog(cx)
+                        || !crate::inspector::can_close(&frame.read(cx).body, cx)
+                    {
+                        win.activate_window();
+                        true
+                    } else {
+                        win.remove_window();
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        });
+        handled
+    }
+
     pub(crate) fn protect_tool_writes(&self, cx: &mut Context<Self>) -> bool {
         for handle in &self.tool_windows {
             if let Ok(root) = handle.read(cx)

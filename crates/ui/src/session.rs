@@ -582,6 +582,15 @@ impl Workspace {
             windows_shell_terminals: self.windows_shell_terminals,
             hidden_native_menu_items: self.hidden_native_menu_items.clone(),
             menu_order: self.menu_order.clone(),
+            #[cfg(windows)]
+            menu_origins: self
+                .menu_order
+                .iter()
+                .filter_map(|k| self.menu_origins.get(k).map(|s| (k.clone(), *s)))
+                .collect(),
+            #[cfg(windows)]
+            menu_secondary: self.menu_secondary.clone(),
+            menu_hides: self.menu_hides.clone(),
             menu_groups: self.menu_groups.clone(),
             #[cfg(windows)]
             menu_blocked: self.menu_health.blocked.clone(),

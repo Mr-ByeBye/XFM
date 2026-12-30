@@ -122,11 +122,21 @@ impl Workspace {
     }
     pub(crate) fn defer_restart(&self, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
+        #[cfg(target_os = "macos")]
+        let installing = matches!(self.update, State::Scheduled);
         cx.defer(move |app| {
             if let Some(h) = crate::window::main_window(app) {
                 // 只借用窗口, 对话框检查会读取 Root, 不能在此独占根视图
                 let _ = gpui::AnyWindowHandle::from(h).update(app, |_, w, app| {
-                    weak.update(app, |s, cx| s.begin_restart(w, cx))
+                    weak.update(app, |s, cx| {
+                        #[cfg(target_os = "macos")]
+                        if installing
+                            && (!matches!(s.update, State::Scheduled) || s.update_dismissed)
+                        {
+                            return;
+                        }
+                        s.begin_restart(w, cx)
+                    })
                 });
             }
         });
@@ -199,6 +209,11 @@ impl Workspace {
             let _ = weak.update_in(cx, |this, w, cx| {
                 this.updater.restarting = false;
                 cx.notify();
+                // 在保存会话期间取消了自动更新或选择了稍后安装, 不再尝试启动新进程
+                #[cfg(target_os = "macos")]
+                if updating && (!matches!(this.update, State::Scheduled) || this.update_dismissed) {
+                    return;
+                }
                 if !saved {
                     this.updater.error = Some(tr("无法保存会话配置"));
                     return;

@@ -11,15 +11,16 @@ use std::{
 use xfm_core::tr;
 use xfm_platform::{ShellBridge, ShellInteraction, TerminalKind};
 mod access;
+mod native;
 mod pins;
 mod press;
 mod priority;
+mod programs;
 mod queries;
+mod shortcuts;
+pub(crate) mod visibility;
 use pins::is_group;
 use priority::{QUICK, is_quick};
-pub(super) fn handler_slot(handler: xfm_platform::PinnedHandler) -> Option<u32> {
-    priority::slot(handler)
-}
 mod aim;
 mod draw;
 pub(crate) mod layout;
@@ -29,10 +30,14 @@ const TERMINAL: u32 = ROOT - 1;
 const PANES: u32 = ROOT - 2;
 const SORT: u32 = ROOT - 3;
 const VIEW: u32 = ROOT - 4;
+const OTHER_EXTENSIONS: u32 = ROOT - 5;
+const OPEN_WITH: u32 = ROOT - 6;
+const SECONDARY: u32 = ROOT - 7;
 
 #[derive(Default)]
 pub(crate) struct WindowsMenus {
     press: Option<press::Press>,
+    dwell: u64,
     pub(super) generation: u64,
     pub(super) open: Option<Popup>,
     pub(super) native: Option<Arc<AtomicBool>>,
@@ -74,6 +79,7 @@ enum Action {
     Tags,
     Branch(u32),
     Shell(u32),
+    Shortcut(usize),
     Native,
     Properties,
     SystemProperties,
@@ -86,6 +92,8 @@ enum Action {
     UnlockDrive,
     EjectDrive,
     EditPin(usize),
+    Program(usize),
+    ManageOpeners,
 }
 #[derive(Clone)]
 struct Row {
@@ -136,6 +144,7 @@ struct Level {
     selected: Option<usize>,
 }
 pub(super) struct Popup {
+    programs: Option<Box<programs::Selection>>,
     pane: PaneId,
     tab: usize,
     dir: PathBuf,
@@ -159,10 +168,16 @@ pub(super) struct Popup {
     branches: HashMap<u32, Vec<Row>>,
     levels: Vec<Level>,
     sessions: HashMap<u32, priority::Session>,
+    shortcuts: Vec<shortcuts::Link>,
+    origins: [u64; priority::SOURCES],
+    awaiting: Vec<u32>,
     pending: press::Pending,
+    native: Option<Box<native::Pending>>,
     routes: HashMap<u32, u32>,
     requested: HashSet<u32>,
     redirects: HashMap<u32, u32>,
+    secondary: Vec<String>,
+    hidden: visibility::Hidden,
     inline: bool,
     issue: Option<&'static str>,
     group_count: u32,
@@ -306,11 +321,14 @@ impl Workspace {
             pane,
             at,
             target,
-            ShellInteraction {
-                extended,
-                cancel,
-                bridge: None,
-            },
+            (
+                None,
+                ShellInteraction {
+                    extended,
+                    cancel,
+                    bridge: None,
+                },
+            ),
             w,
             cx,
         ) {
@@ -342,31 +360,27 @@ impl Workspace {
             && paths.len() <= 64
             && paths.iter().all(|path| path.parent() == paths[0].parent());
         // 已确定属于文件处理器的固定项不适用于空白处, 不为此枚举整个目录背景菜单
-        let route = self
-            .menu_route(
-                extended,
-                direct || paths.is_empty(),
-                layout::PinScope::new(drive, paths.is_empty()),
-            )
-            .filter(|route| *route == 0 || !paths.is_empty());
-        let prepared = hit
-            .and_then(|_| self.take_press(pane, at, &paths, extended))
-            .filter(|q| {
-                if Some(q.route) == route {
-                    true
-                } else {
-                    q.cancel.store(true, Ordering::Release);
-                    false
-                }
-            });
+        let plan = self.menu_plan(
+            extended,
+            direct || paths.is_empty(),
+            layout::PinScope::new(drive, paths.is_empty()),
+            &paths,
+            hit,
+        );
+        let route = plan.root;
+        let prepared = hit.and_then(|_| self.take_press(pane, at, &paths, extended, plan));
         self.menus.reset();
         if prepared.is_none() {
             self.menus.generation = self.menus.generation.wrapping_add(1);
         }
-        let query = prepared
-            .or_else(|| route.map(|r| self.query_menu(pane, at, target, (extended, r), w, cx)));
+        let queries = prepared.unwrap_or_else(|| {
+            plan.routes()
+                .map(|(r, origin)| self.query_menu(pane, at, target, (extended, r, origin), w, cx))
+                .collect()
+        });
         let tab = self.pane(pane).tab();
         let mut popup = Popup {
+            programs: None,
             pane,
             at,
             tab: tab.id,
@@ -390,10 +404,20 @@ impl Workspace {
             presented: None,
             feedback: None,
             sessions: HashMap::new(),
+            shortcuts: Vec::new(),
+            origins: plan.origins,
+            awaiting: plan
+                .routes()
+                .filter(|(id, _)| priority::leaf(*id))
+                .map(|(id, _)| id)
+                .collect(),
             pending: press::Pending::default(),
+            native: None,
             routes: HashMap::new(),
             requested: HashSet::new(),
             redirects: HashMap::new(),
+            secondary: self.menu_secondary.clone(),
+            hidden: visibility::Hidden::default(),
             inline: false,
             issue: None,
             group_count: 0,
@@ -404,7 +428,7 @@ impl Workspace {
         popup.push(ROOT, at, w);
         popup.focus.focus(w);
         self.menus.open = Some(popup);
-        if let Some(query) = query {
+        for query in queries {
             self.attach_query(query, w, cx);
         }
         cx.notify();
@@ -420,10 +444,15 @@ impl Workspace {
     pub(crate) fn menu_pointer_down(
         &mut self,
         at: Point<Pixels>,
+        right: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menus.cancel_press();
+        if right && self.menus.press.is_some() {
+            self.menus.dwell = self.menus.dwell.wrapping_add(1);
+        } else {
+            self.menus.cancel_press();
+        }
         if let Some(flag) = self.menus.native.take() {
             flag.store(true, Ordering::Release)
         }
@@ -462,6 +491,8 @@ impl Workspace {
                     Self::confirm_eject(cx.weak_entity(), target, token, w, cx);
                 }
             }
+            Action::ManageOpeners => self.open_menu_apps(w, cx),
+            Action::Program(index) => self.run_menu_program(p, index, cx),
             Action::DriveHealth => {
                 self.open_menu_health(w, cx);
             }

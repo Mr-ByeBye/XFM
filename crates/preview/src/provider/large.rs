@@ -3,7 +3,7 @@ use super::{
 };
 use image::{ImageDecoder, ImageFormat, codecs::png::PngDecoder, metadata::Orientation};
 use std::{
-    io::{Cursor, Read, Seek},
+    io::{Cursor, Seek},
     path::Path,
 };
 use xfm_platform::{FileId, LargeImageFormat, Platform};
@@ -45,12 +45,12 @@ pub(crate) fn header(
     Ok((kind, (width, height), orientation))
 }
 
-pub(super) fn jpeg_header(data: &[u8]) -> Option<((u32, u32), Orientation)> {
+pub(super) fn fit_header(data: &[u8], ext: &str) -> Option<((u32, u32), Orientation)> {
     let short = data.len().min(64 * 1024);
-    let (_, size, orientation) = header(&data[..short], "jpg")
+    let (_, size, orientation) = header(&data[..short], ext)
         .or_else(|err| {
             if short < data.len() {
-                header(&data[..data.len().min(HEADER_LIMIT)], "jpg")
+                header(&data[..data.len().min(HEADER_LIMIT)], ext)
             } else {
                 Err(err)
             }
@@ -69,22 +69,17 @@ pub(super) fn decode(
 ) -> Result<Bitmap, &'static str> {
     xfm_filesystem::preview::large_image_checked(platform, path, expected, &cancel, |file| {
         let mut prefix = Vec::new();
-        let (kind, dimensions, orientation) = if matches!(ext, "jpg" | "jpeg" | "jpe") {
-            // 走此路径的文件至少 1 MiB. 常见 JPEG 只需读取前 64 KiB
+        // 常见图片只需读取前 64 KiB, 超长元数据再分块补至 1 MiB
+        let (kind, dimensions, orientation) =
             crate::album::header(file, &mut prefix, HEADER_LIMIT, ext, &cancel)
-                .ok_or(READ_ERROR)??
-        } else {
-            prefix.resize(HEADER_LIMIT, 0);
-            file.read_exact(&mut prefix).map_err(|_| READ_ERROR)?;
-            header(&prefix, ext)?
-        };
+                .ok_or(READ_ERROR)??;
         file.rewind().map_err(|_| READ_ERROR)?;
         if cancel() {
             return Err(READ_ERROR);
         }
         let edge = choose_edge(&prefix, dimensions, orientation).ok_or(DECODE_ERROR)?;
         drop(prefix);
-        // Windows 未缩放的普通 JPEG 仍走原像素解码器, 只为本来就要交给 WIC 缩放的照片省掉整文件副本
+        // Windows 未缩放的普通图片仍走原像素解码器, 保持颜色和精度
         if cfg!(windows)
             && matches!(kind, LargeImageFormat::Jpeg)
             && dimensions.0.max(dimensions.1) <= edge

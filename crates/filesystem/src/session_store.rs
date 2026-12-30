@@ -13,6 +13,7 @@ pub mod profile;
 mod window_slots;
 pub use window_slots::WindowSlot;
 
+pub mod menu_programs;
 pub mod snapshots;
 const PRIMARY: &str = "session.json";
 const BACKUP: &str = "session.previous.json";
@@ -22,6 +23,7 @@ pub struct SessionStore {
     root: PathBuf,
     write_lock: Option<File>,
     compatible: bool,
+    pub menu_programs: menu_programs::Loaded,
 }
 
 #[derive(Default)]
@@ -112,6 +114,7 @@ impl SessionStore {
                 root: root.to_path_buf(),
                 write_lock,
                 compatible,
+                menu_programs: menu_programs::load(root),
             },
             restored,
         ))

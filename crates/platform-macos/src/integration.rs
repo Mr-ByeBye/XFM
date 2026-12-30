@@ -5,6 +5,22 @@ use objc2_foundation::{NSError, NSString, NSURL};
 use std::{fs, io, path::Path, sync::mpsc, time::Duration};
 use xfm_platform::{ExternalTarget, FolderHandler};
 
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn LSRegisterURL(url: *const std::ffi::c_void, update: u8) -> i32;
+}
+
+fn register_viewer(app: &NSURL) -> io::Result<()> {
+    // NSURL 与 CFURLRef 可桥接. 借用有效的本机应用包 URL, 同步刷新本应用的声明
+    let status = unsafe { LSRegisterURL(std::ptr::from_ref(app).cast(), 1) };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "Launch Services (OSStatus {status})"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn target(text: &str) -> io::Result<ExternalTarget> {
     let invalid = || {
         io::Error::new(
@@ -82,7 +98,19 @@ fn update(folder: &NSURL, change: Option<(FolderHandler, bool)>) -> io::Result<F
         return Err(io::Error::other(xfm_core::tr("需要 macOS 12 或更高版本")));
     }
     let app = if xfm {
-        file_url(Path::new("/Applications/XFM.app"), true)?
+        let url = file_url(Path::new("/Applications/XFM.app"), true)?;
+        register_viewer(&url)?;
+        // 刷新注册不会授权改变默认程序, 如系统已切换至其他文件管理器则停止
+        let actual = current(&workspace, folder)?;
+        if actual.xfm() {
+            return Ok(actual);
+        }
+        if actual != expected {
+            return Err(io::Error::other(xfm_core::tr(
+                "检测到其他文件浏览器, 未更改关联",
+            )));
+        }
+        url
     } else {
         workspace
             .URLForApplicationWithBundleIdentifier(&NSString::from_str("com.apple.finder"))
@@ -106,11 +134,18 @@ fn update(folder: &NSURL, change: Option<(FolderHandler, bool)>) -> io::Result<F
             "系统未批准或已取消, 请刷新确认",
         )));
     }
-    let after = current(&workspace, folder)?;
-    if (xfm && !after.xfm()) || (!xfm && !after.finder()) {
-        return Err(io::Error::other(xfm_core::tr(
-            "系统尚未切换默认程序, 请刷新确认",
-        )));
+    // 系统完成回调有时早于关联生效. 只重读, 不重复提交或弹出确认
+    for delay in [0, 80, 160, 320, 640] {
+        std::thread::sleep(Duration::from_millis(delay));
+        let after = current(&workspace, folder)?;
+        if (xfm && after.xfm()) || (!xfm && after.finder()) {
+            return Ok(after);
+        }
+        if !after.finder() && !after.xfm() {
+            break;
+        }
     }
-    Ok(after)
+    Err(io::Error::other(xfm_core::tr(
+        "系统尚未切换默认程序, 请刷新确认",
+    )))
 }

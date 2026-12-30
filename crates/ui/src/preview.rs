@@ -129,6 +129,7 @@ enum Layout {
     Folder,
     Audio,
     Video,
+    Compare,
 }
 impl Layout {
     #[cfg(windows)]
@@ -173,43 +174,67 @@ impl Layout {
             Self::Folder => owner.popup_windows.get("folder-preview").copied(),
             Self::Audio => owner.media_windows[0],
             Self::Video => owner.media_windows[1],
+            Self::Compare => owner.popup_windows.get("compare-preview").copied(),
         }
     }
-    fn height(self) -> f32 {
+    fn minimum(self) -> gpui::Size<Pixels> {
         match self {
-            Self::Standard => 300.,
-            Self::Folder => 136.,
-            Self::Audio => 160.,
-            Self::Video => 300.,
+            Self::Compare => size(px(620.), px(270.)),
+            _ => size(px(400.), px(136.)),
         }
     }
-}
-fn bounds(mode: Layout, saved: Option<WindowState>, cx: &gpui::App) -> WindowBounds {
-    if let Some(s) = saved.filter(|s| {
-        s.width >= 400.
-            && s.height >= mode.height()
-            && [s.x, s.y, s.width, s.height].iter().all(|n| n.is_finite())
-    }) {
-        let b = Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height)));
-        if cx.displays().iter().any(|d| {
-            d.bounds().contains(&(b.origin + point(px(100.), px(20.))))
-                && b.size.width <= d.bounds().size.width * 1.5
-                && b.size.height <= d.bounds().size.height * 1.5
-        }) {
-            return if s.maximized {
-                WindowBounds::Maximized(b)
-            } else {
-                WindowBounds::Windowed(b)
-            };
+
+    fn default_size(self) -> (f32, f32) {
+        match self {
+            Self::Standard => (850., 610.),
+            Self::Folder => (700., 540.),
+            Self::Audio => (490., 182.),
+            Self::Video => (860., 550.),
+            Self::Compare => (1120., 690.),
         }
     }
-    let (w, h) = match mode {
-        Layout::Standard => (850., 610.),
-        Layout::Folder => (700., 540.),
-        Layout::Audio => (490., 182.),
-        Layout::Video => (860., 550.),
-    };
-    WindowBounds::centered(size(px(w), px(h)), cx)
+
+    fn save(
+        self,
+        owner: &WeakEntity<Workspace>,
+        parent: AnyWindowHandle,
+        window: &Window,
+        cx: &mut gpui::App,
+    ) {
+        if window.is_fullscreen() {
+            return;
+        }
+        let b = window.window_bounds().get_bounds();
+        let state = WindowState {
+            x: b.origin.x.into(),
+            y: b.origin.y.into(),
+            width: b.size.width.into(),
+            height: b.size.height.into(),
+            maximized: window.is_maximized(),
+        };
+        if !self.valid(state) {
+            return;
+        }
+        let _ = parent.update(cx, |_, main, cx| {
+            let _ = owner.update(cx, |this, _| {
+                if self.saved(this) == Some(state) {
+                    return;
+                }
+                match self {
+                    Layout::Folder => {
+                        this.popup_windows.insert("folder-preview".into(), state);
+                    }
+                    Layout::Compare => {
+                        this.popup_windows.insert("compare-preview".into(), state);
+                    }
+                    Layout::Standard => this.preview_window = Some(state),
+                    Layout::Audio => this.media_windows[0] = Some(state),
+                    Layout::Video => this.media_windows[1] = Some(state),
+                }
+                this.remember(main);
+            });
+        });
+    }
 }
 
 impl Workspace {
@@ -540,24 +565,11 @@ impl Workspace {
         let layout = Layout::for_file(&entry, &origin);
         #[cfg(windows)]
         let layout = layout.for_device(resume.device.is_some());
-        let saved = layout.saved(self);
         let prefs = self.desktop.preview;
-        // 文件夹独立记忆, 单张图片的自动适配不参与其尺寸和位置恢复.
-        let initial = if layout == Layout::Folder {
-            let displays = cx.displays();
-            window.display(cx).map(|d| {
-                sizing::folder_bounds(saved, d.bounds(), displays.iter().map(|d| d.bounds()))
-            })
-        } else if layout == Layout::Standard
-            && prefs.auto_size
-            && !saved.is_some_and(|s| s.maximized)
-        {
-            window
-                .display(cx)
-                .map(|d| sizing::initial(&entry, d.bounds(), saved))
-        } else {
-            None
-        };
+        let saved = layout.saved(self).filter(|s| layout.valid(*s));
+        // 只有没有可恢复尺寸时才按内容适配, 包括图片解码完成后的第二次调整
+        let auto = layout == Layout::Standard && prefs.auto_size && saved.is_none();
+        let initial = layout.opening(saved, auto.then_some(&entry), window, cx);
         let platform = self.browser.platform.clone();
         // GPUI 同步绘制第一帧, 需要在外层 Workspace 的更新结束后新建窗口
         cx.defer(move |cx| {
@@ -570,8 +582,8 @@ impl Workspace {
                     title: Some(preview_title(&entry).into()),
                     ..Default::default()
                 }),
-                window_bounds: Some(initial.unwrap_or_else(|| bounds(layout, saved, cx))),
-                window_min_size: Some(size(px(400.), px(136.))),
+                window_bounds: Some(initial),
+                window_min_size: Some(layout.minimum()),
                 ..Default::default()
             };
             let settings_owner = main.clone();
@@ -632,7 +644,7 @@ impl Workspace {
                 });
                 view.update(cx, |this, cx| {
                     this.focus.focus(win);
-                    this.watch_size(win);
+                    this.watch_size(win, auto);
                     if this.media_info.open && this.layout == Layout::Audio {
                         this.expand_audio(win, cx);
                     }
@@ -845,39 +857,6 @@ impl Preview {
         }
     }
 
-    fn save_bounds(&self, window: &Window, cx: &mut Context<Self>) {
-        if window.is_fullscreen() {
-            return;
-        }
-        let b = window.window_bounds().get_bounds();
-        if b.size.width < px(400.) || b.size.height < px(self.layout.height()) {
-            return;
-        }
-        let state = WindowState {
-            x: b.origin.x.into(),
-            y: b.origin.y.into(),
-            width: b.size.width.into(),
-            height: b.size.height.into(),
-            maximized: window.is_maximized(),
-        };
-        let owner = self.owner.clone();
-        let _ = self.parent.update(cx, |_, main, cx| {
-            let _ = owner.update(cx, |this, _| {
-                match self.layout {
-                    Layout::Folder => {
-                        if this.popup_windows.get("folder-preview") == Some(&state) {
-                            return;
-                        }
-                        this.popup_windows.insert("folder-preview".into(), state);
-                    }
-                    Layout::Standard => this.preview_window = Some(state),
-                    Layout::Audio => this.media_windows[0] = Some(state),
-                    Layout::Video => this.media_windows[1] = Some(state),
-                }
-                this.remember(main);
-            });
-        });
-    }
     fn change_file(
         &mut self,
         file: Entry,
@@ -934,7 +913,7 @@ impl Preview {
             && !window.is_fullscreen()
             && let Ok(saved) = self.owner.read_with(cx, |owner, _| next.saved(owner))
         {
-            let mut target = bounds(next, saved, cx).get_bounds().size;
+            let mut target = next.opening(saved, None, window, cx).get_bounds().size;
             if next == Layout::Audio && self.media_info.open {
                 target = self.expanded_audio_size(target);
             }
@@ -1251,12 +1230,12 @@ impl Preview {
                 .as_deref()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| {
-                    ["jpg", "jpeg", "jpe"]
+                    ["jpg", "jpeg", "jpe", "png", "bmp"]
                         .iter()
                         .any(|ext| e.eq_ignore_ascii_case(ext))
                 })
         {
-            provider.request_jpeg(self.entry.clone(), self.edge, self.jpeg_fit(window, cx))
+            provider.request_fitted_image(self.entry.clone(), self.edge, self.image_fit(window, cx))
         } else {
             provider.request(self.entry.clone(), self.edge, station, show_hidden)
         };
@@ -1281,7 +1260,7 @@ impl Preview {
                         return None;
                     }
                     let delay = match output {
-                        Output::JpegDraft {
+                        Output::ImageDraft {
                             image,
                             source,
                             edge,

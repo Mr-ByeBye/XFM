@@ -4,9 +4,10 @@ use xfm_core::tr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum Scope {
-    #[default]
+    #[cfg_attr(target_os = "macos", default)]
     All,
     Current,
+    #[cfg_attr(windows, default)]
     File,
     Folder,
     Blank,
@@ -40,11 +41,15 @@ impl Scope {
             Self::Drive => "磁盘",
         })
     }
-    fn allows(self, id: &str, multi: bool) -> bool {
-        if matches!(id, "more" | "win:inline") {
-            return cfg!(windows);
+    pub(super) fn allows(self, id: &str, multi: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if id.starts_with("app:") {
+            return self != Self::Drive;
         }
-        if self == Self::All || id == "|" {
+        if matches!(id, "more" | "win:inline") {
+            return id == "more" || cfg!(windows);
+        }
+        if self == Self::All || id == "|" || layout::marker(id).is_some() {
             return true;
         }
         if self == Self::Drive {
@@ -55,6 +60,12 @@ impl Scope {
             #[cfg(target_os = "macos")]
             "mac-open-with" => !multi && self == Self::File,
             #[cfg(target_os = "macos")]
+            "mac-look" => !multi && self == Self::File,
+            #[cfg(target_os = "macos")]
+            "mac-alias" => !blank && !multi,
+            #[cfg(target_os = "macos")]
+            "mac-services" | "mac-shortcuts" => !blank,
+            #[cfg(target_os = "macos")]
             "mac-hidden" | "mac-scroll" | "mac-sidebar" => blank,
             #[cfg(target_os = "macos")]
             "mac-finder" | "paste" | "refresh" | "properties" => true,
@@ -63,6 +74,7 @@ impl Scope {
             "open" | "rename" | "favorite" => !multi && (!blank || id == "favorite"),
             #[cfg(windows)]
             "other" | "tab" => !multi && self == Self::Folder,
+            "win-open-with" => !multi && self == Self::File,
             "sort" | "view" | "folder" | "create" => blank,
             #[cfg(windows)]
             "refresh" => blank,
@@ -89,6 +101,10 @@ pub(super) enum Origin {
     Mac,
     #[cfg(target_os = "macos")]
     OpenWith,
+    #[cfg(target_os = "macos")]
+    Services,
+    Applications,
+    Custom,
     Xfm,
 }
 
@@ -104,7 +120,9 @@ impl Origin {
 
     #[cfg(windows)]
     fn for_id(id: &str) -> Self {
-        if let Some(label) = layout::extension_name(id) {
+        if let Some((parent, _, _, _)) = layout::leaf_parts(id) {
+            layout::provider(parent).map_or(Self::Windows, Self::Program)
+        } else if let Some(label) = layout::extension_name(id) {
             Self::provider(label).map_or(Self::Windows, Self::Program)
         } else if let Some(source) = layout::source_handler(id).and_then(layout::source_id) {
             Self::Program(source)
@@ -117,7 +135,9 @@ impl Origin {
 
     #[cfg(target_os = "macos")]
     fn for_id(id: &str) -> Self {
-        if layout::extension_name(id).is_some() {
+        if layout::service_title(id).is_some() {
+            Self::Services
+        } else if layout::extension_name(id).is_some() {
             Self::OpenWith
         } else if layout::glyph(id) == "menu-mac" {
             Self::Mac
@@ -126,10 +146,19 @@ impl Origin {
         }
     }
 
+    pub(super) fn app(command: &xfm_core::menu_apps::Command) -> Self {
+        if command.opener() || command.template {
+            Self::Applications
+        } else {
+            Self::Custom
+        }
+    }
     pub fn title(self) -> String {
         match self {
             Self::All => tr("全部").into(),
             Self::Xfm => "XFM".into(),
+            Self::Applications => tr("应用程序").into(),
+            Self::Custom => tr("自定义命令").into(),
             #[cfg(windows)]
             Self::Windows => "Windows".into(),
             #[cfg(windows)]
@@ -138,6 +167,8 @@ impl Origin {
             Self::Mac => "macOS".into(),
             #[cfg(target_os = "macos")]
             Self::OpenWith => tr("打开方式").into(),
+            #[cfg(target_os = "macos")]
+            Self::Services => tr("系统服务").into(),
         }
     }
 }
@@ -157,6 +188,7 @@ pub(super) struct Plan {
     pub origins: Vec<Origin>,
 }
 impl Plan {
+    #[cfg(test)]
     pub fn new(
         saved: &[String],
         hidden: &[String],
@@ -165,7 +197,16 @@ impl Plan {
         multi: bool,
         query: &str,
     ) -> Self {
-        let mut ids = layout::order(saved);
+        Self::from_order(layout::order(saved), hidden, names, scope, multi, query)
+    }
+    pub fn from_order(
+        mut ids: Vec<String>,
+        hidden: &[String],
+        names: &[String],
+        scope: Scope,
+        multi: bool,
+        query: &str,
+    ) -> Self {
         let mut existing: HashSet<_> = ids
             .iter()
             .filter_map(|s| layout::extension_name(s).map(key))
@@ -184,7 +225,13 @@ impl Plan {
             let builtins = layout::builtin_keys().collect::<HashSet<_>>();
             for label in hidden {
                 let k = key(label);
-                if !label.starts_with("XFM - ") && !builtins.contains(&k) && existing.insert(k) {
+                if !label.starts_with("XFM - ")
+                    && !builtins.contains(&k)
+                    && !ids
+                        .iter()
+                        .any(|id| id.starts_with("svc:") && key(&layout::title(id)) == k)
+                    && existing.insert(k)
+                {
                     extra.push(layout::extension_id(label));
                 }
             }
@@ -222,6 +269,18 @@ impl Plan {
                 let applies = match layout::extension_name(id) {
                     Some(name) => scope == Scope::All || available.contains(&key(name)),
                     #[cfg(windows)]
+                    None if let Some((_, _, _, target)) = layout::leaf_parts(id) => {
+                        scope == Scope::All
+                            || target == "*" && matches!(scope, Scope::File | Scope::Folder)
+                            || scope
+                                == match target {
+                                    "/" => Scope::Folder,
+                                    "@" => Scope::Blank,
+                                    "#" => Scope::Drive,
+                                    _ => Scope::File,
+                                }
+                    }
+                    #[cfg(windows)]
                     None if id.starts_with("source:") => {
                         scope == Scope::All
                             || matches!(scope, Scope::File | Scope::Folder)
@@ -253,6 +312,14 @@ impl Plan {
         if submenus.is_empty() {
             return;
         }
+        // 定向源和同名的 Shell 级联只提供一个可添加的入口
+        self.visible.retain(|&i| {
+            let id = &self.ids[i];
+            !self.implicit.contains(id)
+                || !layout::extension_name(id)
+                    .and_then(layout::provider)
+                    .is_some_and(|s| self.ids.iter().any(|e| e == s))
+        });
         for id in &mut self.ids {
             if let Some(name) = id.strip_prefix("ext:")
                 && self.implicit.contains(id)
@@ -271,7 +338,38 @@ impl Plan {
             .is_some_and(|id| self.implicit.contains(id))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn add_services<'a>(
+        &mut self,
+        services: impl IntoIterator<Item = &'a String>,
+        scope: Scope,
+    ) {
+        if !matches!(scope, Scope::All | Scope::File | Scope::Folder) {
+            self.visible
+                .retain(|&i| layout::service_title(&self.ids[i]).is_none());
+            return;
+        }
+        for service in services {
+            if layout::service_title(service).is_some() && !self.ids.contains(service) {
+                self.visible.push(self.ids.len());
+                self.ids.push(service.clone());
+                self.implicit.insert(service.clone());
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn split_sources(&mut self, filter: Origin, search: &str) {
+        self.split_ranked(filter, search, &[], &[])
+    }
+
+    pub fn split_ranked(
+        &mut self,
+        filter: Origin,
+        search: &str,
+        disabled: &[bool],
+        commands: &[xfm_core::menu_apps::Command],
+    ) {
         // 搜索只过滤左侧, 右侧保留完整的落点, 可把匹配项拖到任意命令旁边
         let search = search.trim().to_lowercase();
         let mut rows = Vec::with_capacity(self.visible.len());
@@ -280,30 +378,46 @@ impl Plan {
         self.origins.push(Origin::Windows);
         for &index in &self.visible {
             let id = &self.ids[index];
-            if id == "|" {
+            if id == "|" || layout::marker(id).is_some() {
                 continue;
             }
-            let origin = Origin::for_id(id);
+            let command =
+                layout::program_id(id).and_then(|n| commands.iter().find(|cmd| cmd.id == n));
+            if id.starts_with("app:") && command.is_none() {
+                continue;
+            }
+            let origin = command.map_or_else(|| Origin::for_id(id), Origin::app);
             if !self.origins.contains(&origin) {
                 self.origins.push(origin);
             }
             if (filter == Origin::All || filter == origin)
                 && (search.is_empty()
-                    || layout::title(id).to_lowercase().contains(&search)
+                    || command
+                        .map_or_else(|| layout::title(id), |cmd| cmd.label().to_owned())
+                        .to_lowercase()
+                        .contains(&search)
                     || origin.title().to_lowercase().contains(&search))
             {
-                rows.push((origin, index));
+                let rank = if disabled.is_empty() {
+                    0
+                } else if disabled[index] {
+                    2
+                } else {
+                    u8::from(self.implicit.contains(id))
+                };
+                rows.push((rank, origin, index));
             }
         }
-        rows.sort_unstable_by_key(|&(origin, index)| {
+        rows.sort_unstable_by_key(|&(rank, origin, index)| {
             (
+                rank,
                 origin,
                 !self.ids[index].starts_with("source:"),
                 &self.ids[index],
             )
         });
         let mut previous = None;
-        for (origin, index) in rows {
+        for (_, origin, index) in rows {
             if filter == Origin::All
                 && Some(origin) != previous
                 && !self.ids[index].starts_with("source:")
@@ -315,6 +429,10 @@ impl Plan {
         }
         self.visible
             .retain(|&index| !self.implicit.contains(&self.ids[index]));
+        // 只排展示索引, 禁用项恢复时仍在用户保存的原位置
+        if !disabled.is_empty() {
+            self.visible.sort_by_key(|&index| disabled[index]);
+        }
     }
 
     pub fn can_move(&self, index: usize) -> bool {
@@ -325,7 +443,7 @@ impl Plan {
                 .any(|entry| matches!(entry, Source::Item(i) if *i == index))
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub fn set_inline(&mut self, inline: bool) -> bool {
         let (from, to) = if inline {
             ("more", "win:inline")
@@ -362,6 +480,108 @@ pub(super) fn label(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_sources_filter_by_name_and_keep_the_full_drop_order() {
+        let mut app = xfm_core::menu_apps::Command::custom("viewer".into());
+        app.id = 17;
+        app.title = "Viewer Sample".into();
+        app.args = vec!["{files}".into()];
+        app.scope = xfm_core::menu_apps::Scope::Files;
+        app.group.clear();
+        let mut custom = app.clone();
+        custom.id = 18;
+        custom.set_command_group("Tools");
+        let commands = [app, custom];
+        let order = ["open", "app:17", "app:18", "copy"]
+            .map(String::from)
+            .to_vec();
+        for (origin, index) in [(Origin::Applications, 1), (Origin::Custom, 2)] {
+            let mut plan = Plan::from_order(order.clone(), &[], &[], Scope::All, false, "");
+            plan.split_ranked(origin, "vIewEr", &[], &commands);
+            assert!(matches!(plan.sources.as_slice(),[Source::Item(i)] if *i==index));
+            assert_eq!(plan.visible, [0, 1, 2, 3]);
+            assert_eq!(plan.save(""), Some(order.clone()));
+        }
+    }
+    #[test]
+    fn enabled_first_is_a_view_and_never_rewrites_the_saved_layout() {
+        let ids = ["open", "copy", "|", "cut", "group:Tools", "delete"]
+            .map(String::from)
+            .to_vec();
+        let mut plan = Plan::from_order(ids.clone(), &[], &[], Scope::All, false, "");
+        let disabled = [false, true, false, false, false, true];
+        plan.split_ranked(Origin::All, "", &disabled, &[]);
+        assert_eq!(plan.visible, [0, 2, 3, 4, 1, 5]);
+        let flags = plan
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                Source::Heading(_) => None,
+                Source::Item(i) => Some(disabled[*i]),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(flags, [false, false, true, true]);
+        assert_eq!(plan.save("").unwrap(), ids);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn existing_programs_merge_once_and_keep_custom_positions_after_rename() {
+        let mut cmd = xfm_core::menu_apps::Command::custom("Notepad3.exe".into());
+        cmd.id = 7;
+        let mut second = cmd.clone();
+        second.id = 12;
+        let mut apps = [cmd, second];
+        let legacy = layout::program_order(&[], &apps);
+        assert!(legacy.windows(2).any(|p| p == ["app:7", "app:12"]));
+        let saved = ["open", "app:7", "|", "app:7", "app:1", "more"].map(String::from);
+        apps[0].title = "renamed".into();
+        apps[1].enabled = false;
+        let ids = layout::program_order(&saved, &apps);
+        assert_eq!(&ids[..5], ["open", "app:7", "|", "app:12", "more"]);
+        let mut plan = Plan::from_order(ids, &[], &[], Scope::All, false, "");
+        plan.split_sources(Origin::All, "");
+        assert!(plan.visible.contains(&1));
+        assert!(!plan.sources.iter().any(|s| matches!(s, Source::Item(1))));
+        plan.ids.swap(0, 1);
+        let saved = plan.save("app:7").unwrap();
+        assert_eq!(layout::program_order(&saved, &apps), saved);
+        assert!(
+            !layout::program_order(&saved, &apps[1..])
+                .iter()
+                .any(|id| id == "app:7")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_services_can_be_pinned_independently_of_their_apps() {
+        let id = "svc:example.archive:paths|Archive/Unpack";
+        let labels = ["Archive".into()];
+        let services = [id.to_owned(), "svc:example.other:paths|Other/Unpack".into()];
+        let mut p = Plan::new(&[], &[], &labels, Scope::File, false, "");
+        p.add_services(&services, Scope::File);
+        p.split_sources(Origin::Services, "archive");
+        let [Source::Item(i)] = p.sources.as_slice() else {
+            panic!("missing service")
+        };
+        assert!(p.implicit(*i) && p.can_move(*i));
+        let saved = p.save(id).unwrap();
+        assert!(saved.iter().any(|s| s == id));
+        assert!(
+            !saved
+                .iter()
+                .any(|s| s.starts_with("ext:") || s == &services[1])
+        );
+        let mut p = Plan::new(&saved, &[], &labels, Scope::Folder, false, "");
+        p.add_services(&services, Scope::Folder);
+        p.split_sources(Origin::All, "");
+        assert_eq!(p.visible.iter().filter(|&&i| p.ids[i] == id).count(), 1);
+        assert_eq!(layout::title(id), "Archive/Unpack");
+        let mut p = Plan::new(&saved, &[], &[], Scope::Blank, false, "");
+        p.add_services(&services, Scope::Blank);
+        assert!(!p.visible.iter().any(|&i| p.ids[i] == id));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_apps_are_separate_from_system_actions_and_pin_before_open_with() {
@@ -373,11 +593,17 @@ mod tests {
         };
         assert!(plan.implicit(*index) && plan.can_move(*index));
         assert_eq!(plan.ids[*index], "ext:TextEdit");
-        assert!(
+        assert!(plan.visible.iter().all(|&i| !plan.implicit(i)));
+        assert_eq!(
             plan.visible
                 .iter()
-                .all(|&i| !plan.implicit(i) && plan.ids[i] != "more")
+                .filter(|&&i| plan.ids[i] == "more")
+                .count(),
+            1
         );
+        assert!(plan.visible.iter().any(|&i| plan.ids[i] == "mac-look"));
+        assert!(!Scope::File.allows("mac-look", true));
+        assert!(!Scope::Blank.allows("mac-alias", false));
         assert!(plan.visible.iter().any(|&i| plan.ids[i] == "mac-open-with"));
         let saved = plan.save("ext:TextEdit").unwrap();
         let at = saved.iter().position(|id| id == "ext:TextEdit").unwrap();

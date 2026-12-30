@@ -121,6 +121,7 @@ impl Workspace {
             && let Some(handle) = native_handle(window)
             && self.browser.platform.hide_to_tray(handle)
         {
+            self.release_menu_host();
             self.close_tools(cx);
             self.close_preview(cx);
             self.remember(window);
@@ -444,7 +445,10 @@ pub fn render(
                     .hover(move |style| style.bg(if symbol == "close" { p.error } else { p.hover }))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
                         match area {
-                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Min => {
+                                workspace.release_menu_host();
+                                window.minimize_window();
+                            }
                             WindowControlArea::Max => return,
                             WindowControlArea::Close => {
                                 if workspace.request_close(window, cx) {

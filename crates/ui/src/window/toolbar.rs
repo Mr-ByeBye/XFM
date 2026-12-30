@@ -39,6 +39,16 @@ fn appearance_item(choice: Appearance) -> (&'static str, &'static str) {
     }
 }
 
+impl Workspace {
+    fn appearance_indicator(&self) -> (&'static str, &'static str) {
+        match self.desktop.view.theme_schedule.mode {
+            xfm_core::ThemeCycle::Manual => appearance_item(self.appearance),
+            xfm_core::ThemeCycle::Clock => ("history", xfm_core::tr("定时")),
+            xfm_core::ThemeCycle::Solar => ("sun", xfm_core::tr("日出日落")),
+        }
+    }
+}
+
 fn choice_item(
     symbol: &'static str,
     label: &'static str,
@@ -169,7 +179,7 @@ impl Workspace {
             f32::from(window.viewport_size().width),
             |item| {
                 let label = if item.id == "appearance" {
-                    appearance_item(self.appearance).1
+                    self.appearance_indicator().1
                 } else {
                     item.label
                 };
@@ -662,7 +672,8 @@ impl Workspace {
         if id == "appearance" {
             let view = cx.weak_entity();
             let appearance = self.appearance;
-            let (appearance_icon, appearance_label) = appearance_item(appearance);
+            let manual = self.desktop.view.theme_schedule.mode == xfm_core::ThemeCycle::Manual;
+            let (appearance_icon, appearance_label) = self.appearance_indicator();
             let mode_menu = ToolbarMenuTrigger(
                 self.toolbar_tool(
                     "appearance",
@@ -683,7 +694,7 @@ impl Workspace {
                             let (symbol, label) = appearance_item(choice);
                             menu.item(
                                 choice_item(symbol, label, None)
-                                    .checked(appearance == choice)
+                                    .checked(manual && appearance == choice)
                                     .on_click(move |_, window, cx| {
                                         view.update(cx, |this, cx| {
                                             this.set_appearance(choice, window, cx)

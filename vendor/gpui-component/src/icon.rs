@@ -1,8 +1,8 @@
 use crate::{ActiveTheme, Sizable, Size};
 use gpui::{
-    prelude::FluentBuilder as _, svg, AnyElement, App, AppContext, Context, Entity, Hsla,
-    IntoElement, Radians, Render, RenderOnce, SharedString, StyleRefinement, Styled, Svg,
-    Transformation, Window,
+    AnyElement, App, AppContext, Context, Entity, Hsla, IntoElement, Radians, Render, RenderOnce,
+    SharedString, StyleRefinement, Styled, Svg, Transformation, Window,
+    prelude::FluentBuilder as _, svg,
 };
 
 /// Types implementing this trait can automatically be converted to [`Icon`].
@@ -226,6 +226,10 @@ impl RenderOnce for IconName {
 
 #[derive(IntoElement)]
 pub struct Icon {
+    #[cfg(target_os = "macos")]
+    popup_image: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) popup_source: Option<gpui::ImageSource>,
     base: Svg,
     style: StyleRefinement,
     path: SharedString,
@@ -237,6 +241,10 @@ pub struct Icon {
 impl Default for Icon {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            popup_image: false,
+            #[cfg(target_os = "macos")]
+            popup_source: None,
             base: svg().flex_none().size_4(),
             style: StyleRefinement::default(),
             path: "".into(),
@@ -250,6 +258,11 @@ impl Default for Icon {
 impl Clone for Icon {
     fn clone(&self) -> Self {
         let mut this = Self::default().path(self.path.clone());
+        #[cfg(target_os = "macos")]
+        {
+            this.popup_image = self.popup_image;
+            this.popup_source = self.popup_source.clone();
+        }
         this.style = self.style.clone();
         this.rotation = self.rotation;
         this.size = self.size;
@@ -259,6 +272,28 @@ impl Clone for Icon {
 }
 
 impl Icon {
+    /// Keep the original asset colors in macOS popup menu rows.
+    #[cfg(target_os = "macos")]
+    pub fn popup_image(path: impl Into<SharedString>) -> Self {
+        Self {
+            path: path.into(),
+            popup_image: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn popup_image_path(&self) -> Option<SharedString> {
+        self.popup_image.then(|| self.path.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn popup_native(source: gpui::ImageSource) -> Self {
+        Self {
+            popup_source: Some(source),
+            ..Self::default()
+        }
+    }
     pub fn new(icon: impl Into<Icon>) -> Self {
         icon.into()
     }

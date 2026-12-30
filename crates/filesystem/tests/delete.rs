@@ -1,7 +1,7 @@
 #![cfg(any(windows, target_os = "macos"))]
 use std::{fs, path::Path};
 use xfm_core::DeleteMode;
-use xfm_filesystem::{Operation, TaskControl, execute, prepare_delete};
+use xfm_filesystem::{DeleteProtection, Operation, TaskControl, execute, prepare_delete};
 #[cfg(target_os = "macos")]
 use xfm_platform_macos::Mac as Host;
 #[cfg(windows)]
@@ -40,12 +40,62 @@ fn skip_guard_rechecks_empty_directory_before_irreversible_delete() {
             assert_eq!(fs::read(&added).unwrap(), b"keep");
         }
         let mut fresh = prepare_delete(&Host, &base, std::slice::from_ref(&folder), mode).unwrap();
+        assert_eq!(
+            fresh.prompt_reason(true),
+            Some(DeleteProtection::NonemptyFolder)
+        );
         assert!(!fresh.can_skip_prompt(true));
         assert_eq!(fresh.can_skip_prompt(false), mode == DeleteMode::Recycle);
         fs::remove_file(&added).unwrap();
         fs::create_dir(folder.join("nested")).unwrap();
         let mut nested = prepare_delete(&Host, &base, std::slice::from_ref(&folder), mode).unwrap();
         assert_eq!(nested.can_skip_prompt(false), mode == DeleteMode::Recycle);
+    }
+}
+
+#[test]
+fn batch_and_unreadable_folders_keep_distinct_confirmation_reasons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let file = base.join("keep");
+    fs::write(&file, b"keep").unwrap();
+    for mode in DeleteMode::ALL {
+        let folder = base.join("empty");
+        fs::create_dir(&folder).unwrap();
+        let mut batch =
+            prepare_delete(&Host, &base, &[file.clone(), folder.clone()], mode).unwrap();
+        assert_eq!(
+            batch.prompt_reason(false),
+            (mode != DeleteMode::Recycle).then_some(DeleteProtection::BatchWithFolders)
+        );
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(
+            batch.prompt_reason(false),
+            Some(DeleteProtection::UnreadableFolder)
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn case_variant_of_the_same_local_directory_keeps_the_chosen_prompt_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("MixedCase");
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join("keep.txt"), b"data").unwrap();
+    fs::create_dir(base.join("folder")).unwrap();
+    fs::write(base.join("folder/keep.txt"), b"child").unwrap();
+    let entered = tmp.path().join("MIXEDCASE");
+    // Windows 允许开启区分大小写的目录. 只有两种拼写实际解析到同一个目录时才适用
+    if entered.canonicalize().ok() != base.canonicalize().ok() {
+        return;
+    }
+    for mode in DeleteMode::ALL {
+        let mut file = prepare_delete(&Host, &entered, &[entered.join("keep.txt")], mode).unwrap();
+        assert!(file.can_skip_prompt(true), "{mode:?}");
+        let mut folder = prepare_delete(&Host, &entered, &[entered.join("folder")], mode).unwrap();
+        assert!(!folder.can_skip_prompt(true));
+        assert_eq!(folder.can_skip_prompt(false), mode == DeleteMode::Recycle);
     }
 }
 
@@ -270,6 +320,14 @@ fn fast_never_enters_a_junction() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+    let link = tree.join("link");
+    for mode in DeleteMode::ALL {
+        let mut redirected = prepare_delete(&Host, &link, &[link.join("keep")], mode).unwrap();
+        assert_eq!(
+            redirected.prompt_reason(false),
+            Some(DeleteProtection::UnverifiedLocation)
+        );
+    }
     let result = execute(
         &Host,
         operation(&tree, DeleteMode::Fast),

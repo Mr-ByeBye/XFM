@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Sort;
 
+// 星号表示所有文件. 按稳定的命令标识保存, 名称只用于在设置中恢复
+pub type MenuHides = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
 /// 仅供一次窗口交接使用, 不写入用户会话
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TransferPath(#[serde(with = "native_path")] pub PathBuf);
@@ -124,6 +127,14 @@ pub struct Session {
     pub windows_shell_terminals: bool,
     pub hidden_native_menu_items: Vec<String>,
     pub menu_order: Vec<String>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub menu_origins: std::collections::BTreeMap<String, u64>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menu_secondary: Vec<String>,
+    #[serde(default, skip_serializing_if = "MenuHides::is_empty")]
+    pub menu_hides: MenuHides,
     pub menu_groups: std::collections::BTreeMap<String, String>,
     #[cfg(windows)]
     pub menu_blocked: std::collections::BTreeMap<String, String>,
@@ -194,6 +205,11 @@ impl Default for Session {
             windows_shell_terminals: false,
             hidden_native_menu_items: Vec::new(),
             menu_order: Vec::new(),
+            #[cfg(windows)]
+            menu_secondary: Vec::new(),
+            menu_hides: MenuHides::new(),
+            #[cfg(windows)]
+            menu_origins: Default::default(),
             menu_groups: Default::default(),
             #[cfg(windows)]
             menu_blocked: Default::default(),
@@ -944,6 +960,73 @@ pub enum TabSide {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct PaneGlow {
+    #[serde(default)]
+    pub defaults_version: u8,
+    pub enabled: bool,
+    pub style: PaneHighlight,
+    pub dark: u8,
+    pub light: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneHighlight {
+    #[default]
+    United,
+    Glow,
+}
+
+impl Default for PaneGlow {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: PaneHighlight::United,
+            defaults_version: 1,
+            dark: 40,
+            light: 40,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeCycle {
+    #[default]
+    Manual,
+    Clock,
+    Solar,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct ThemeSchedule {
+    pub mode: ThemeCycle,
+    /// 本地时间, 从午夜开始的分钟数
+    pub light: u16,
+    pub dark: u16,
+    /// 纬度和经度, 以 0.1 度为单位, 北纬和东经为正
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<[i16; 2]>,
+    /// 空值跟随系统, 否则为固定 UTC 偏移分钟数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utc_minutes: Option<i16>,
+}
+
+impl Default for ThemeSchedule {
+    fn default() -> Self {
+        Self {
+            mode: ThemeCycle::Manual,
+            light: 420,
+            dark: 1140,
+            location: None,
+            utc_minutes: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct ViewOptions {
@@ -955,6 +1038,8 @@ pub struct ViewOptions {
     pub detail_columns: [Vec<DetailColumn>; 3],
     pub directory_views: Vec<DirectoryView>,
     pub folders: FolderViews,
+    pub pane_glow: PaneGlow,
+    pub theme_schedule: ThemeSchedule,
     pub color_icons: bool,
     /// None 跟随外观, Some 只覆盖 XFM 绘制的右键菜单
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1031,6 +1116,8 @@ impl Default for ViewOptions {
             detail_columns: Default::default(),
             directory_views: Vec::new(),
             folders: Default::default(),
+            pane_glow: PaneGlow::default(),
+            theme_schedule: ThemeSchedule::default(),
             color_icons: true,
             menu_color_icons: None,
             hide_menu_icons: false,
@@ -1293,6 +1380,38 @@ fn older_layouts_inherit_flat_lists_and_hide_optional_address_controls() {
             .tree_override,
         None
     );
+}
+
+#[test]
+fn active_pane_style_defaults_and_stored_glow_preferences() -> serde_json::Result<()> {
+    let mut view: ViewOptions = serde_json::from_str(
+        r#"{"pane_glow":{"enabled":false,"defaults_version":1,"light":7,"dark":91}}"#,
+    )?;
+    assert!(!view.pane_glow.enabled);
+    assert_eq!(view.pane_glow.style, PaneHighlight::United);
+    assert_eq!((view.pane_glow.light, view.pane_glow.dark), (7, 91));
+    view.pane_glow.enabled = true;
+    view.pane_glow.style = PaneHighlight::Glow;
+    let saved = serde_json::to_string(&view)?;
+    let restored: ViewOptions = serde_json::from_str(&saved)?;
+    assert_eq!(restored.pane_glow, view.pane_glow);
+    Ok(())
+}
+
+#[test]
+fn pane_glow_and_theme_schedule_preserve_older_sessions() -> serde_json::Result<()> {
+    let mut view: ViewOptions = serde_json::from_str("{}")?;
+    assert!(view.pane_glow.enabled);
+    assert_eq!(view.pane_glow.style, PaneHighlight::United);
+    assert_eq!((view.pane_glow.dark, view.pane_glow.light), (40, 40));
+    assert_eq!(view.theme_schedule.mode, ThemeCycle::Manual);
+    view.pane_glow.enabled = false;
+    view.pane_glow.dark = 0;
+    view.theme_schedule.mode = ThemeCycle::Solar;
+    view.theme_schedule.location = Some([-335, 1512]);
+    let restored: ViewOptions = serde_json::from_str(&serde_json::to_string(&view)?)?;
+    assert_eq!(restored, view);
+    Ok(())
 }
 
 #[test]

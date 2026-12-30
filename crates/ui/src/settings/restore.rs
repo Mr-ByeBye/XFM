@@ -24,6 +24,8 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
     match page {
         Category::Appearance => {
             d.language = defaults.language;
+            v.pane_glow = source.pane_glow;
+            v.theme_schedule = source.theme_schedule;
             v.color_icons = source.color_icons;
             v.ui_scale = source.ui_scale;
             v.hide_lnk_extension = source.hide_lnk_extension;
@@ -214,6 +216,9 @@ pub(super) fn restore_page(
             ws.windows_shell_terminals = defaults.windows_shell_terminals;
             ws.hidden_native_menu_items = defaults.hidden_native_menu_items;
             ws.menu_order.clear();
+            #[cfg(windows)]
+            ws.menu_secondary.clear();
+            ws.menu_hides.clear();
             ws.menu_groups.clear();
             #[cfg(windows)]
             ws.reset_menu_health();
@@ -244,7 +249,7 @@ impl Settings {
         }
         #[cfg(not(windows))]
         {
-            false
+            self.mac_program_pending()
         }
     }
     pub(super) fn allow_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -412,6 +417,117 @@ impl Settings {
         }
     }
 
+    pub(super) fn delete_prompts(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
+        use xfm_core::DeleteMode;
+
+        let pending = self.confirm.filter(|c| matches!(c, Confirm::Skip(_)));
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(theme::INSET)
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("删除前确认")),
+            )
+            .when_some(pending, |d, action| {
+                d.child(self.confirmation_warning(action, main, p))
+            });
+        // 确认前保留开关的实际状态. 窄窗口中两个操作按钮作为整体换行
+        let controls = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_4()
+            .children(DeleteMode::ALL.map(|mode| {
+                let action = Confirm::Skip(mode);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(pending == Some(action), |d| d.text_color(p.error))
+                    .child(
+                        Switch::new(("delete-before", mode as usize))
+                            .small()
+                            .checked(!main.desktop.skip_delete_prompt[mode as usize])
+                            .on_click(cx.listener(move |this, on: &bool, w, cx| {
+                                if !*on && mode != DeleteMode::Recycle {
+                                    if this.confirm == Some(action) {
+                                        this.confirm = None;
+                                        cx.notify();
+                                    } else {
+                                        this.ask(action, cx);
+                                    }
+                                } else {
+                                    this.confirm = None;
+                                    this.apply(Change::SkipPrompt(mode, !*on), w, cx);
+                                }
+                            })),
+                    )
+                    .child(mode.label())
+            }))
+            .when_some(pending, |d, action| {
+                d.child(self.confirmation_buttons(action, false, cx))
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::INSET)
+            .p(theme::INSET)
+            .child(title)
+            .child(controls)
+    }
+
+    fn confirmation_warning(&self, action: Confirm, main: &Workspace, p: Palette) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(p.error)
+            .child(self.warning(action, main))
+    }
+
+    fn confirmation_buttons(&self, action: Confirm, disabled: bool, cx: &Context<Self>) -> Div {
+        let label = match action {
+            Confirm::All => tr("恢复全部设置"),
+            Confirm::Page(Category::Keys) => tr("恢复当前分类"),
+            Confirm::Page(_) => tr("仅恢复本页"),
+            Confirm::Buttons => tr("恢复工具栏布局"),
+            Confirm::Import => tr("确认还原"),
+            Confirm::Skip(_) => tr("确认关闭"),
+            Confirm::Close => tr("放弃并关闭"),
+            #[cfg(windows)]
+            Confirm::Migrate(_) => tr("迁移并重启"),
+            #[cfg(windows)]
+            Confirm::Reload => tr("放弃并重新读取"),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::INSET)
+            .child(
+                Button::new("cancel-settings-action")
+                    .small()
+                    .outline()
+                    .label(tr("取消"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("confirm-settings-action")
+                    .small()
+                    .primary()
+                    .label(label)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, w, cx| this.confirmed(action, w, cx))),
+            )
+    }
+
     pub(super) fn footer(&self, searching: bool, p: Palette, cx: &Context<Self>) -> Div {
         let Some(owner) = self.owner.upgrade() else {
             return div();
@@ -432,49 +548,11 @@ impl Settings {
             .bg(p.chrome)
             .px(theme::SETTINGS_PADDING)
             .py(theme::INSET);
-        if let Some(action) = self.confirm {
-            let label = match action {
-                Confirm::All => tr("恢复全部设置"),
-                Confirm::Page(Category::Keys) => tr("恢复当前分类"),
-                Confirm::Page(_) => tr("仅恢复本页"),
-                Confirm::Buttons => tr("恢复工具栏布局"),
-                Confirm::Import => tr("确认还原"),
-                Confirm::Skip(_) => tr("确认关闭"),
-                Confirm::Close => tr("放弃并关闭"),
-                #[cfg(windows)]
-                Confirm::Migrate(_) => tr("迁移并重启"),
-                #[cfg(windows)]
-                Confirm::Reload => tr("放弃并重新读取"),
-            };
+        if let Some(action) = self.confirm.filter(|c| !matches!(c, Confirm::Skip(_))) {
             let reset = matches!(action, Confirm::All | Confirm::Page(_) | Confirm::Buttons);
             return row
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(theme::SMALL_TEXT)
-                        .text_color(p.error)
-                        .child(self.warning(action, main)),
-                )
-                .child(
-                    Button::new("cancel-settings-action")
-                        .small()
-                        .outline()
-                        .label(tr("取消"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("confirm-settings-action")
-                        .small()
-                        .primary()
-                        .label(label)
-                        .disabled(reset && (!safe || !writable))
-                        .on_click(cx.listener(move |this, _, w, cx| this.confirmed(action, w, cx))),
-                );
+                .child(self.confirmation_warning(action, main, p))
+                .child(self.confirmation_buttons(action, reset && (!safe || !writable), cx));
         }
         let message = if !writable {
             tr("当前窗口不保存设置")

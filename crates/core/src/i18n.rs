@@ -13,7 +13,13 @@ const BUILTIN: [(&str, &str); 4] = [
 ];
 const ENGLISH: usize = 2;
 
-fn bundled() -> Bundled {
+// 默认简体中文直接使用键名. 仅在切换语言或校验外部语言包时构建索引
+fn bundled() -> &'static Bundled {
+    static INDEX: OnceLock<Bundled> = OnceLock::new();
+    INDEX.get_or_init(build_index)
+}
+
+fn build_index() -> Bundled {
     // build.rs 已验证每行包含一个键和三份译文. 直接借用程序中的文本, 切换语言时共用索引.
     let data = include_str!(concat!(env!("OUT_DIR"), "/translations.bin"));
     let count = env!("XFM_TRANSLATION_COUNT").parse().unwrap_or_default();
@@ -35,7 +41,6 @@ struct Locale {
     active: AtomicUsize,
     automatic: usize,
     options: Vec<(String, String)>,
-    bundled: Bundled,
     external: Vec<Strings>,
     issues: Vec<PackIssue>,
     directory: Option<std::path::PathBuf>,
@@ -53,7 +58,7 @@ impl Locale {
             }
             ENGLISH
         };
-        self.bundled.get(key).map_or(key, |row| row[language - 1])
+        bundled().get(key).map_or(key, |row| row[language - 1])
     }
 }
 #[derive(Debug)]
@@ -203,7 +208,6 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
         .iter()
         .map(|(id, name)| (id.to_string(), name.to_string()))
         .collect();
-    let bundled = bundled();
     let mut external = Vec::new();
     let mut issues = Vec::new();
     if let Some(root) = root {
@@ -245,7 +249,7 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
                 }
             };
             pack.strings.retain(|k, v| {
-                bundled.contains_key(k.as_str())
+                bundled().contains_key(k.as_str())
                     && !v.trim().is_empty()
                     && v.len() <= 4096
                     && !v.contains('\0')
@@ -262,7 +266,6 @@ fn load(root: Option<&Path>, system: &str) -> Locale {
     let automatic = resolve("", system, &options);
     Locale {
         options,
-        bundled,
         external,
         directory: root.map(|p| p.join("lang")),
         issues,
@@ -341,7 +344,7 @@ mod tests {
         let l = load(None, "zh-Hant-HK");
         let source: Strings =
             serde_json::from_str(include_str!("../../../locales/zh-CN.json")).unwrap();
-        assert_eq!(l.bundled.len(), source.len());
+        assert_eq!(bundled().len(), source.len());
         for (i, data) in [
             include_str!("../../../locales/zh-TW.json"),
             include_str!("../../../locales/en-US.json"),

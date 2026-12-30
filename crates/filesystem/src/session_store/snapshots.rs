@@ -49,7 +49,7 @@ fn merge(current: &Session, source: &Session, mask: u16, sharing: bool) -> Sessi
         ($from:expr; $($($key:ident).+),+ )=>{$(result.$($key).+ = $from.$($key).+.clone();)+};
     }
     if sharing && mask & group::SETTINGS != 0 {
-        fields!(source; theme,windows_title_path,windows_hide_menu,windows_title_path_left,windows_title_folder_icon,windows_file_icons,windows_taskbar_folder_name,windows_taskbar_folder_icon,desktop.language,desktop.quick_preview,desktop.view_zoom_wheel,desktop.view.color_icons,desktop.view.menu_color_icons,desktop.view.hide_menu_icons,desktop.view.ui_scale,desktop.view.double_click_close,desktop.view.tab_close,desktop.view.tab_outlines,desktop.view.tab_plus_at_end,desktop.view.hidden_count,desktop.view.full_row_selection,desktop.view.double_click_up,desktop.view.hide_lines,desktop.view.hide_stripes,desktop.view.sidebar_layout,desktop.sidebar_right,desktop.show_capacity);
+        fields!(source; theme,windows_title_path,windows_hide_menu,windows_title_path_left,windows_title_folder_icon,windows_file_icons,windows_taskbar_folder_name,windows_taskbar_folder_icon,desktop.language,desktop.quick_preview,desktop.view_zoom_wheel,desktop.view.color_icons,desktop.view.pane_glow,desktop.view.menu_color_icons,desktop.view.hide_menu_icons,desktop.view.ui_scale,desktop.view.double_click_close,desktop.view.tab_close,desktop.view.tab_outlines,desktop.view.tab_plus_at_end,desktop.view.hidden_count,desktop.view.full_row_selection,desktop.view.double_click_up,desktop.view.hide_lines,desktop.view.hide_stripes,desktop.view.sidebar_layout,desktop.sidebar_right,desktop.show_capacity);
     }
     macro_rules! group {
         ($bit:expr; $($($key:ident).+),+ )=>{
@@ -553,6 +553,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = sample();
         s.desktop.backup.sharing = true;
+        s.desktop.view.pane_glow.light = 36;
+        s.desktop.view.theme_schedule.mode = xfm_core::ThemeCycle::Solar;
+        s.desktop.view.theme_schedule.location = Some([307, 1041]);
         s.toolbar
             .move_tab_button(xfm_core::TabButton::Tree, xfm_core::TabButton::Display);
         let file = export(&s, dir.path(), Kind::Manual).unwrap();
@@ -563,6 +566,8 @@ mod tests {
             .apply(&Session::default(), SHARE)
             .unwrap();
         assert_eq!(result.desktop.language, "ja-JP");
+        assert_eq!(result.desktop.view.pane_glow.light, 36);
+        assert_eq!(result.desktop.view.theme_schedule.location, None);
         assert_eq!(result.toolbar.tab_buttons(), s.toolbar.tab_buttons());
         fs::write(&file, text.replace("ja-JP", "en-US")).unwrap();
         assert!(inspect(&file).is_err());

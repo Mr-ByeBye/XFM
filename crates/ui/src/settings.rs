@@ -10,6 +10,7 @@ mod integration;
 #[path = "settings/mac_integration.rs"]
 mod integration;
 mod keys;
+mod lighting;
 mod menu;
 #[cfg(windows)]
 mod menu_health;
@@ -184,6 +185,9 @@ enum Change {
     Language(String),
     CloseToTray(bool),
     Appearance(Appearance),
+    ThemeSchedule(xfm_core::ThemeSchedule),
+    PaneGlow(bool),
+    PaneHighlight(xfm_core::PaneHighlight),
     Sidebar(bool),
     SidebarRight(bool),
     SidebarMode(&'static str, xfm_core::SidebarMode),
@@ -222,7 +226,13 @@ enum Change {
     MenuIconStyle(Option<bool>),
     HideMenuIcons,
     HiddenNativeMenuItems(Vec<String>),
+    MenuRestore(Box<menu::Layout>),
+    EditGroup(menu::groups::EditGroup),
     MenuOrder(Vec<String>),
+    MenuTree(Vec<String>, std::collections::BTreeMap<String, String>),
+    #[cfg(windows)]
+    MenuPlacement(Vec<String>, Vec<String>),
+    MenuHides(xfm_core::MenuHides),
     MenuGroup(String, String),
     MacNativeMenu(bool),
     MacTerminal(bool),
@@ -260,6 +270,7 @@ pub struct Settings {
     native_keys: bool,
     keys: keys::KeyEditor,
     backup: backup::Editor,
+    lighting: lighting::Editor,
     file_icons: file_icons::Editor,
     recent_exclusions: file_icons::Editor,
     _owner_changes: Subscription,
@@ -295,6 +306,10 @@ impl Workspace {
         self.open_settings_at(Some(Category::Preview), None, owner_window, cx);
     }
 
+    #[cfg(windows)]
+    pub(crate) fn open_menu_apps(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Some(Category::Menu), Some(Group::MenuItems), w, cx);
+    }
     #[cfg(windows)]
     pub(crate) fn open_menu_health(&mut self, w: &Window, cx: &mut Context<Self>) {
         self.open_settings_at(Some(Category::Menu), Some(Group::MenuHealth), w, cx);
@@ -445,6 +460,12 @@ impl Workspace {
                             window,
                             cx,
                         ),
+                        lighting: lighting::Editor::new(
+                            main_view.read(cx).desktop.view.pane_glow,
+                            main_view.read(cx).desktop.view.theme_schedule,
+                            window,
+                            cx,
+                        ),
                         backup: backup::Editor::new(
                             main_view.read(cx).desktop.backup.clone(),
                             window,
@@ -452,17 +473,14 @@ impl Workspace {
                         ),
                         menu_group_input: {
                             let input = cx.new(|cx| {
-                                InputState::new(window, cx).placeholder(xfm_core::tr(
-                                    if cfg!(windows) {
-                                        "分组名称, 例如 Bandizip"
-                                    } else {
-                                        "分组名称"
-                                    },
-                                ))
+                                InputState::new(window, cx).placeholder(xfm_core::tr("分组名称"))
                             });
-                            cx.subscribe(&input, |_, _, event, cx| {
-                                if matches!(event, gpui_component::input::InputEvent::Change) {
-                                    cx.notify()
+                            cx.subscribe_in(&input, window, |this, _, event, w, cx| {
+                                use gpui_component::input::InputEvent;
+                                match event {
+                                    InputEvent::Change => cx.notify(),
+                                    InputEvent::PressEnter { .. } => this.submit_group(w, cx),
+                                    _ => {}
                                 }
                             })
                             .detach();
@@ -692,7 +710,11 @@ impl Settings {
         self.confirm = None;
         match category {
             Category::Backup => self.backup.error = None,
-            Category::Menu => self.load_catalog(cx),
+            Category::Menu => {
+                if self.catalog.uses_catalog() {
+                    self.load_catalog(cx)
+                }
+            }
             Category::Integration => {
                 #[cfg(windows)]
                 if self.integration.dirty() {
@@ -784,6 +806,7 @@ impl Settings {
             &change,
             Change::Restore | Change::RestorePage(Category::Appearance)
         ) {
+            self.lighting.restore(window, cx);
             self.file_icons.restore(window, cx);
             if matches!(&change, Change::Restore) {
                 self.recent_exclusions.clear(window, cx);
@@ -825,7 +848,9 @@ impl Settings {
                 );
                 let color_icons = workspace.desktop.view.color_icons;
                 let zoom = workspace.desktop.view.zoom_percent();
+                self.record_menu_change(&change, workspace);
                 match change {
+                    Change::MenuRestore(layout) => layout.restore(workspace),
                     Change::RecentExclusions(value) => {
                         workspace.desktop.dashboard.exclusions = Some(value);
                         workspace.desktop.dashboard.suffix = None;
@@ -919,6 +944,12 @@ impl Settings {
                     }
                     Change::CloseToTray(value) => workspace.desktop.close_to_tray = value,
                     Change::Appearance(value) => workspace.set_appearance(value, main, cx),
+                    Change::ThemeSchedule(value) => {
+                        workspace.desktop.view.theme_schedule = value;
+                        workspace.sync_theme(main, cx);
+                    }
+                    Change::PaneGlow(enabled) => workspace.desktop.view.pane_glow.enabled = enabled,
+                    Change::PaneHighlight(style) => workspace.desktop.view.pane_glow.style = style,
                     Change::Sidebar(value) => {
                         workspace.sidebar_visible = value;
                         workspace.refresh_space(cx);
@@ -1009,14 +1040,46 @@ impl Settings {
                         workspace.windows_shell_menu_follows_theme = value
                     }
                     Change::ShellTerminals(value) => workspace.windows_shell_terminals = value,
+                    Change::MenuHides(rules) => workspace.menu_hides = rules,
+                    #[cfg(windows)]
+                    Change::MenuPlacement(v, secondary) => {
+                        workspace.menu_secondary = secondary;
+                        workspace.menu_groups.retain(|id, _| v.contains(id));
+                        workspace.menu_order = v;
+                    }
+                    Change::EditGroup(edit) => edit.apply(workspace),
+                    Change::MenuTree(order, groups) => {
+                        workspace.menu_order = order;
+                        workspace.menu_groups = groups;
+                    }
                     Change::MenuOrder(v) => {
+                        #[cfg(windows)]
+                        let v = {
+                            let mut v = v;
+                            crate::context_menu::layout::fold_windows(&mut v);
+                            if v.is_empty() {
+                                workspace.menu_secondary.clear()
+                            }
+                            workspace.menu_secondary.retain(|id| {
+                                !v.contains(id) || id.starts_with("app:") || id == "win-open-with"
+                            });
+                            v
+                        };
                         workspace.menu_groups.retain(|id, _| v.contains(id));
                         workspace.menu_order = v;
                     }
                     Change::MenuGroup(id, group) => {
+                        #[cfg(target_os = "macos")]
+                        let system = crate::context_menu::layout::service_title(&id).is_some()
+                            || crate::context_menu::layout::movable(&id)
+                                && matches!(group.as_str(), "@mac:more" | "@mac:main");
+                        #[cfg(windows)]
+                        let system = false;
                         if group.is_empty() {
                             workspace.menu_groups.remove(&id);
-                        } else if id.starts_with("ext:") && workspace.menu_order.contains(&id) {
+                        } else if (system || id.starts_with("ext:") || id.starts_with("leaf:"))
+                            && workspace.menu_order.contains(&id)
+                        {
                             workspace.menu_groups.insert(id, group);
                         }
                     }
@@ -1102,6 +1165,9 @@ impl Settings {
                         workspace.macos_settings = defaults.macos;
                         workspace.hidden_native_menu_items = defaults.hidden_native_menu_items;
                         workspace.menu_order.clear();
+                        #[cfg(windows)]
+                        workspace.menu_secondary.clear();
+                        workspace.menu_hides.clear();
                         workspace.menu_groups.clear();
                         #[cfg(windows)]
                         workspace.reset_menu_health();
@@ -1118,15 +1184,7 @@ impl Settings {
                         input.set_placeholder(xfm_core::tr("搜索菜单项"), window, cx);
                     });
                     self.menu_group_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            xfm_core::tr(if cfg!(windows) {
-                                "分组名称, 例如 Bandizip"
-                            } else {
-                                "分组名称"
-                            }),
-                            window,
-                            cx,
-                        )
+                        input.set_placeholder(xfm_core::tr("分组名称"), window, cx)
                     });
                     self.nav.refresh_locale(window, cx);
                 }
@@ -1255,11 +1313,23 @@ impl Render for Settings {
                 ));
             }
         }
+        if !searching && self.category == Category::Menu {
+            self.nav.size_menu(window.viewport_size().height);
+        }
+        #[cfg(windows)]
+        if !searching && self.category == Category::Menu && self.nav.open(Group::MenuItems) {
+            self.prepare_menu_page(&owner, window, cx);
+        } else {
+            self.close_menu_sample();
+        }
         let controls = if searching {
             self.results(&query, p, cx)
         } else {
-            self.controls(owner.read(cx), p, cx)
+            self.controls(owner.read(cx), p, window, cx)
         };
+        // 列表取设置窗口的剩余高度, 小窗口由外层滚动保留可操作的最小高度
+        let expand_menu =
+            !searching && self.category == Category::Menu && self.nav.open(Group::MenuItems);
         let folder_page = !searching && self.category == Category::Headers;
         let content_id = if searching {
             usize::MAX
@@ -1349,6 +1419,7 @@ impl Render for Settings {
                                 div()
                                     .when(folder_page, |d| d.flex_1().min_h_0())
                                     .when(!folder_page, |d| d.flex_shrink_0())
+                                    .when(expand_menu, |d| d.flex().flex_col().flex_grow())
                                     .bg(p.chrome)
                                     .border_1()
                                     .border_color(p.border)
@@ -1393,6 +1464,16 @@ pub(crate) fn setting_row(
     p: Palette,
     control: impl IntoElement,
 ) -> Div {
+    setting_row_content(label, hint, p, div().flex_none().child(control))
+}
+
+// 一组控件允许在行内换行时, 直接使用该组作为布局子项, 让它拿到可用宽度
+fn setting_row_content(
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    p: Palette,
+    control: Div,
+) -> Div {
     let hint = hint.into();
     div()
         .w_full()
@@ -1426,7 +1507,7 @@ pub(crate) fn setting_row(
                     )
                 }),
         )
-        .child(div().flex_none().child(control))
+        .child(control)
 }
 
 pub(crate) fn divider(p: Palette) -> Div {

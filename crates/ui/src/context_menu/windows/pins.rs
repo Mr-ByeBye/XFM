@@ -3,7 +3,7 @@ use super::*;
 use xfm_platform::menu_label_key as key;
 
 pub(super) const GROUP: u32 = priority::END;
-pub(super) const MANAGE: u32 = GROUP + layout::LIMIT as u32;
+pub(super) const MANAGE: u32 = GROUP + (layout::LIMIT + xfm_core::menu_apps::LIMIT) as u32;
 pub(super) const CASCADE: u32 = MANAGE + 1;
 pub(super) fn is_group(id: u32) -> bool {
     (GROUP..MANAGE).contains(&id)
@@ -72,7 +72,7 @@ impl Popup {
                 self.group_count += 1;
                 let mut r = Row::new(name, Action::Branch(id));
                 r.enabled = false;
-                r.icon = "folder";
+                r.icon = "menu-submenu";
                 root.push(r);
                 id
             });
@@ -102,28 +102,49 @@ fn pin_target(p: &Popup, id: u32, i: usize) -> Option<(String, bool)> {
     if let Some(k) = r
         .binding
         .as_ref()
-        .filter(|id| layout::extension_name(id).is_some())
+        .filter(|id| layout::extension_name(id).is_some() || layout::leaf_parts(id).is_some())
     {
         return Some((k.clone(), true));
     }
-    if !(id == 0
-        || (is_quick(id) && priority::base(id) == id)
-        || (id == ROOT
-            && p.rows(0).iter().any(|item| match (item.action, r.action) {
-                (Action::Shell(a), Action::Shell(b)) | (Action::Branch(a), Action::Branch(b)) => {
-                    a == b
-                }
-                _ => false,
-            })))
-        || !matches!(r.action, Action::Shell(_) | Action::Branch(_))
-    {
+    if matches!(r.action, Action::Branch(OTHER_EXTENSIONS | OPEN_WITH)) {
         return None;
     }
+    if !r.enabled || !matches!(r.action, Action::Shell(_) | Action::Branch(_)) {
+        return None;
+    }
+    let top = matches!(id, 0 | OTHER_EXTENSIONS | ROOT);
     let name = key(&r.label);
     let tag = if matches!(r.action, Action::Branch(_)) {
+        if !top {
+            return None;
+        }
         format!("branch:{}", r.label)
     } else {
-        layout::extension_id(&r.label)
+        let parent = if top {
+            String::new()
+        } else if is_quick(id) && priority::base(id) == id {
+            p.cascade_name(id)?
+        } else {
+            let mut matches = p.rows(0).iter().chain(p.rows(OTHER_EXTENSIONS)).chain(&p.root)
+                .filter(|entry| matches!(entry.action, Action::Branch(child) if p.resolved(child) == id));
+            let entry = matches.next()?;
+            if matches.next().is_some() || !(0x10001..QUICK).contains(&id) {
+                return None;
+            }
+            entry.label.clone()
+        };
+        let (scope, stem) = match &p.hit {
+            None => ("@", p.dir.file_name()),
+            Some(hit) if hit.kind == Kind::Directory => ("/", hit.path.file_name()),
+            Some(hit) => (hit.path.extension()?.to_str()?, hit.path.file_stem()),
+        };
+        let label = match stem.and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+            Some(s) if s.chars().count() >= 3 || r.label.contains(&format!("{s}\\")) => {
+                r.label.replace(s, "XFM Sample")
+            }
+            _ => r.label.clone(),
+        };
+        layout::leaf_id(&parent, &label, &r.verb, scope)?
     };
     if name.is_empty()
         || tag.len() > 512
@@ -162,6 +183,7 @@ impl Workspace {
             }
         } else {
             if layout::order(&self.menu_order).len() >= layout::LIMIT
+                || self.menu_order.contains(&id)
                 || self.menu_order.iter().any(|k| {
                     layout::extension_name(k).is_some_and(|s| {
                         layout::extension_name(&id).is_some_and(|name| key(s) == key(name))

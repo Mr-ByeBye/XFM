@@ -33,6 +33,8 @@ for points in 16 32 128 256 512; do
     sips -z "$((points*2))" "$((points*2))" assets/icons/xfm.png --out "$icons/icon_${points}x${points}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$contents/Resources/XFM.icns"
+types="$(dirname "$0")/../packaging/macos/document-types.xml"
+test -s "$types"
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,12 +44,7 @@ cat > "$contents/Info.plist" <<EOF
 <key>CFBundleName</key><string>XFM</string>
 <key>CFBundleIconFile</key><string>XFM.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleDocumentTypes</key><array><dict>
-<key>CFBundleTypeName</key><string>Folder</string>
-<key>CFBundleTypeRole</key><string>Viewer</string>
-<key>LSHandlerRank</key><string>Alternate</string>
-<key>LSItemContentTypes</key><array><string>public.folder</string></array>
-</dict></array>
+$(cat "$types")
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>$minimum</string>
@@ -55,6 +52,12 @@ cat > "$contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 plutil -lint "$contents/Info.plist"
+# 只声明查看能力, 不把一般文件的默认打开方式指向 XFM
+for field in '0:LSItemContentTypes:0 public.folder' '0:CFBundleTypeRole Viewer' '0:LSHandlerRank Alternate' \
+             '1:CFBundleTypeName All Files' '1:CFBundleTypeExtensions:0 *' '1:CFBundleTypeRole Viewer' '1:LSHandlerRank Alternate'; do
+    [[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes:${field%% *}" "$contents/Info.plist")" == "${field#* }" ]]
+done
+printf 'Document roles verified: public.folder and All Files (*) as alternate viewers\n'
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$contents/Info.plist")" == "$version" ]]
 printf 'Bundle version: [%s]\n' "$version"
 cp LICENSE "$contents/Resources/LICENSE.txt"
@@ -94,6 +97,7 @@ hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg" -quie
 trap 'hdiutil detach "$mount" -quiet' EXIT
 codesign --verify --deep --strict --verbose=2 "$mount/XFM.app"
 cmp "$mount/XFM.app/Contents/MacOS/XFM" "$contents/MacOS/XFM"
+cmp "$mount/XFM.app/Contents/Info.plist" "$contents/Info.plist"
 cmp "$mount/安装说明.txt" "packaging/macos/安装说明.txt"
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 hdiutil detach "$mount" -quiet

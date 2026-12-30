@@ -82,7 +82,7 @@ pub struct PdfPage {
 
 pub enum Output<I> {
     /// 原图尚未解码完成. 草图不计入正式缓存, 不解除高清帧的超时检查
-    JpegDraft {
+    ImageDraft {
         image: Option<I>,
         source: (u32, u32),
         edge: u32,
@@ -141,7 +141,7 @@ pub struct PaneOptions {
 enum Target {
     LocalText(xfm_platform::FileStamp),
     Window(Option<StationSource>),
-    Jpeg(Box<dyn Fn((u32, u32)) -> u32 + Send + Sync>),
+    FitImage(Box<dyn Fn((u32, u32)) -> u32 + Send + Sync>),
     Pane(PaneOptions),
 
     Album(PaneOptions, bool),
@@ -251,13 +251,13 @@ impl<I: Clone + Send + 'static> Provider<I> {
     }
 
     /// 独立窗口仅提供尺寸计算规则, 文件读取和草图解码仍在原有预览工作线程执行
-    pub fn request_jpeg(
+    pub fn request_fitted_image(
         &self,
         file: Entry,
         edge: u32,
         fit: impl Fn((u32, u32)) -> u32 + Send + Sync + 'static,
     ) -> Receiver<Output<I>> {
-        self.enqueue(file, edge, Target::Jpeg(Box::new(fit)), 0, false)
+        self.enqueue(file, edge, Target::FitImage(Box::new(fit)), 0, false)
     }
 
     /// 未指定策略的固定窗格仅在后台确认本地可读后才解析内容.
@@ -589,7 +589,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                 return;
             }
             Target::Window(source) => (source.as_ref(), None),
-            Target::Jpeg(_) => (None, None),
+            Target::FitImage(_) => (None, None),
             Target::Pane(opts) => (opts.station.as_ref(), Some(opts)),
 
             Target::Album(opts, automatic) => return self.album(platform, opts, *automatic),
@@ -992,7 +992,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                 && matches!(ext.as_str(), "jpg" | "jpeg" | "jpe")
                 && entry.size.is_some_and(|n| {
                     (n > crate::cache::IMAGE_INPUT_LIMIT as u64
-                        || (matches!(self.target, Target::Jpeg(_)) && n > 1024 * 1024))
+                        || (matches!(self.target, Target::FitImage(_)) && n > 1024 * 1024))
                         && n <= 32 * 1024 * 1024
                 })
                 && let Ok((pixels, source)) = large::decode(
@@ -1000,7 +1000,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                     &entry.path,
                     expected,
                     &ext,
-                    |data, size, orientation| self.jpeg_edge(data, size, orientation, true),
+                    |data, size, orientation| self.fitted_edge(data, size, orientation, true),
                     || self.out.is_closed(),
                 )
             {
@@ -1026,10 +1026,10 @@ impl<I: Clone + Send + 'static> Request<I> {
                     let cacheable =
                         local || (station.is_none() && access == PreviewAccess::Network);
                     let edge = if local
-                        && matches!(self.target, Target::Jpeg(_))
-                        && let Some((size, orientation)) = large::jpeg_header(&data)
+                        && matches!(self.target, Target::FitImage(_))
+                        && let Some((size, orientation)) = large::fit_header(&data, &ext)
                     {
-                        self.jpeg_edge(&data, size, orientation, false)
+                        self.fitted_edge(&data, size, orientation, false)
                             .unwrap_or(self.edge)
                     } else {
                         self.edge
@@ -1051,7 +1051,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                             expected,
                             &ext,
                             |data, size, orientation| {
-                                self.jpeg_edge(data, size, orientation, false)
+                                self.fitted_edge(data, size, orientation, false)
                             },
                             || self.out.is_closed(),
                         ) {
@@ -1109,14 +1109,14 @@ impl<I: Clone + Send + 'static> Request<I> {
             })
             .ok()
     }
-    fn jpeg_edge(
+    fn fitted_edge(
         &self,
         data: &[u8],
         size: (u32, u32),
         orientation: Orientation,
         try_stream: bool,
     ) -> Option<u32> {
-        let Target::Jpeg(fit) = &self.target else {
+        let Target::FitImage(fit) = &self.target else {
             return Some(self.edge);
         };
         let source = crate::album::displayed(size, orientation);
@@ -1132,9 +1132,13 @@ impl<I: Clone + Send + 'static> Request<I> {
         {
             return None;
         }
-        let draft = crate::album::jpeg_draft(data, size, orientation, &|| self.out.is_closed());
+        let draft = if data.starts_with(&[0xff, 0xd8, 0xff]) {
+            crate::album::jpeg_draft(data, size, orientation, &|| self.out.is_closed())
+        } else {
+            None
+        };
         if !self.out.is_closed() {
-            let _ = self.out.send_blocking(Output::JpegDraft {
+            let _ = self.out.send_blocking(Output::ImageDraft {
                 image: draft.map(self.render),
                 source,
                 edge,

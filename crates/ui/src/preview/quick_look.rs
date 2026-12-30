@@ -128,6 +128,29 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn menu_quick_look(
+        &mut self,
+        pane: PaneId,
+        file: &Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = Origin::List(pane, self.pane(pane).tab().id);
+        if self.quick_look.toggle_off(file, &origin) {
+            return;
+        }
+        if !self.try_quick_look(
+            file,
+            xfm_core::MacPreviewEngine::System,
+            &origin,
+            None,
+            window.window_handle(),
+            cx,
+        ) {
+            self.preview_entry(file.clone(), origin, None, window, cx);
+        }
+    }
+
     pub(super) fn try_quick_look(
         &mut self,
         file: &Entry,

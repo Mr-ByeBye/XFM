@@ -29,49 +29,92 @@ fn common() -> NetworkOptions {
 }
 
 #[test]
-fn jpeg_window_plans_one_local_decode_and_preserves_network_policy() {
-    for local in [true, false] {
-        let mut host = Share::new();
-        if local {
-            host.access = PreviewAccess::Local;
-        }
-        DynamicImage::new_rgb8(400, 200)
-            .write_to(&mut File::create(&host.path).unwrap(), ImageFormat::Jpeg)
-            .unwrap();
-        let host = Arc::new(host);
-        let mut file = crate::provider::tests::entry("jpg");
-        file.path = host.path.clone();
-        file.size = Some(fs::metadata(&host.path).unwrap().len());
-        let provider = Provider::start(host.clone(), Arc::new).unwrap();
-        let rx = provider.request_jpeg(file, 100, move |source| {
-            assert!(local);
+fn window_plans_one_local_decode_and_preserves_network_policy() {
+    for (ext, format) in [
+        ("jpg", ImageFormat::Jpeg),
+        ("png", ImageFormat::Png),
+        ("bmp", ImageFormat::Bmp),
+    ] {
+        for local in [true, false] {
+            let mut host = Share::new();
+            if local {
+                host.access = PreviewAccess::Local;
+            }
+            DynamicImage::new_rgb8(400, 200)
+                .write_to(&mut File::create(&host.path).unwrap(), format)
+                .unwrap();
+            let host = Arc::new(host);
+            let mut file = crate::provider::tests::entry(ext);
+            file.path = host.path.clone();
+            file.size = Some(fs::metadata(&host.path).unwrap().len());
+            let provider = Provider::start(host.clone(), Arc::new).unwrap();
+            let rx = provider.request_fitted_image(file, 100, move |source| {
+                assert!(local);
+                assert_eq!(source, (400, 200));
+                320
+            });
+            let first = rx.recv_blocking().unwrap();
+            if local {
+                assert!(matches!(
+                    first,
+                    Output::ImageDraft {
+                        image: None,
+                        source: (400, 200),
+                        edge: 320
+                    }
+                ));
+            } else {
+                assert!(matches!(first, Output::NetworkSource));
+            }
+            let Output::Frame { image, source, .. } = rx.recv_blocking().unwrap() else {
+                panic!("expected {ext} frame");
+            };
             assert_eq!(source, (400, 200));
-            320
-        });
-        let first = rx.recv_blocking().unwrap();
-        if local {
-            assert!(matches!(
-                first,
-                Output::JpegDraft {
-                    image: None,
-                    source: (400, 200),
-                    edge: 320
-                }
-            ));
-        } else {
-            assert!(matches!(first, Output::NetworkSource));
+            assert_eq!(
+                image.dimensions(),
+                if local { (320, 160) } else { (100, 50) }
+            );
+            assert!(rx.recv_blocking().is_err());
+            assert_eq!(host.opened.load(Ordering::Relaxed), 1);
         }
-        let Output::Frame { image, source, .. } = rx.recv_blocking().unwrap() else {
-            panic!("expected JPEG frame");
-        };
-        assert_eq!(source, (400, 200));
-        assert_eq!(
-            image.dimensions(),
-            if local { (320, 160) } else { (100, 50) }
-        );
-        assert!(rx.recv_blocking().is_err());
-        assert_eq!(host.opened.load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn oversized_local_png_fits_from_checked_handle_after_regular_read_limit() {
+    let mut host = Share::new();
+    host.access = PreviewAccess::Local;
+    host.local_handle = true;
+    let len = 32 * 1024 * 1024 + 1;
+    let mut output = File::create(&host.path).unwrap();
+    DynamicImage::new_rgba8(400, 200)
+        .write_to(&mut output, ImageFormat::Png)
+        .unwrap();
+    output.set_len(len).unwrap();
+    drop(output);
+    let mut file = image_item();
+    file.path = host.path.clone();
+    file.size = Some(len);
+    let host = Arc::new(host);
+    let provider = Provider::start(host.clone(), Arc::new).unwrap();
+    let rx = provider.request_fitted_image(file, 100, |_| 320);
+    assert!(matches!(
+        rx.recv_blocking(),
+        Ok(Output::ImageDraft {
+            image: None,
+            source: (400, 200),
+            edge: 320
+        })
+    ));
+    let Ok(Output::Frame { image, .. }) = rx.recv_blocking() else {
+        panic!("expected PNG frame")
+    };
+    assert_eq!(image.dimensions(), (320, 160));
+    assert_eq!(image.as_raw()[0], 42);
+    assert!(rx.recv_blocking().is_err());
+    // 普通读取只检查长度, 超限后从第二个受检句柄解析文件头和缩放
+    assert_eq!(host.opened.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -205,6 +248,7 @@ struct Share {
     opened: AtomicUsize,
     playback: AtomicUsize,
     access: PreviewAccess,
+    local_handle: bool,
     changed_after_inspect: bool,
 }
 
@@ -223,6 +267,7 @@ impl Share {
             opened: AtomicUsize::new(0),
             playback: AtomicUsize::new(0),
             access: PreviewAccess::Network,
+            local_handle: false,
             changed_after_inspect: false,
         }
     }
@@ -253,7 +298,28 @@ impl Platform for Share {
     }
     fn preview_summary_access(&self, _: &Path) -> PreviewAccess {
         self.locations.fetch_add(1, Ordering::Release);
-        PreviewAccess::Network
+        if self.local_handle {
+            PreviewAccess::Local
+        } else {
+            PreviewAccess::Network
+        }
+    }
+    fn decode_large_preview(
+        &self,
+        mut file: &File,
+        kind: xfm_platform::LargeImageFormat,
+        edge: u32,
+    ) -> Option<xfm_platform::PreviewBitmap> {
+        use std::io::Seek;
+        assert!(self.local_handle && matches!(kind, xfm_platform::LargeImageFormat::Png));
+        assert_eq!(file.stream_position().unwrap(), 0);
+        assert_eq!(edge, 320);
+        Some(xfm_platform::PreviewBitmap {
+            source: (400, 200),
+            width: 320,
+            height: 160,
+            bgra: vec![42; 320 * 160 * 4],
+        })
     }
     fn open_media(
         &self,

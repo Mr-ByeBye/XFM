@@ -131,15 +131,19 @@ pub fn render(
 ) -> Div {
     let pane = workspace.pane(id);
     let p = workspace.palette;
+    let joined = workspace.united_pane(id);
     let bar = div()
         .h(theme::ADDRESS)
         .flex_shrink_0()
         .px(theme::INSET)
         .flex()
         .items_center()
-        .bg(p.canvas)
+        .bg(joined.map_or_else(
+            || gpui::Background::from(p.canvas),
+            |colors| colors.address(),
+        ))
         .border_b_1()
-        .border_color(p.border)
+        .border_color(joined.map_or(p.border, |colors| colors.stroke))
         .min_w_0();
     if xfm_core::is_station(pane.tab().path()) && !pane.editing_address {
         return bar
@@ -288,7 +292,15 @@ pub fn render(
                     icon(symbol).size(px(14.)).into_any_element()
                 },
             )
-            .child(short);
+            .child(if let Some(colors) = joined.filter(|_| current) {
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(colors.accent)
+                    .child(short)
+                    .into_any_element()
+            } else {
+                short.into_any_element()
+            });
         row = row.child(
             crumb
                 .tooltip(label)

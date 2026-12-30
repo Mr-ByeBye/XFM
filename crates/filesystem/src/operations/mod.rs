@@ -8,7 +8,7 @@ pub use clip::{save_clip, save_new_file, save_with_undo};
 mod conflict;
 mod delete;
 mod dissolve;
-pub use delete::{DeletePlan, prepare_delete};
+pub use delete::{DeletePlan, DeleteProtection, prepare_delete};
 pub use dissolve::{DissolvePlan, DissolveRow};
 mod copy;
 pub use copy::moving::MovePlan;

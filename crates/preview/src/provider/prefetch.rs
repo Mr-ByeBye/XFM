@@ -3,6 +3,26 @@ use super::*;
 use crate::cache::IMAGE_INPUT_LIMIT;
 use std::sync::{OnceLock, atomic::AtomicU64};
 
+const MAX_PIXELS: u64 = 4_194_304;
+
+fn read_candidate(
+    file: &mut std::fs::File,
+    len: usize,
+    ext: &str,
+    stale: &impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // 先读同一句柄的短前缀. 超过邻图像素预算时停止, 不读取剩余内容或计算摘要
+    if len > 64 * 1024 {
+        let (_, (w, h), _) = crate::album::header(file, &mut bytes, len, ext, stale)?.ok()?;
+        if !pixels_ok(w, h, MAX_PIXELS) {
+            return None;
+        }
+    }
+    crate::album::read_to(file, &mut bytes, len, stale)?;
+    Some(bytes)
+}
+
 struct Batch {
     revision: u64,
     files: Vec<Entry>,
@@ -162,12 +182,13 @@ impl<I: Clone + Send + 'static> Workers<I> {
             return;
         };
         // 无论列表报告什么大小, 都在打开的只读句柄上复核限制.
-        let Ok(data) = xfm_filesystem::preview::read_checked(
+        let Ok(Some(data)) = xfm_filesystem::preview::with_checked_file(
             platform,
             &file.path,
             plan.source,
             IMAGE_INPUT_LIMIT.min(plan.limit),
             &stale,
+            |input, len| Ok(read_candidate(input, len, &ext, &stale)),
         ) else {
             return;
         };
@@ -201,7 +222,7 @@ impl<I: Clone + Send + 'static> Workers<I> {
         }
         // 预取比普通图片使用更严格的像素预算, 不读动图,矢量图和大图.
         let Ok((pixels, source)) =
-            still(self.platform.as_ref(), data, fmt, edge, 4_194_304, &stale)
+            still(self.platform.as_ref(), data, fmt, edge, MAX_PIXELS, &stale)
         else {
             return;
         };
@@ -230,6 +251,33 @@ impl<I: Clone + Send + 'static> Workers<I> {
 mod tests {
     use super::super::tests::{MemoryOnly, entry};
     use super::*;
+
+    #[test]
+    fn neighbor_budget_stops_at_header_and_reuses_prefix_for_small_images() {
+        use std::io::{Seek, Write};
+        let mut input = tempfile::tempfile().unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(64, 32)
+            .write_to(&mut bytes, ImageFormat::Bmp)
+            .unwrap();
+        let mut bytes = bytes.into_inner();
+        bytes.resize(512 * 1024, 23);
+        input.write_all(&bytes).unwrap();
+        input.rewind().unwrap();
+        assert_eq!(
+            read_candidate(&mut input, bytes.len(), "bmp", &|| false),
+            Some(bytes.clone())
+        );
+        input.rewind().unwrap();
+        assert!(read_candidate(&mut input, bytes.len(), "bmp", &|| true).is_none());
+        assert_eq!(input.stream_position().unwrap(), 0);
+        bytes[18..22].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&3072u32.to_le_bytes());
+        input.write_all(&bytes).unwrap();
+        input.rewind().unwrap();
+        assert!(read_candidate(&mut input, bytes.len(), "bmp", &|| false).is_none());
+        assert_eq!(input.stream_position().unwrap(), 64 * 1024);
+    }
 
     #[test]
     fn wheel_candidates_do_not_imply_automatic_reads() {

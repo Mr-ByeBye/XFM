@@ -1,7 +1,6 @@
 //! 每次弹窗只保存本次选区的会话. 不同来源不能交换命令编号, 子菜单按实际展开加载
 use super::*;
 use std::io::ErrorKind;
-use xfm_platform::ShellRow;
 
 impl Popup {
     pub(super) fn configure_routes(&mut self, root: Option<u32>, direct: bool) {
@@ -20,6 +19,11 @@ impl Popup {
             }
         }
         for (index, row) in self.root.iter_mut().enumerate() {
+            if let Some(id) = native::slot(row) {
+                // 默认走完整菜单, 仅在用户接近固定入口时尝试独立级联
+                self.routes.insert(id, 0);
+                continue;
+            }
             let Some(label) = row
                 .binding
                 .as_deref()
@@ -27,14 +31,21 @@ impl Popup {
             else {
                 continue;
             };
-            let branch = pins::CASCADE + index as u32;
-            let handler = xfm_platform::PinnedHandler::for_label(label)
-                .filter(|_| direct && root != Some(0))
-                .and_then(priority::slot)
-                .unwrap_or(0);
+            // 普通分支只把显示名称交给宿主. 不用名称中的品牌猜测处理器
+            let branch = u16::try_from(index)
+                .ok()
+                .filter(|_| {
+                    direct
+                        && root != Some(0)
+                        && layout::provider(label).is_none()
+                        && xfm_platform::PinnedHandler::for_label(label).is_none()
+                        && xfm_platform::registered_menu_name(label)
+                })
+                .and_then(|i| priority::slot(xfm_platform::PinnedHandler::Registered(i)))
+                .unwrap_or(pins::CASCADE + index as u32);
             row.action = Action::Branch(branch);
             row.enabled = true;
-            self.routes.insert(branch, handler);
+            self.routes.insert(branch, 0);
         }
         self.refresh_groups();
     }
@@ -59,7 +70,11 @@ impl Popup {
             return;
         }
         self.routes.remove(&ROOT);
+        for link in &mut self.shortcuts {
+            link.full = None;
+        }
         self.inline = false;
+        let route = if priority::leaf(route) { 0 } else { route };
         if !self
             .root
             .iter()
@@ -79,7 +94,17 @@ impl Popup {
         }
     }
 
-    fn arrived(&mut self, route: u32, parent: u32, mut rows: Vec<ShellRow>) {
+    fn arrived(
+        &mut self,
+        route: u32,
+        reply: press::Reply,
+        cache: &mut std::collections::BTreeMap<String, u64>,
+    ) {
+        let press::Reply {
+            parent,
+            items: mut rows,
+            in_flight,
+        } = reply;
         if parent == xfm_platform::SHELL_READING {
             self.fold_slow(route);
             self.issue = Some(tr("Windows 菜单加载较慢, 部分扩展可能未响应"));
@@ -97,18 +122,39 @@ impl Popup {
             if let Some(session) = self.sessions.get_mut(&route) {
                 session.ready = true;
             }
-            if self.routes.get(&ROOT) == Some(&route) {
-                self.feedback = None;
-            }
+
             self.issue = None;
         }
         for row in &mut rows {
             row.id += route;
         }
-        self.receive(route + parent, rows);
+        if priority::leaf(route) {
+            if self.routes.get(&ROOT) == Some(&priority::LEAF) {
+                self.bind_shortcuts(route, parent, &rows, cache);
+                self.receive_leaves(route, parent);
+            }
+            return;
+        }
+        if route == 0 && self.routes.get(&ROOT) == Some(&0) {
+            self.bind_shortcuts(route, parent, &rows, cache);
+        }
+        if route == 0 && (parent == 0 || self.native.is_some()) {
+            self.receive_native(parent, rows, in_flight);
+            return;
+        }
+        if parent == 0 && self.routes.get(&ROOT) == Some(&route) {
+            self.feedback = None;
+        }
+        self.receive(route + parent, rows, &[]);
+        if parent == 0 && is_quick(route) && self.routes.get(&route) == Some(&route) {
+            self.routes.remove(&route);
+        }
     }
 
     fn fail_query(&mut self, route: u32, kind: ErrorKind) {
+        if route == 0 {
+            self.native = None;
+        }
         let message = match kind {
             ErrorKind::TimedOut => tr("读取扩展超时, 点击重试"),
             ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => {
@@ -119,12 +165,24 @@ impl Popup {
         if let Some(session) = self.sessions.remove(&route) {
             session.cancel.store(true, Ordering::Release);
         }
-        if kind == ErrorKind::Unsupported && route != 0 && !self.branches.contains_key(&route) {
-            // 已屏蔽, 未安装或本次没有可用命令. 不替换成其他软件的同名操作
-            self.receive(route, Vec::new());
+        // 尚未交付任何命令时才允许回退. 在同一弹窗最多尝试一次定向级联
+        if is_quick(route)
+            && self.routes.get(&route) == Some(&route)
+            && matches!(kind, ErrorKind::Unsupported | ErrorKind::WouldBlock)
+        {
+            self.routes.insert(route, 0);
             return;
         }
-        self.fold_slow(route);
+        if kind == ErrorKind::Unsupported && route != 0 && !self.branches.contains_key(&route) {
+            // 已屏蔽, 未安装或本次没有可用命令. 不替换成其他软件的同名操作
+            self.receive(route, Vec::new(), &[]);
+            return;
+        }
+        self.fold_slow(if priority::leaf(route) {
+            priority::LEAF
+        } else {
+            route
+        });
         let affected = |action: Action| matches!(action, Action::Shell(id)|Action::Branch(id) if id>route && id<route+QUICK);
         // 已展示的行只失效, 从不让另一条命令替换它
         for row in self
@@ -139,6 +197,10 @@ impl Popup {
         let retry = || vec![Row::new(message, Action::Retry)];
         for (&id, &base) in &self.routes {
             if base == route {
+                if id == OPEN_WITH {
+                    self.branches.entry(id).or_default().extend(retry());
+                    continue;
+                }
                 self.branches.insert(id, retry());
             }
         }
@@ -150,6 +212,12 @@ impl Popup {
             .filter(|id| priority::base(*id) == route)
         {
             self.branches.entry(id).or_insert_with(retry);
+        }
+        if route == 0
+            && let Some(mut local) = self.branches.remove(&SECONDARY)
+        {
+            local.extend(retry());
+            self.branches.insert(0, local);
         }
         self.branches.entry(route).or_insert_with(retry);
         self.issue = Some(if kind == ErrorKind::TimedOut {
@@ -176,6 +244,7 @@ impl Workspace {
         };
         if let Some(kind) = error {
             p.fail_query(route, kind);
+            cx.notify();
             return;
         }
         p.sessions.insert(
@@ -186,12 +255,14 @@ impl Workspace {
                 ready: false,
             },
         );
-        while let Ok((parent, items)) = rx.try_recv() {
-            p.arrived(route, parent, items);
+        while let Ok(reply) = rx.try_recv() {
+            p.arrived(route, reply, &mut self.menu_origins);
         }
         if p.routes.get(&ROOT) == Some(&route) {
+            // 已固定单项依赖真实返回结果. 给冷启动的扩展一次完整查询机会, 超时仍不重排
+            let limit = if p.shortcuts.is_empty() { 650 } else { 1300 };
             p.feedback = Some(cx.spawn_in(w, async move |weak, cx| {
-                gpui::Timer::after(std::time::Duration::from_millis(650)).await;
+                gpui::Timer::after(std::time::Duration::from_millis(limit)).await;
                 let _ = weak.update(cx, |ws, cx| {
                     if ws.menus.generation == generation
                         && let Some(p) = ws.menus.open.as_mut()
@@ -203,7 +274,7 @@ impl Workspace {
             }));
         }
         cx.spawn_in(w, async move |weak, cx| {
-            while let Ok((parent, items)) = rx.recv().await {
+            while let Ok(reply) = rx.recv().await {
                 let keep = weak.update_in(cx, |ws, w, cx| {
                     if ws.menus.generation != generation || cancel.load(Ordering::Acquire) {
                         return false;
@@ -211,7 +282,10 @@ impl Workspace {
                     let Some(p) = ws.menus.open.as_mut() else {
                         return false;
                     };
-                    p.arrived(route, parent, items);
+                    p.arrived(route, reply, &mut ws.menu_origins);
+                    if route == 0 && p.native.is_some() && p.issue.is_none() {
+                        return true;
+                    }
                     if p.keyboard
                         && let Some(n) = p.levels.len().checked_sub(1)
                         && n > 0
@@ -231,7 +305,51 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn prepare_extensions(&mut self, w: &Window, cx: &mut Context<Self>) {
+    // 只为已固定且尚未发起完整查询的单个本地文件尝试原生级联
+    // 定向散项和整组同时存在时仍由原布局统一绑定, 不混用两份命令表
+    fn try_cascade(&mut self, target: u32, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.menus.open.as_ref() else {
+            return false;
+        };
+        if !is_quick(target)
+            || priority::base(target) != target
+            || p.routes.get(&target) != Some(&0)
+            || p.requested.contains(&target)
+            || p.sessions.contains_key(&target)
+            || p.routes.values().any(|&base| base == target)
+            || p.sessions.contains_key(&0)
+            || p.pending.0.is_some()
+            || p.extended
+            || p.tree
+            || p.drive
+            || p.inline
+            || p.paths.len() != 1
+            || p.hit.as_ref().is_none_or(|e| {
+                e.kind != Kind::File || e.symlink || e.details.attributes.is_some_and(|a| a.offline)
+            })
+            || !self.local_menu_list(p.pane)
+        {
+            return false;
+        }
+        let (pane, at, hit) = (p.pane, p.at, p.hit.clone());
+        let Some(p) = self.menus.open.as_mut() else {
+            return false;
+        };
+        p.requested.insert(target);
+        p.routes.insert(target, target);
+        let query = self.query_menu(
+            pane,
+            at,
+            MenuTarget::Listing(hit.as_ref()),
+            (false, target, None),
+            w,
+            cx,
+        );
+        self.attach_query(query, w, cx);
+        true
+    }
+
+    pub(super) fn prepare_extensions(&mut self, target: u32, w: &Window, cx: &mut Context<Self>) {
         let Some(p) = self.menus.open.as_ref() else {
             return;
         };
@@ -254,12 +372,16 @@ impl Workspace {
         {
             return;
         }
+        if is_quick(target) {
+            self.try_cascade(target, w, cx);
+            return;
+        }
         let (pane, at, hit) = (p.pane, p.at, p.hit.clone());
         let query = self.query_menu(
             pane,
             at,
             MenuTarget::Listing(hit.as_ref()),
-            (false, 0),
+            (false, 0, None),
             w,
             cx,
         );
@@ -281,13 +403,21 @@ impl Workspace {
         if id == ROOT || !p.waiting(id) {
             return;
         }
+        self.request_menu_rows(id, w, cx);
+    }
+
+    pub(super) fn request_menu_rows(&mut self, id: u32, w: &Window, cx: &mut Context<Self>) {
+        let Some(p) = self.menus.open.as_ref() else {
+            return;
+        };
         let id = p.resolved(id);
         let route = p
             .routes
             .get(&id)
             .copied()
             .unwrap_or_else(|| priority::base(id));
-        if id < priority::END && id != route {
+        // 提供者占位编号本身不是 Shell 的子菜单命令. 先请求映射的根菜单再解析
+        if id < priority::END && id != route && !p.routes.contains_key(&id) {
             let Some(p) = self.menus.open.as_mut() else {
                 return;
             };
@@ -308,6 +438,20 @@ impl Workspace {
         }
         let (pane, at, hit, extended) = (p.pane, p.at, p.hit.clone(), p.extended);
         let drive = p.drive.then(|| p.paths[0].clone());
+        if is_quick(id) && route == 0 && self.try_cascade(id, w, cx) {
+            return;
+        }
+        // 指针已越过固定入口, 未完成的定向请求让位给同一选区的完整菜单
+        if route == 0
+            && let Some(p) = self.menus.open.as_mut()
+        {
+            for (&slot, base) in &mut p.routes {
+                if is_quick(slot) && *base == slot {
+                    p.sessions.remove(&slot);
+                    *base = 0;
+                }
+            }
+        }
         if route == 0
             && let Some(query) = self.menus.open.as_mut().and_then(|p| p.pending.0.take())
         {
@@ -317,7 +461,7 @@ impl Workspace {
         let target = drive
             .as_deref()
             .map_or(MenuTarget::Listing(hit.as_ref()), MenuTarget::Drive);
-        let query = self.query_menu(pane, at, target, (extended, route), w, cx);
+        let query = self.query_menu(pane, at, target, (extended, route, None), w, cx);
         self.attach_query(query, w, cx);
     }
 
@@ -329,7 +473,9 @@ impl Workspace {
     ) {
         if let Some(route) = route {
             if let Some(pressed) = self.menus.press.as_mut() {
-                pressed.query.error = Some(kind);
+                if let Some(query) = pressed.queries.iter_mut().find(|q| q.route == route) {
+                    query.error = Some(kind)
+                }
                 return;
             }
             if let Some(p) = self.menus.open.as_mut() {

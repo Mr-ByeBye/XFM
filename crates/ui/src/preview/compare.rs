@@ -68,6 +68,7 @@ impl Workspace {
         let platform = self.browser.platform.clone();
         let prefs = self.desktop.preview;
         let numbers = line_numbers(self);
+        let initial = Layout::Compare.opening(Layout::Compare.saved(self), None, w, cx);
         cx.defer(move |cx| {
             let Some(main) = owner.upgrade() else { return };
             if main.read(cx).privacy.active() {
@@ -79,8 +80,8 @@ impl Workspace {
                     title: Some(title.into()),
                     ..Default::default()
                 }),
-                window_bounds: Some(WindowBounds::centered(size(px(1120.), px(690.)), cx)),
-                window_min_size: Some(size(px(620.), px(270.))),
+                window_bounds: Some(initial),
+                window_min_size: Some(Layout::Compare.minimum()),
                 ..Default::default()
             };
             let child = cx.open_window(options, move |win, cx| {
@@ -118,7 +119,7 @@ impl Workspace {
                 let pair = cx.new(|cx| {
                     let focus = cx.focus_handle();
                     focus.focus(win);
-                    let watch = if images || word || folders {
+                    let mut watch: Vec<Subscription> = if images || word || folders {
                         (0..2)
                             .map(|i| {
                                 cx.observe_in(
@@ -137,6 +138,9 @@ impl Workspace {
                     } else {
                         vec![]
                     };
+                    watch.push(cx.observe_window_bounds(win, move |_: &mut Pair, win, cx| {
+                        Layout::Compare.save(&owner, parent, win, cx);
+                    }));
                     Pair {
                         side,
                         focus,

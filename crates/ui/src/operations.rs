@@ -832,7 +832,7 @@ impl Workspace {
         self.operations.checking_delete = true;
         let prepare = cx.background_spawn(async move {
             paths.sort_unstable();
-            let result = platform
+            let mut result = platform
                 .file_ops()
                 .ok_or_else(|| {
                     OperationError::at(
@@ -842,12 +842,15 @@ impl Workspace {
                     )
                 })
                 .and_then(|ops| xfm_filesystem::prepare_delete(ops, &parent, &paths, mode));
-            let mut result = result;
-            let eligible = skip && result.as_mut().is_ok_and(|p| p.can_skip_prompt(protect));
-            (result, parent, paths, eligible)
+            let reason = if skip {
+                result.as_mut().ok().and_then(|p| p.prompt_reason(protect))
+            } else {
+                None
+            };
+            (result, parent, paths, reason)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, parent, paths, eligible) = prepare.await;
+            let (result, parent, paths, reason) = prepare.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.operations.checking_delete = false;
                 let tab = this.pane(pane).tab();
@@ -888,10 +891,11 @@ impl Workspace {
                     crate::browser::drive_for(&this.browser.places, &parent),
                     Some(xfm_platform::DriveKind::Fixed | xfm_platform::DriveKind::Removable)
                 );
+                let skip_requested = skip && this.desktop.skip_delete_prompt[mode as usize];
                 if local
                     && !cloud
-                    && this.desktop.skip_delete_prompt[mode as usize]
-                    && eligible
+                    && skip_requested
+                    && reason.is_none()
                     && (protect || this.desktop.allow_nonempty_without_prompt)
                 {
                     this.start_file_task(Operation::Delete(plan), mode.label().into(), window, cx);
@@ -907,6 +911,11 @@ impl Workspace {
                         count: paths.len(),
                         cloud,
                         removable,
+                        reason: if skip_requested {
+                            delete_dialog::reason_label(mode, local, cloud, reason)
+                        } else {
+                            None
+                        },
                         enter: this.desktop.delete_with_enter,
                     },
                     window,

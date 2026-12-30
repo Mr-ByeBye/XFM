@@ -48,11 +48,19 @@ pub(super) const DEFAULT: &[(&str, &str, &str, &str)] = &[
     ("mac-finder", "在 Finder 中显示", "menu-mac", ""),
     #[cfg(target_os = "macos")]
     ("terminal", "在此处打开终端", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-look", "快速查看", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-alias", "制作替身", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-services", "服务...", "menu-mac", ""),
+    #[cfg(target_os = "macos")]
+    ("mac-shortcuts", "快捷指令...", "menu-mac", ""),
     #[cfg(windows)]
     ("terminal", "在此处打开终端", "terminal", ""),
     ("|", "", "", ""),
     #[cfg(target_os = "macos")]
-    ("more", "更多选项", "menu-more", ""),
+    ("more", "其他 macOS 操作", "menu-mac", ""),
     #[cfg(windows)]
     ("more", "其他 Windows 操作", "menu-windows", ""),
     #[cfg(windows)]
@@ -99,6 +107,12 @@ impl Target {
     fn icon(&self, name: &'static str) -> Option<gpui_component::Icon> {
         if self.hide_icons {
             return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.icon_tint.is_some() {
+            return Some(gpui_component::Icon::popup_image(format!(
+                "xfm/color/{name}.svg"
+            )));
         }
         let icon = line_icon(name);
         Some(match self.icon_tint {
@@ -243,6 +257,10 @@ pub(crate) fn file_menu(
     };
     let ws = entity.read(cx);
     let tab = ws.pane(pane).tab();
+    #[cfg(target_os = "macos")]
+    if !tab.virtual_location() || pane == PaneId::Results {
+        return super::macos::drawn::build(menu, pane, hit, view, window, cx);
+    }
     let paths = Arc::new(ws.menu_paths(pane, hit.as_ref()));
     let layout = Layout {
         kind: hit.as_ref().map(|e| e.kind),
@@ -285,7 +303,7 @@ pub(crate) fn file_menu(
             let show = match row.0 {
                 "|" => true,
                 "more" => false,
-                "mac-share" | "mac-finder" => target.hit.is_some(),
+                "mac-share" | "mac-finder" => false,
                 _ => layout.section(row.0).is_some(),
             };
             (show && !ws.mac_menu_item_hidden(tr(row.1))).then_some(*row)
@@ -566,6 +584,11 @@ mod tests {
             .chain(["menu-share", "folder-path", "move"])
         {
             let path = format!("xfm/{name}.svg");
+            let color_path = format!("xfm/color/{name}.svg");
+            assert!(
+                crate::icons::XfmAssets.load(&color_path).unwrap().is_some(),
+                "{color_path}"
+            );
             assert!(
                 crate::icons::XfmAssets.load(&path).unwrap().is_some(),
                 "{name}"

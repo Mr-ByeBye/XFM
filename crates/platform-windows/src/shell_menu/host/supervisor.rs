@@ -87,20 +87,40 @@ pub(crate) fn request(
     interaction: xfm_platform::ShellInteraction,
 ) -> io::Result<ShellMenuAction> {
     let priority = interaction.bridge.as_ref().and_then(|b| b.priority);
-    if let Some(source) = priority
-        && !pinned::eligible(paths, source, &options.blocked)
-    {
-        return Err(ErrorKind::Unsupported.into());
+    if let Some(source) = priority {
+        let available = match source {
+            PinnedHandler::Registered(_) => {
+                interaction
+                    .bridge
+                    .as_ref()
+                    .and_then(|b| b.cascade.as_deref())
+                    .is_some_and(xfm_platform::registered_menu_name)
+                    && !paths.is_empty()
+                    && paths.len() <= 64
+                    && same_parent(paths)
+            }
+            _ => pinned::eligible(paths, source, &options.blocked),
+        };
+        if !available {
+            return Err(ErrorKind::Unsupported.into());
+        }
     }
     // 限制按需查询的额外宿主数, 不占用普通菜单的查询机会
-    let _slot = priority
-        .map(|_| PrioritySlot::take(&PRIORITY_BUSY))
-        .transpose()?;
+    let _slot = (priority.is_some()
+        || interaction
+            .bridge
+            .as_ref()
+            .and_then(|b| b.origin)
+            .is_some_and(|v| v != 0))
+    .then(|| PrioritySlot::take(&PRIORITY_BUSY))
+    .transpose()?;
     let wide = |p: &Path| p.as_os_str().encode_wide().collect::<Vec<_>>();
     let req = Request {
         trace: true,
         extended: interaction.extended,
         custom: interaction.bridge.is_some(),
+        origin: interaction.bridge.as_ref().and_then(|b| b.origin),
+        cascade: interaction.bridge.as_ref().and_then(|b| b.cascade.clone()),
         priority,
         parent,
         pid: std::process::id(),
@@ -116,7 +136,6 @@ pub(crate) fn request(
     supervise(req, &interaction)
 }
 
-static MENU_EPOCH: AtomicU32 = AtomicU32::new(0);
 static SLOW: AtomicU32 = AtomicU32::new(0);
 static FAILURES: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn incidents() -> (u32, u32) {
@@ -126,8 +145,7 @@ pub(crate) fn incidents() -> (u32, u32) {
     )
 }
 pub(crate) fn reset_idle() {
-    MENU_EPOCH.fetch_add(1, Ordering::Relaxed);
-    IDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    idle::invalidate();
 }
 
 const ROOT_LIMIT: Duration = Duration::from_secs(8);
@@ -143,6 +161,7 @@ struct Watch {
     query: Option<Duration>,
     read: Option<Duration>,
     reused: bool,
+    aggregate: bool,
 }
 impl Watch {
     fn new(root: Duration, limit: Duration) -> Self {
@@ -155,6 +174,7 @@ impl Watch {
             query: None,
             read: None,
             reused: false,
+            aggregate: false,
         }
     }
     fn progress(&mut self, next: Stage) {
@@ -206,13 +226,8 @@ struct Host {
     child: Child,
     job: OwnedHandle,
 }
-type Checkout = mpsc::SyncSender<Host>;
-struct Idle {
-    until: Instant,
-    priority: Option<PinnedHandler>,
-    send: mpsc::SyncSender<Checkout>,
-}
-static IDLE: std::sync::Mutex<Option<Idle>> = std::sync::Mutex::new(None);
+mod idle;
+pub(crate) use idle::window_active;
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 impl Host {
@@ -220,25 +235,17 @@ impl Host {
         watch: &mut Watch,
         blocked: &[String],
         priority: Option<PinnedHandler>,
+        origin: Option<u64>,
     ) -> io::Result<Self> {
-        let epoch = MENU_EPOCH.load(Ordering::Relaxed);
         // 已加载整套 Shell 扩展的进程不能复用于按需查询, 各处理器也不混用宿主
-        let idle = IDLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_if(|s| s.priority == priority);
-        if let Some(idle) = idle {
-            let (send, get) = mpsc::sync_channel(1);
-            if idle.until > Instant::now()
-                && idle.send.send(send).is_ok()
-                && let Ok(mut host) = get.recv_timeout(Duration::from_millis(100))
-                && host.epoch == epoch
-                && host.blocked == blocked
-                && host.child.try_wait()?.is_none()
-            {
-                watch.reused = true;
-                return Ok(host);
-            }
+        let (epoch, cached) = idle::take(priority, origin);
+        if let Some(mut host) = cached
+            && host.blocked == blocked
+            && !menu_memory_low()
+            && host.child.try_wait()?.is_none()
+        {
+            watch.reused = true;
+            return Ok(host);
         }
         let mut child = Command::new(std::env::current_exe()?)
             .arg(FLAG)
@@ -257,39 +264,16 @@ impl Host {
             blocked: blocked.to_vec(),
         })
     }
-
-    fn park(self, idle_for: Duration, priority: Option<PinnedHandler>) {
-        let epoch = self.epoch;
-        // 新宿主替换空闲项会断开旧通道. 空闲超时后线程和作业句柄一起释放.
-        let (send, wait) = mpsc::sync_channel::<Checkout>(1);
-        if thread::Builder::new()
-            .name("xfm-menu-idle".into())
-            .spawn(move || {
-                if let Ok(reply) = wait.recv_timeout(idle_for) {
-                    let _ = reply.send(self);
-                }
-            })
-            .is_ok()
-        {
-            let mut slot = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            // 切换策略前已在运行的菜单不能重新进入空闲池
-            if MENU_EPOCH.load(Ordering::Relaxed) != epoch {
-                return;
-            }
-            *slot = Some(Idle {
-                until: Instant::now() + idle_for,
-                priority,
-                send,
-            });
-        }
-    }
 }
 
 fn supervise(
     request: Request,
     interaction: &xfm_platform::ShellInteraction,
 ) -> io::Result<ShellMenuAction> {
-    let (mode, root, idle) = if request.priority.is_some() {
+    let cascade = request.cascade.is_some();
+    let (mode, root, idle) = if cascade {
+        ("cascade", LIMIT, Duration::from_secs(2))
+    } else if request.priority.is_some() || request.origin.is_some_and(|v| v != 0) {
         ("pin", LIMIT, KEEP_ALIVE)
     } else if request.custom {
         ("custom", ROOT_LIMIT, Duration::from_secs(2))
@@ -298,8 +282,13 @@ fn supervise(
     };
     let mut watch = Watch::new(root, LIMIT);
     let result = run_host(request, interaction, &mut watch, idle);
+    let cancelled = interaction.cancel.load(Ordering::Acquire);
     if !matches!(&result, Err(e) if e.kind() == ErrorKind::Unsupported) {
-        watch.report(mode, &result, interaction.cancel.load(Ordering::Acquire));
+        watch.report(mode, &result, cancelled);
+    }
+    // 仅在还没展示任何一行时允许 UI 退回完整查询. 点击, 授权或失效后的结果不能重放
+    if result.is_err() && cascade && !cancelled && watch.ready.is_none() {
+        return Err(ErrorKind::Unsupported.into());
     }
     result
 }
@@ -314,9 +303,11 @@ fn run_host(
     if cancel.load(Ordering::Acquire) {
         return Ok(ShellMenuAction::Dismissed);
     }
-    let parent = HWND(request.parent.get() as *mut _);
+    let window = request.parent;
+    let parent = HWND(window.get() as *mut _);
     let priority = request.priority;
-    let mut host = Host::acquire(watch, &request.options.blocked, priority)?;
+    let origin = request.origin;
+    let mut host = Host::acquire(watch, &request.options.blocked, priority, origin)?;
     let child = &mut host.child;
     let pid = child.id();
     let ack = child.stdin.as_mut().ok_or(ErrorKind::BrokenPipe)?;
@@ -365,10 +356,14 @@ fn run_host(
     if !matches!(
         action,
         ShellMenuAction::Invoked | ShellMenuAction::Properties | ShellMenuAction::Unconfirmed
-    ) && !cancel.load(Ordering::Acquire)
+    ) && !watch.aggregate
+        && !cancel.load(Ordering::Acquire)
         && owns(parent, std::process::id())
+        && !menu_memory_low()
+        // 临时编号只对当前弹窗有意义, 不能据此复用其他程序的 DLL
+        && !matches!(priority,Some(PinnedHandler::Registered(_)))
     {
-        host.park(idle, priority)
+        idle::park(host, window, idle, priority, origin)
     }
     Ok(action)
 }
@@ -461,6 +456,10 @@ fn monitor(
             }
         };
         match event {
+            // 未能定位原来源时, 宿主已加载完整菜单. 不得按原来源复用
+            Event::Stage(Stage::Fallback) if watch.phase == Stage::Binding && !watch.aggregate => {
+                watch.aggregate = true;
+            }
             Event::Stage(step)
                 if watch.ready.is_none()
                     && matches!(
@@ -674,6 +673,8 @@ mod tests {
         drop(send);
         let (observed, log) = mpsc::channel();
         let bridge = xfm_platform::ShellBridge {
+            origin: None,
+            cascade: None,
             priority: None,
             choice,
             rows: Box::new(move |id, _| observed.send(id).is_ok()),
@@ -717,6 +718,8 @@ mod tests {
         let (send, choice) = mpsc::sync_channel(1);
         send.send(0x10001).unwrap();
         let bridge = xfm_platform::ShellBridge {
+            origin: None,
+            cascade: None,
             priority: None,
             choice,
             rows: Box::new(|_, _| true),
@@ -785,6 +788,8 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let (_, choice) = mpsc::channel();
             let bridge = xfm_platform::ShellBridge {
+                origin: None,
+                cascade: None,
                 priority: Some(PinnedHandler::SevenZip),
                 choice,
                 rows: Box::new(|_, _| panic!("Unexpected menu")),
@@ -903,6 +908,8 @@ mod tests {
         let (send, choice) = mpsc::sync_channel(1);
         drop(send);
         let bridge = xfm_platform::ShellBridge {
+            origin: None,
+            cascade: None,
             priority: None,
             choice,
             rows: Box::new(|_, _| true),
@@ -932,6 +939,8 @@ mod tests {
         let (send, choice) = mpsc::sync_channel(1);
         drop(send);
         let bridge = xfm_platform::ShellBridge {
+            origin: None,
+            cascade: None,
             priority: None,
             choice,
             rows: Box::new(|parent, _| parent == 0),
@@ -968,4 +977,15 @@ mod tests {
         assert!(read::<Event>(&mut &bytes[..], MAX_REPLY).is_err());
         assert!(read::<Event>(&mut &u32::MAX.to_le_bytes()[..], MAX_REPLY).is_err());
     }
+}
+
+fn menu_memory_low() -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut info = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 系统同步填充本线程持有的定长结构, 查询失败时释放空闲菜单进程
+    unsafe { GlobalMemoryStatusEx(&mut info) }.is_err()
+        || info.ullAvailPhys.min(info.ullAvailPageFile) < 512 * 1024 * 1024
 }

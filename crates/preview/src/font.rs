@@ -1,12 +1,18 @@
 //! 限量解析本地字体并直接栅格化轮廓, 不注册字体, 不向系统字体缓存写入文件
 use image::RgbaImage;
-use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use resvg::tiny_skia::{FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use std::{io, path::Path, sync::Arc};
 use ttf_parser::{Face, GlyphId, OutlineBuilder, name_id};
 use xfm_platform::{Platform, PreviewAccess};
 
 pub(crate) const LIMIT: usize = 48 * 1024 * 1024;
-pub const DEFAULT: &str = "春风又绿江南岸  XFM";
+pub const DEFAULT: &str = "方寸之间 万象可寻";
+const SECOND: &str = "指尖之中 数字乾坤";
+const ENGLISH: [&str; 2] = [
+    "Within a small space, all things can be found.",
+    "At your fingertips, a digital universe.",
+];
+const SYMBOLS: &str = "0123456789   !? # $ % & ( ) + - / = @";
 pub const SIZES: &[u16] = &[14, 18, 24, 32, 40, 48, 56, 64, 72, 96, 120];
 pub struct Specimen {
     pub source: Arc<Vec<u8>>,
@@ -184,6 +190,46 @@ impl OutlineBuilder for Outline {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    Plain,
+    Bold,
+    Italic,
+}
+
+// 图像按两倍分辨率绘制. 保持数字和符号的基线不变, 两句英文按较长的一句适配窄栏
+fn samples(
+    text: &str,
+    size: f32,
+    compact: bool,
+    cjk: bool,
+    fits: impl Fn(&str) -> f32,
+) -> [(&str, f32, f32, Style); 6] {
+    let (first, second) = if cjk {
+        (DEFAULT, SECOND)
+    } else if compact {
+        ("Aa  XFM  012345", "Aa Bb Cc Dd Ee Ff")
+    } else {
+        ("Aa  XFM  012345", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    };
+    let heading = if text.is_empty() {
+        (first, size.min(fits(first)), Style::Bold)
+    } else {
+        // 手动试字忠实保留所选字形和字号
+        (text, size, Style::Plain)
+    };
+    let english = 25f32.min(fits(ENGLISH[0])).min(fits(ENGLISH[1]));
+    let y = size * 3.;
+    [
+        (heading.0, heading.1, size * 2.35 + 12., heading.2),
+        (second, 30f32.min(fits(second)), y + 64., Style::Plain),
+        (ENGLISH[0], english, y + 134., Style::Italic),
+        (ENGLISH[1], english, y + 198., Style::Italic),
+        ("X File Manager", english * 0.72, y + 246., Style::Plain),
+        (SYMBOLS, 24f32.min(fits(SYMBOLS)), y + 302., Style::Plain),
+    ]
+}
+
 pub fn draw(
     source: Arc<Vec<u8>>,
     index: u32,
@@ -205,52 +251,33 @@ pub fn draw(
         paint.set_color_rgba8(54, 38, 21, 255)
     }
     let cjk = face.glyph_index('中').is_some();
-    let text = if text.is_empty() {
-        if cjk && compact {
-            "春风又绿江南岸"
-        } else if cjk {
-            DEFAULT
-        } else {
-            "Aa  XFM  012345"
-        }
-    } else {
-        text
+    let em = f32::from(face.units_per_em());
+    let advance = |glyph| f32::from(face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()));
+    let available = (pix.width() as f32 - 36.) / 2.;
+    let lines = samples(text, size, compact, cjk, |sample| {
+        let width = sample
+            .chars()
+            .map(|c| advance(face.glyph_index(c).unwrap_or(GlyphId(0))))
+            .sum::<f32>();
+        // 额外预留右倾字形的外伸空间
+        available / (width / em + 0.25)
+    });
+    let bold = Stroke {
+        width: em * 0.028,
+        line_join: LineJoin::Round,
+        ..Default::default()
     };
     let mut missing = usize::from(!cjk);
     let mut visible = false;
     let mut width = 0f32;
     let mut budget = 200_000;
-    for (sample, pt, base) in [
-        (text, size, size * 2.35 + 12.),
-        (
-            if compact && cjk {
-                "天地玄黄  宇宙洪荒"
-            } else if compact {
-                "Aa Bb Cc Dd Ee Ff"
-            } else if cjk {
-                "天地玄黄  宇宙洪荒  中文字体预览"
-            } else {
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            },
-            30.,
-            size * 3. + 96.,
-        ),
-        (
-            if compact {
-                "The quick brown fox"
-            } else {
-                "Aa Bb Cc  The quick brown fox jumps over the lazy dog"
-            },
-            25.,
-            size * 3. + 202.,
-        ),
-        (
-            "0123456789   !? # $ % & ( ) + - / = @",
-            24.,
-            size * 3. + 302.,
-        ),
-    ] {
-        let scale = 2. * pt / f32::from(face.units_per_em());
+    for (sample, pt, base, style) in lines {
+        let scale = 2. * pt / em;
+        let slant = if style == Style::Italic && !face.is_italic() && !face.is_oblique() {
+            scale * 0.20
+        } else {
+            0.
+        };
         let mut x = 18.;
         for c in sample.chars().take(128) {
             if cancel() {
@@ -260,9 +287,8 @@ pub fn draw(
                 missing += 1;
                 GlyphId(0)
             });
-            let advance =
-                f32::from(face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em())) * scale;
-            if x + advance > pix.width() as f32 - 12. {
+            let delta = advance(glyph) * scale;
+            if x + delta > pix.width() as f32 - 12. {
                 break;
             }
             let mut outline = Outline {
@@ -279,15 +305,14 @@ pub fn draw(
                 && let Some(path) = outline.path.finish()
             {
                 visible |= glyph.0 != 0;
-                pix.fill_path(
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::from_row(scale, 0., 0., -scale, x, base),
-                    None,
-                );
+                // 只处理预览文件自身的轮廓, 不引入系统替代字体或切换字体集合中的字面
+                let transform = Transform::from_row(scale, 0., slant, -scale, x, base);
+                pix.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                if style == Style::Bold && !face.is_bold() {
+                    pix.stroke_path(&path, &paint, &bold, transform, None);
+                }
             }
-            x += advance;
+            x += delta;
         }
         width = width.max(x);
     }
@@ -311,6 +336,52 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_specimen_keeps_the_two_languages_and_number_row() {
+        let lines = samples("", 48., false, true, |_| 120.);
+        assert_eq!(
+            lines.map(|(text, _, _, _)| text),
+            [
+                "方寸之间 万象可寻",
+                "指尖之中 数字乾坤",
+                "Within a small space, all things can be found.",
+                "At your fingertips, a digital universe.",
+                "X File Manager",
+                "0123456789   !? # $ % & ( ) + - / = @"
+            ]
+        );
+        assert_eq!(
+            lines.map(|(_, _, _, style)| style),
+            [
+                Style::Bold,
+                Style::Plain,
+                Style::Italic,
+                Style::Italic,
+                Style::Plain,
+                Style::Plain
+            ]
+        );
+        assert!(lines[4].1 < lines[3].1);
+        assert_eq!((lines[5].1, lines[5].2), (24., 48. * 3. + 302.));
+    }
+
+    #[test]
+    fn narrow_specimens_fit_complete_lines_and_leave_user_text_unstyled() {
+        let fits = |text: &str| 322. / (text.chars().count() as f32 * 0.65 + 0.25);
+        for cjk in [true, false] {
+            let lines = samples("", 120., true, cjk, fits);
+            assert!(lines.iter().all(|(text, pt, _, _)| *pt <= fits(text)));
+            assert!(lines.windows(2).all(|pair| pair[0].2 < pair[1].2));
+            assert_eq!(lines[2].1, lines[3].1);
+            assert_eq!(lines[0].0 == DEFAULT, cjk);
+            let trial = samples("My sample", 96., true, cjk, fits);
+            assert_eq!(trial[0].0, "My sample");
+            assert_eq!(trial[0].1, 96.);
+            assert_eq!(trial[0].3, Style::Plain);
+        }
+    }
+
     #[test]
     fn supported_extensions_and_invalid_data() {
         for ext in ["FoNt.TtF", "a.otf", "a.ttc", "A.OTC"] {

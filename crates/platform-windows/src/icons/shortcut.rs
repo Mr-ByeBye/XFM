@@ -157,6 +157,23 @@ fn shortcut_round_trip_no_overwrite() {
     assert_eq!(before, std::fs::read(&link).unwrap());
 }
 
+// 菜单程序只读本机 EXE 的首个图标资源, 不查关联或调用第三方 Shell 扩展
+pub(crate) fn program(path: &Path) -> Option<FileIcon> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let name: Vec<_> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == 47 { 92 } else { c })
+        .chain([0])
+        .collect();
+    extract(&name, Some(0), 32)
+}
+
 fn extract(name: &[u16], index: Option<i32>, size: u32) -> Option<FileIcon> {
     let path = PathBuf::from(OsString::from_wide(
         &name[..name.iter().position(|&c| c == 0)?],

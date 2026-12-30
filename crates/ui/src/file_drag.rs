@@ -1182,6 +1182,10 @@ impl Workspace {
         let Some(drag) = self.file_drag.take() else {
             return;
         };
+        #[cfg(windows)]
+        if !drag.right && drag.active.is_none() && !crossed_drag_threshold(drag.origin, cursor) {
+            self.plan_selected_menu(drag.source.pane, cursor, &drag.file, window, cx);
+        }
         if !drag.right && self.over_favorites(cursor) {
             if !self.privacy.active()
                 && self.drag_location(drag.source.pane).as_ref() == Some(&drag.source)

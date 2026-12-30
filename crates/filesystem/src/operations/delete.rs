@@ -4,12 +4,20 @@ use xfm_platform::FileId;
 
 mod fast;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeleteProtection {
+    UnverifiedLocation,
+    UnreadableFolder,
+    NonemptyFolder,
+    BatchWithFolders,
+}
+
 #[derive(Clone, Debug)]
 pub struct DeletePlan {
     pub(super) parent: PathBuf,
     root: PathBuf,
     root_id: FileId,
-    local: bool,
+    direct_local: bool,
     empty_only: bool,
     has_folders: bool,
     items: Vec<(PathBuf, FileStamp)>,
@@ -17,18 +25,15 @@ pub struct DeletePlan {
 }
 
 impl DeletePlan {
-    // 在后台读取首个目录项, 读取失败时保留确认
     pub fn can_skip_prompt(&mut self, protect_folders: bool) -> bool {
-        // 解析后的父目录也必须是本机路径, 保留跨目录重定向和高风险批量递归的确认
-        let same = self.root == self.parent
-            || self
-                .root
-                .to_str()
-                .and_then(|s| s.strip_prefix(r"\\?\"))
-                .is_some_and(|p| Path::new(p) == self.parent);
+        self.prompt_reason(protect_folders).is_none()
+    }
+
+    // 在后台读取首个目录项, 同一次检查给出强制确认原因并记录执行时的目录保护
+    pub fn prompt_reason(&mut self, protect_folders: bool) -> Option<DeleteProtection> {
         self.empty_only = false;
-        if !self.local || !same {
-            return false;
+        if !self.direct_local {
+            return Some(DeleteProtection::UnverifiedLocation);
         }
         // 免确认只能用于非递归永久删除. 即使回收非空文件夹也要能判定目录可读
         for (path, stamp) in &self.items {
@@ -36,16 +41,19 @@ impl DeletePlan {
                 continue;
             }
             let Ok(mut entries) = fs::read_dir(path) else {
-                return false;
+                return Some(DeleteProtection::UnreadableFolder);
             };
             match entries.next() {
-                Some(Err(_)) => return false,
-                Some(Ok(_)) if protect_folders || !self.recycling() => return false,
+                Some(Err(_)) => return Some(DeleteProtection::UnreadableFolder),
+                Some(Ok(_)) if protect_folders || !self.recycling() => {
+                    return Some(DeleteProtection::NonemptyFolder);
+                }
                 _ => {}
             }
             self.empty_only = protect_folders || !self.recycling();
         }
-        self.recycling() || self.items.len() == 1 || !self.empty_only
+        (!self.recycling() && self.items.len() > 1 && self.empty_only)
+            .then_some(DeleteProtection::BatchWithFolders)
     }
     pub fn require_confirmation(&mut self) {
         self.empty_only = false;
@@ -63,6 +71,61 @@ impl DeletePlan {
         self.mode = DeleteMode::Permanent;
         self
     }
+}
+
+// 普通目录不增加 I/O. Windows 规范化路径会恢复磁盘上的大小写, 输入的路径可能不同
+fn direct_parent(ops: &dyn FileOps, parent: &Path, root: &CheckedDirectory) -> bool {
+    if !ops.local_delete_volume(&root.path) {
+        return false;
+    }
+    if parent == root.path {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        fn plain(path: &Path) -> &Path {
+            path.to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .map(Path::new)
+                .unwrap_or(path)
+        }
+        let resolved = plain(&root.path);
+        if parent == resolved {
+            return true;
+        }
+        // 大小写相似只能作为候选. 在区分大小写的目录中, 两条路径必须逐级指向同一实体
+        // inspect 用 OPEN_REPARSE_POINT 打开目录, 拒绝联接, 符号链接和不能核验的祖先
+        if !plain(parent)
+            .as_os_str()
+            .eq_ignore_ascii_case(resolved.as_os_str())
+        {
+            return false;
+        }
+        let mut actual = root.path.ancestors();
+        for entered in parent.ancestors() {
+            let Some(disk) = actual.next() else {
+                return false;
+            };
+            let Ok(item) = ops.inspect(entered) else {
+                return false;
+            };
+            if item.stamp.kind != ObjectKind::Directory {
+                return false;
+            }
+            if disk == root.path {
+                if item.stamp.id != root.id {
+                    return false;
+                }
+            } else if !ops.inspect(disk).is_ok_and(|dir| {
+                dir.stamp.kind == ObjectKind::Directory && dir.stamp.id == item.stamp.id
+            }) {
+                return false;
+            }
+        }
+        actual.next().is_none()
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 // 确认框展示前固定目录和每个项目的身份.只接收同一父目录中的直接子项.
@@ -118,7 +181,7 @@ pub fn prepare_delete(
     Ok(DeletePlan {
         empty_only: false,
         has_folders,
-        local: ops.local_delete_volume(&root.path),
+        direct_local: root.id == root_id && direct_parent(ops, parent, &root),
         parent: parent.into(),
         root: root.path,
         root_id,

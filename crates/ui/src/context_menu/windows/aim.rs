@@ -1,5 +1,10 @@
 use gpui::{Bounds, Pixels, Point, px};
 
+pub(super) fn entering(origin: Point<Pixels>, pos: Point<Pixels>) -> bool {
+    let dy = pos.y - origin.y;
+    dy >= px(16.) && dy <= px(32.) && pos.x - origin.x >= px(8.)
+}
+
 // 只看同一层内的跨行位移. 首次落点, 停留, 远离和越过目标均不预取
 pub(super) fn nearing(old: Option<(usize, usize)>, row: usize, target: usize) -> bool {
     let Some((0, from)) = old else { return false };
@@ -15,6 +20,16 @@ pub(super) struct Aim {
 }
 
 impl Aim {
+    pub(super) fn leaving_down(&self, to: Point<Pixels>, bottom: Pixels) -> bool {
+        let remaining = bottom - to.y;
+        remaining >= px(0.)
+            && remaining <= px(5.)
+            && self.previous.is_some_and(|from| {
+                let dy = to.y - from.y;
+                dy >= px(4.) && (to.x - from.x).abs() <= dy * 2.
+            })
+    }
+
     pub(super) fn approaching(
         &mut self,
         level: usize,
@@ -64,6 +79,33 @@ fn aiming_at(from: Point<Pixels>, to: Point<Pixels>, child: Bounds<Pixels>) -> b
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn approaching_bottom_does_not_fire_on_a_horizontal_move_or_jitter() {
+        let aim = Aim {
+            previous: Some(point(px(48.), px(50.))),
+            ..Default::default()
+        };
+        assert!(aim.leaving_down(point(px(50.), px(57.)), px(60.)));
+        for (x, y) in [(51., 51.), (50., 54.), (68., 57.), (50., 61.)] {
+            assert!(!aim.leaving_down(point(px(x), px(y)), px(60.)));
+        }
+    }
+
+    #[test]
+    fn entry_requires_deliberate_motion_from_the_menu_origin() {
+        let at = point(px(100.), px(100.));
+        assert!(entering(at, point(px(145.), px(118.))));
+        for (x, y) in [
+            (100., 100.),
+            (102., 117.),
+            (150., 109.),
+            (150., 91.),
+            (150., 140.),
+        ] {
+            assert!(!entering(at, point(px(x), px(y))));
+        }
+    }
 
     #[test]
     fn prefetch_only_when_approaching_nearby_root_entry() {

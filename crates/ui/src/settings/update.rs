@@ -28,7 +28,7 @@ impl Settings {
         #[cfg(windows)]
         let auto_hint = xfm_core::tr("自动下载并校验, 下次启动时安装, 不打断当前任务");
         #[cfg(target_os = "macos")]
-        let auto_hint = xfm_core::tr("自动校验并在退出时替换可写的 XFM.app, 下次启动生效");
+        let auto_hint = xfm_core::tr("自动下载并校验, 安全时自动重启");
         let (hint, label) = match &main.update {
             State::Ready => (
                 xfm_core::tr("从 GitHub Releases 检查新版本").into(),
@@ -45,7 +45,7 @@ impl Settings {
             State::Available(r) => (
                 format!("{} {}", xfm_core::tr("发现新版本"), r.version()),
                 if cfg!(target_os = "macos") {
-                    xfm_core::tr("下载并安装更新")
+                    xfm_core::tr("下载并重启")
                 } else {
                     xfm_core::tr("下载更新")
                 },
@@ -71,7 +71,11 @@ impl Settings {
             State::Scheduled => (
                 main.updater
                     .error
-                    .unwrap_or(xfm_core::tr("将在下次启动时安装更新"))
+                    .unwrap_or(xfm_core::tr(if cfg!(target_os = "macos") {
+                        "更新已就绪"
+                    } else {
+                        "将在下次启动时安装更新"
+                    }))
                     .into(),
                 if cfg!(target_os = "macos") {
                     xfm_core::tr("立即重启")
@@ -118,6 +122,7 @@ impl Settings {
                         owner.update(cx, |ws, cx| {
                             #[cfg(target_os = "macos")]
                             if matches!(ws.update, State::Scheduled) {
+                                ws.update_dismissed = false;
                                 ws.defer_restart(cx);
                                 return;
                             }
@@ -257,9 +262,11 @@ impl Workspace {
                     }
                     this.update = result;
                     #[cfg(windows)]
-                    if std::mem::take(&mut this.updater.restart_after_schedule)
-                        && matches!(this.update, State::Scheduled)
-                    {
+                    let restart = std::mem::take(&mut this.updater.restart_after_schedule);
+                    // Mac 只在用户点击下载并重启或已允许全自动安装后才会生成安装计划
+                    #[cfg(target_os = "macos")]
+                    let restart = true;
+                    if restart && matches!(this.update, State::Scheduled) {
                         this.defer_restart(cx);
                     }
                     #[cfg(windows)]

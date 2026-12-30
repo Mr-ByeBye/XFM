@@ -35,7 +35,7 @@ mod background;
 mod catalog;
 pub(crate) mod filter;
 pub(crate) mod host;
-mod pinned;
+pub(crate) mod pinned;
 pub(crate) mod probe;
 mod rows;
 mod theme;
@@ -307,10 +307,12 @@ fn same_parent(paths: &[PathBuf]) -> bool {
 }
 
 struct Query {
+    origin: Option<u64>,
     trace: bool,
     custom: bool,
     extended: bool,
     priority: Option<xfm_platform::PinnedHandler>,
+    cascade: Option<String>,
 }
 
 // 仅由独立菜单进程的 OLE STA 调用. 扩展加载,子菜单和析构均不进入主进程.
@@ -321,18 +323,40 @@ fn show(
     options: ShellMenuOptions,
     labels: &[String],
     Query {
+        origin,
         trace,
         custom,
         extended,
         priority,
+        cascade,
     }: Query,
 ) -> Result<ShellMenuAction> {
     let hwnd = owner.window;
     let point = owner.point;
     // owner 与菜单子类在当前 STA 存活到跟踪和调用结束.
     unsafe {
-        let (context, _view) = if let Some(source) = priority {
-            let Some(context) = pinned::context(hwnd, paths, source, &options.blocked) else {
+        let directed = origin.is_some_and(|id| id != 0);
+        let origin =
+            origin.filter(|_| custom && !extended && !paths.is_empty() && priority.is_none());
+        let verified = origin
+            .filter(|id| *id != 0)
+            .and_then(|id| pinned::origin::context(paths, &options.blocked, id));
+        let learn = origin.is_some() && verified.is_none();
+        let source = origin.filter(|_| verified.is_some());
+        if directed && source.is_none() {
+            host::stage(trace, host::Stage::Fallback)?;
+        }
+        let (context, _view) = if let Some(context) = verified {
+            (context, None)
+        } else if let Some(source) = priority {
+            if let Some(label) = cascade.as_deref()
+                && let Some(package) = pinned::package_for(paths, label, source, &options.blocked)
+            {
+                return pinned::cascade::show(paths, &options, trace, package, label);
+            }
+            let Some(context) =
+                pinned::context(hwnd, paths, source, &options.blocked, cascade.as_deref())
+            else {
                 return Ok(ShellMenuAction::Dismissed);
             };
             (context, None)
@@ -427,7 +451,14 @@ fn show(
         }
         let command = if custom {
             host::stage(trace, host::Stage::Commands)?;
-            rows::choose(hwnd, &messages, paths.is_empty())?
+            rows::choose(
+                hwnd,
+                &messages,
+                paths.is_empty(),
+                cascade.as_deref(),
+                learn.then_some((paths, options.blocked.as_slice())),
+                source,
+            )?
         } else {
             if !owner.begin()? {
                 return Ok(ShellMenuAction::Dismissed);
@@ -578,12 +609,18 @@ fn prepare_items(
     after_copy
 }
 
+// GetMenuState 把子菜单的条目数放在高字节. 例如 8 个条目会与 MF_SEPARATOR 重叠
+fn is_separator(flags: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::MF_POPUP;
+    flags & (MF_POPUP.0 | MF_SEPARATOR.0) == MF_SEPARATOR.0
+}
+
 fn trim_separators(menu: HMENU) {
     let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0);
     let mut previous = true;
     for position in (0..count as u32).rev() {
         let flags = unsafe { GetMenuState(menu, position, MF_BYPOSITION) };
-        let separator = flags != u32::MAX && flags & MF_SEPARATOR.0 != 0;
+        let separator = is_separator(flags);
         if separator && (previous || position == 0) {
             let _ = unsafe { RemoveMenu(menu, position, MF_BYPOSITION) };
         } else {
@@ -886,6 +923,25 @@ mod tests {
                 2
             ]
         );
+    }
+
+    #[test]
+    fn submenu_size_does_not_turn_a_cascade_into_a_separator() {
+        use windows::Win32::UI::WindowsAndMessaging::MF_POPUP;
+        let parent = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        // 添加成功后由父菜单连同子菜单一起释放
+        unsafe {
+            let child = CreatePopupMenu().unwrap();
+            AppendMenuW(parent.0, MF_POPUP, child.0 as usize, w!("Example")).unwrap();
+            for n in 1..=24 {
+                AppendMenuW(child, MF_STRING, n, w!("Action")).unwrap();
+                assert!(!is_separator(GetMenuState(parent.0, 0, MF_BYPOSITION)));
+                trim_separators(parent.0);
+                assert_eq!(GetSubMenu(parent.0, 0), child);
+            }
+        }
+        assert!(is_separator(MF_SEPARATOR.0));
+        assert!(!is_separator(u32::MAX));
     }
 
     #[test]

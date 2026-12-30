@@ -35,6 +35,7 @@ define_class!(
                         (0., view.bounds().size.height),
                         &items,
                         None,
+                        std::rc::Rc::new(|_|None),
                     )
                 };
                 match action {

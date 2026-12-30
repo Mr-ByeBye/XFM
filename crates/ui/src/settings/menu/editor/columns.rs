@@ -1,88 +1,33 @@
 use super::*;
 use gpui::{ScrollStrategy, uniform_list};
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{menu::ContextMenuExt, tooltip::Tooltip};
 use plan::Source;
 use std::rc::Rc;
 
 impl Settings {
-    pub(super) fn menu_columns(&self, plan: Plan, p: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn menu_columns(
+        &self,
+        plan: Plan,
+        ws: &Workspace,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let plan = Rc::new(plan);
-        #[cfg(windows)]
-        let inline = plan.ids.iter().any(|id| id == "win:inline");
-        let current = self.catalog.editor.origin;
-        let origins = plan.origins.clone();
-        let owner = cx.weak_entity();
-        let filter = Button::new("menu-origin")
-            .xsmall()
-            .ghost()
-            .label(current.title())
-            .dropdown_caret(true)
-            .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |mut menu, _, _| {
-                for &origin in &origins {
-                    let owner = owner.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(origin.title())
-                            .checked(origin == current)
-                            .on_click(move |_, _, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.catalog.editor.origin = origin;
-                                    this.catalog.search_changed();
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
-        let heading = || {
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::GAP)
-                .h(theme::MENU)
-                .px(theme::INSET)
-                .bg(p.header)
-                .border_b_1()
-                .border_color(p.border)
-                .text_size(theme::SMALL_TEXT)
-                .text_color(p.muted)
-        };
-        let sources = heading()
-            .child(tr("来源"))
-            .child(div().flex_1())
-            .child(filter);
-        let layout = heading()
-            .child(tr("主菜单布局"))
-            .child(div().flex_1())
-            .child(div().pr(theme::GAP).child(tr("已显示")));
-        let columns = div().flex().flex_col().gap(theme::GAP);
-        #[cfg(windows)]
-        let columns = columns.child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(theme::INSET)
-                .child(tr("其他 Windows 操作"))
-                .child(
-                    RadioGroup::horizontal("menu-other-windows")
-                        .children(
-                            [tr("放入子菜单"), tr("直接显示")]
-                                .map(|name| Radio::new(name).small().label(name)),
-                        )
-                        .selected_index(Some(usize::from(inline)))
-                        .on_click(cx.listener(|this, index, w, cx| {
-                            this.edit_order(Edit::Inline(*index == 1), w, cx);
-                        })),
-                ),
-        );
-        columns.child(
-            div()
-                .flex()
-                .gap(theme::GAP)
-                .child(self.menu_column(true, sources, plan.clone(), p, cx))
-                .child(self.menu_column(false, layout, plan, p, cx)),
-        )
+        let id = self
+            .catalog
+            .editor
+            .at
+            .and_then(|i| plan.ids.get(i))
+            .map_or("", String::as_str);
+        let sources = self.source_heading(plan.origins.clone(), p, cx);
+        let layout = self.target_heading(ws, id, p, cx);
+        div()
+            .flex()
+            .flex_grow()
+            .flex_shrink_0()
+            .min_h(theme::MENU * 8. + px(2.))
+            .child(self.menu_column(true, sources, plan.clone(), p, cx))
+            .child(self.menu_column(false, layout, plan, p, cx))
     }
 
     fn menu_column(
@@ -113,9 +58,7 @@ impl Settings {
                     return Vec::new();
                 };
                 let ws = owner.read(cx);
-                range
-                    .map(|i| rows.row(i, ws, &this.catalog.editor, cx))
-                    .collect()
+                range.map(|i| rows.row(i, ws, this, cx)).collect()
             }),
         )
         .size_full()
@@ -143,24 +86,30 @@ impl Settings {
             }))
         });
         div()
-            .when(source, |d| d.w(gpui::relative(0.44)))
+            .flex()
+            .flex_col()
+            .when(source, |d| {
+                d.w(gpui::relative(0.455))
+                    .border_r_1()
+                    .border_color(p.border)
+            })
             .when(!source, |d| d.flex_1())
             .min_w_0()
-            .border_1()
-            .border_color(p.border)
             .bg(p.canvas)
-            .rounded(theme::RADIUS)
             .overflow_hidden()
             .child(header)
             .child(
                 div()
                     .relative()
-                    .h(theme::MENU * 10.)
+                    .flex_1()
+                    .min_h(theme::MENU * 7.)
                     .overflow_hidden()
                     .when(count > 0, |d| {
-                        d.child(list).child(div().absolute().inset_0().child(
-                            Scrollbar::vertical(scroll).scrollbar_show(ScrollbarShow::Always),
-                        ))
+                        d.child(div().absolute().inset_0().child(list)).child(
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(scroll).scrollbar_show(ScrollbarShow::Always),
+                            ),
+                        )
                     })
                     .when(count == 0, |d| {
                         d.child(
@@ -187,9 +136,10 @@ impl Rows {
         &self,
         i: usize,
         ws: &Workspace,
-        editor: &Editor,
+        settings: &Settings,
         cx: &Context<Settings>,
     ) -> gpui::AnyElement {
+        let editor = &settings.catalog.editor;
         let p = self.p;
         let source = self.source;
         let plan = &self.plan;
@@ -217,14 +167,42 @@ impl Rows {
         let id = &plan.ids[index];
         let divider = id == "|";
         let program = cfg!(windows) && id.starts_with("source:");
-        let extension = layout::extension_name(id).is_some();
-        let submenu =
-            id.starts_with("branch:") || !source && matches!(id.as_str(), "more" | "mac-open-with");
+        let extension = layout::extension_name(id).is_some()
+            || cfg!(windows) && id.starts_with("leaf:")
+            || cfg!(target_os = "macos") && id.starts_with("svc:");
+        let app = programs::command(ws, id);
         let hidden = !divider && plan.hidden(id);
+        let hidden = app.map_or(hidden, |c| !c.enabled);
         let implicit = plan.implicit(index);
         let selected = editor.at == Some(index);
+        let marker = layout::marker(id).is_some();
+        let expandable =
+            !source && (marker || matches!(id.as_str(), "mac-open-with" | "win-open-with"));
+        let expanded = expandable && settings.catalog.opened.contains(id);
+        let choice = cfg!(target_os = "macos") && !source && implicit && id.starts_with("ext:");
+        #[cfg(target_os = "macos")]
+        let hidden = hidden
+            || choice
+                && groups::hidden(
+                    &ws.menu_hides,
+                    &settings.catalog.extension,
+                    &groups::choice_key(&layout::title(id)),
+                );
         let text = layout::title(id);
-        let group = ws.menu_groups.get(id);
+        let text = app.map_or(text, |c| c.label().to_owned());
+        #[cfg(windows)]
+        let group = tree::group(ws, id);
+        #[cfg(target_os = "macos")]
+        let group = if layout::movable(id) {
+            layout::secondary(id, &ws.menu_groups).then(|| tr("其他 macOS 操作"))
+        } else {
+            ws.menu_groups.get(id).map(String::as_str)
+        };
+        #[cfg(target_os = "macos")]
+        let group = app
+            .filter(|c| !c.pinned && !c.group.is_empty())
+            .map(|c| c.group_label())
+            .or(group);
         let mut title = group.map_or_else(|| text.clone(), |name| format!("{name} / {text}"));
         if hidden {
             title = format!("{} / {title}", tr("已隐藏"));
@@ -236,9 +214,17 @@ impl Rows {
             revision,
         };
         let target = id.clone();
+        let expand_id = id.clone();
         let locate = plan.visible.iter().position(|&j| j == index);
         let checkbox = || {
             let toggle = id.clone();
+            let text = layout::title(id);
+            #[cfg(target_os = "macos")]
+            let locked = choice
+                && settings.catalog.local_choices
+                && groups::hidden(&ws.menu_hides, "", &groups::choice_key(&text));
+            #[cfg(windows)]
+            let locked = false;
             Checkbox::new((
                 if source {
                     "menu-show-source"
@@ -248,10 +234,18 @@ impl Rows {
                 i,
             ))
             .checked(!hidden)
+            .disabled(locked)
             .on_click(cx.listener(move |this, checked, w, cx| {
                 cx.stop_propagation();
                 if this.catalog.editor.revision == revision {
-                    this.toggle_menu(&toggle, *checked, w, cx);
+                    if choice {
+                        if *checked {
+                            this.transfer(true, text.clone(), w, cx);
+                        }
+                        this.set_choice(groups::choice_key(&text), text.clone(), *checked, w, cx);
+                    } else {
+                        this.toggle_menu(&toggle, *checked, w, cx);
+                    }
                 }
             }))
         };
@@ -262,14 +256,18 @@ impl Rows {
         } else {
             p.text
         };
-        div()
+        let row = div()
             .id((if source { "menu-entry" } else { "menu-row" }, i))
             .w_full()
             .flex()
             .items_center()
             .gap(theme::GAP)
             .h(theme::MENU)
-            .pl(theme::GAP)
+            .pl(if !source && (choice || group.is_some() && !marker) {
+                px(26.)
+            } else {
+                theme::GAP
+            })
             .pr(px(16.))
             .cursor_pointer()
             .when(selected, |d| d.bg(p.selected))
@@ -292,6 +290,41 @@ impl Rows {
             })
             .when(!divider, |d| {
                 d.when(!ws.desktop.view.hide_menu_icons, |d| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(path) = tree::provider(ws, id) {
+                        return d.child(
+                            gpui::img(crate::icons::menu_image(
+                                settings.owner.clone(),
+                                path.to_owned(),
+                            ))
+                            .size(px(16.)),
+                        );
+                    }
+                    if marker {
+                        return d.child(
+                            icon("menu-submenu")
+                                .colored(ws.desktop.view.menu_uses_color())
+                                .size(px(15.))
+                                .text_color(p.accent),
+                        );
+                    }
+                    #[cfg(windows)]
+                    if let Some(image) =
+                        layout::source_handler(id).and_then(|s| programs::native::icon(ws, s))
+                    {
+                        return d.child(image);
+                    }
+                    #[cfg(windows)]
+                    if let Some(c) = app {
+                        if let Some(image) =
+                            ws.shell_icons.get(&crate::icons::program_key(&c.program))
+                        {
+                            return d.child(gpui::img(image).size(px(15.)));
+                        }
+                        return d.child(
+                            icon(if c.template { "archive" } else { "rename" }).size(px(15.)),
+                        );
+                    }
                     d.child(
                         icon(if program { "folder" } else { layout::glyph(id) })
                             .colored(ws.desktop.view.menu_uses_color())
@@ -314,18 +347,24 @@ impl Rows {
                         .when(program, |d| d.font_weight(FontWeight::SEMIBOLD))
                         .child(text),
                 )
-                .when(!source, |d| {
-                    d.when_some(group, |d, name| {
-                        d.child(
-                            div()
-                                .max_w(gpui::relative(0.30))
-                                .truncate()
-                                .text_color(p.accent)
-                                .text_size(theme::SMALL_TEXT)
-                                .child(name.clone()),
-                        )
-                    })
-                })
+                .when(
+                    !source
+                        && cfg!(target_os = "macos")
+                        && id != "mac-open-with"
+                        && group == Some(tr("其他 macOS 操作")),
+                    |d| {
+                        d.when_some(group, |d, name| {
+                            d.child(
+                                div()
+                                    .max_w(gpui::relative(0.30))
+                                    .truncate()
+                                    .text_color(p.accent)
+                                    .text_size(theme::SMALL_TEXT)
+                                    .child(name.to_owned()),
+                            )
+                        })
+                    },
+                )
                 .when(program, |d| {
                     d.child(
                         div()
@@ -334,8 +373,15 @@ impl Rows {
                             .child(tr("子菜单")),
                     )
                 })
-                .when(submenu, |d| {
-                    d.child(icon("chevron").size(px(13.)).text_color(p.muted))
+                .when(expanded && id == "mac-open-with", |d| {
+                    d.child(settings.scope_button(cx))
+                })
+                .when(expandable, |d| {
+                    d.child(
+                        icon(if expanded { "down" } else { "chevron" })
+                            .size(px(13.))
+                            .text_color(p.muted),
+                    )
                 })
                 .when(source && !implicit, |d| {
                     d.child(
@@ -344,9 +390,12 @@ impl Rows {
                             .text_color(if hidden { p.muted } else { p.accent }),
                     )
                 })
-                .when(source && implicit && !program, |d| d.child(checkbox()))
                 .when(
-                    (source && implicit) || (!source && (program || extension)),
+                    source && implicit && !program && !id.starts_with("ext:"),
+                    |d| d.child(checkbox()),
+                )
+                .when(
+                    (source && implicit) || (!source && !choice && (program || extension)),
                     |d| {
                         d.child(
                             Button::new((if source { "menu-add" } else { "menu-remove" }, i))
@@ -367,6 +416,30 @@ impl Rows {
                         )
                     },
                 )
+                .when(!source && !choice && ws.session_writer.is_some(), |d| {
+                    d.when_some(app, |d, cmd| {
+                        d.child(settings.remove_command_button(cmd.id, i, p, cx))
+                    })
+                    .when_some(layout::marker(id), |d, name| {
+                        let name = name.to_owned();
+                        d.child(
+                            Button::new(("remove-custom-menu", i))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .w_5()
+                                .text_color(p.error)
+                                .child(icon("trash").size(px(13.)))
+                                .tooltip(tr("删除子菜单, 保留所有命令"))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if this.catalog.editor.revision == revision {
+                                        this.change_group(&name, "", w, cx);
+                                    }
+                                })),
+                        )
+                    })
+                })
                 .when(!source && !program, |d| d.child(checkbox()))
             })
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
@@ -374,6 +447,26 @@ impl Rows {
                 if this.catalog.editor.revision != revision {
                     return;
                 }
+                if !source
+                    && ev.click_count() == 2
+                    && let Some(name) = layout::marker(&expand_id)
+                {
+                    this.begin_group_edit(name, w, cx);
+                    return;
+                }
+                #[cfg(windows)]
+                if expandable && expand_id == layout::OPEN_AS {
+                    this.edit_open_with_sample(cx);
+                    return;
+                }
+                if expandable {
+                    let id = expand_id.clone();
+                    if !this.catalog.opened.remove(&id) {
+                        this.catalog.opened.insert(id);
+                    }
+                    this.catalog.editor.revision = this.catalog.editor.revision.wrapping_add(1);
+                }
+                this.catalog.programs.remove = None;
                 this.catalog.editor.at = Some(index);
                 if source && implicit && ev.click_count() == 2 {
                     this.edit_order(Edit::Pin(index), w, cx);
@@ -409,10 +502,31 @@ impl Rows {
                     if now.ids.get(from.index) == Some(&from.id)
                         && now.ids.get(index) == Some(&target)
                     {
+                        if this.group_drop(&now, from, index, w, cx) {
+                            return;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if layout::movable(&from.id) && from.index != index {
+                            let nested = target == "more"
+                                || layout::secondary(&target, &owner.read(cx).menu_groups);
+                            this.edit_order(Edit::Move(from.index, index), w, cx);
+                            if !this.catalog.editor.limit {
+                                let slot = if nested { "@mac:more" } else { "@mac:main" };
+                                this.apply(Change::MenuGroup(from.id.clone(), slot.into()), w, cx);
+                            }
+                            return;
+                        }
                         this.edit_order(Edit::Move(from.index, index), w, cx);
                     }
                 }))
-            })
-            .into_any_element()
+            });
+        if let Some(name) = layout::marker(id) {
+            let view = cx.weak_entity();
+            let name = name.to_owned();
+            row.context_menu(move |menu, _, _| groups::actions(menu, view.clone(), &name))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 }

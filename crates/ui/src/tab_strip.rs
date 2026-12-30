@@ -475,11 +475,21 @@ pub(crate) fn render(
     );
     let outlines = workspace.desktop.view.tab_outlines;
     let active = workspace.active == id;
-    let indicator = if active {
-        p.accent
-    } else {
-        p.muted.opacity(0.72)
-    };
+    let joined = workspace.united_pane(id);
+    let indicator = joined.map_or_else(
+        || {
+            gpui::Background::from(if active {
+                p.accent
+            } else {
+                p.muted.opacity(0.72)
+            })
+        },
+        |colors| colors.indicator(vertical),
+    );
+    let selected_bg = joined.map_or_else(
+        || gpui::Background::from(p.selected_tab_background(vertical, active)),
+        |colors| colors.tab(),
+    );
     let overflow = targets.borrow().viewport.overflow;
     let follow = !vertical && workspace.desktop.view.tab_plus_at_end && !overflow.show;
     let mut keys = Vec::with_capacity(slots.len());
@@ -581,18 +591,22 @@ pub(crate) fn render(
         .border_t_1()
         .pb(px(1.))
         .border_color(if outlined {
-            p.border
+            joined
+                .filter(|_| selected)
+                .map_or(p.border, |colors| colors.stroke)
         } else {
             p.border.opacity(0.)
         })
         .when(left, |d| d.border_l_1())
         .when(right, |d| d.border_r_1())
         .when(
-            outlined && (first || outlines == TabOutlines::Selected),
+            outlined
+                && (first || outlines == TabOutlines::Selected || (selected && joined.is_some())),
             |d| d.rounded_tl(theme::RADIUS),
         )
         .when(
-            outlined && (last || outlines == TabOutlines::Selected),
+            outlined
+                && (last || outlines == TabOutlines::Selected || (selected && joined.is_some())),
             |d| d.rounded_tr(theme::RADIUS),
         )
         .when(vertical, |d| {
@@ -608,7 +622,7 @@ pub(crate) fn render(
             d.hover(|h| h.bg(p.hover))
         })
         .when(selected, |d| {
-            d.bg(p.selected_tab_background(vertical, active)).child(
+            d.bg(selected_bg).child(
                 div()
                     .absolute()
                     .top_0()
@@ -841,7 +855,7 @@ pub(crate) fn render(
                     .left_0()
                     .right_0()
                     .h(px(1.))
-                    .bg(p.border),
+                    .bg(joined.map_or(p.border, |colors| colors.stroke)),
             )
         })
         .child(row)

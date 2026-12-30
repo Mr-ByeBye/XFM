@@ -270,6 +270,8 @@ impl PopupMenuItem {
 }
 
 pub struct PopupMenu {
+    #[cfg(target_os = "macos")]
+    deferred_items: Option<Box<dyn FnOnce() -> Vec<PopupMenuItem>>>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) menu_items: Vec<PopupMenuItem>,
     /// The focus handle of Entity to handle actions.
@@ -300,6 +302,8 @@ impl PopupMenu {
             action_context: None,
             parent_menu: None,
             menu_items: Vec::new(),
+            #[cfg(target_os = "macos")]
+            deferred_items: None,
             selected_index: None,
             min_width: None,
             max_width: None,
@@ -644,6 +648,13 @@ impl PopupMenu {
         self
     }
 
+    /// 只在子菜单第一次显示时构造列表, 不在父菜单构造期间查询系统
+    #[cfg(target_os = "macos")]
+    pub fn deferred_items(mut self, load: impl FnOnce() -> Vec<PopupMenuItem> + 'static) -> Self {
+        self.deferred_items = Some(Box::new(load));
+        self
+    }
+
     /// Add menu item.
     pub fn item(mut self, item: impl Into<PopupMenuItem>) -> Self {
         let item: PopupMenuItem = item.into();
@@ -678,7 +689,7 @@ impl PopupMenu {
     pub(super) fn with_menu_items<I>(
         mut self,
         items: impl IntoIterator<Item = I>,
-        state:Option<super::app_menu_bar::MenuState>,
+        state: Option<super::app_menu_bar::MenuState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self
@@ -688,16 +699,23 @@ impl PopupMenu {
         for item in items {
             match item.into() {
                 OwnedMenuItem::Action { name, action, .. } => {
-                    let (enabled,checked)=state.as_ref().map_or((true,false),|f|f(action.as_ref(),cx));
-                    self = self.menu_with_check_and_disabled(name,checked,action.boxed_clone(),!enabled)
+                    let (enabled, checked) = state
+                        .as_ref()
+                        .map_or((true, false), |f| f(action.as_ref(), cx));
+                    self = self.menu_with_check_and_disabled(
+                        name,
+                        checked,
+                        action.boxed_clone(),
+                        !enabled,
+                    )
                 }
                 OwnedMenuItem::Separator => {
                     self = self.separator();
                 }
                 OwnedMenuItem::Submenu(submenu) => {
-                    let state=state.clone();
+                    let state = state.clone();
                     self = self.submenu(submenu.name, window, cx, move |menu, window, cx| {
-                        menu.with_menu_items(submenu.items.clone(),state.clone(), window, cx)
+                        menu.with_menu_items(submenu.items.clone(), state.clone(), window, cx)
                     })
                 }
                 OwnedMenuItem::SystemMenu(_) => {}
@@ -1000,6 +1018,17 @@ impl PopupMenu {
             Icon::empty()
         };
 
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(source) = icon.popup_source.clone() {
+                return Some(gpui::img(source).flex_none().size_4().into_any_element());
+            }
+            if let Some(path) = icon.popup_image_path() {
+                return Some(gpui::img(path).flex_none().size_3().into_any_element());
+            }
+            Some(icon.xsmall().into_any_element())
+        }
+        #[cfg(not(target_os = "macos"))]
         Some(icon.xsmall())
     }
 
@@ -1245,6 +1274,10 @@ struct RenderOptions {
 
 impl Render for PopupMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        if let Some(load) = self.deferred_items.take() {
+            self.menu_items.extend(load());
+        }
         self.update_submenu_menu_anchor(window);
 
         let view = cx.entity().clone();

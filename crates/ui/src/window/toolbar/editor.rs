@@ -228,7 +228,7 @@ impl Workspace {
                     return b.child(separator(p).bg(p.muted));
                 }
                 let (symbol, label) = match it.id {
-                    "appearance" => appearance_item(self.appearance),
+                    "appearance" => self.appearance_indicator(),
                     "copy-other" => (self.copy_other_direction().0, it.label),
                     "display" => (self.pane(self.active).tab().display.item().0, it.label),
                     "sidebar" if self.sidebar_right() => ("sidebar-right", it.label),

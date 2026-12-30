@@ -22,13 +22,19 @@ fn sort() -> [(&'static str, Background); 6] {
     ]
 }
 use super::{FileCommand, PaneId, PathCommand, Workspace};
+mod actions;
+pub(super) mod drawn;
 
 enum Command {
+    FileService(String, PathBuf),
     Inspect(crate::inspector::Tool),
     Open,
     Collect,
     Tags,
     Share,
+    Look,
+    Services,
+    Shortcuts,
     Pin,
     Color,
     Display(Display),
@@ -39,7 +45,18 @@ enum Command {
     File(FileCommand),
 }
 
+impl Command {
+    fn provider(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::FileService(_, path) | Self::System(SystemCommand::OpenWith(path)) => Some(path),
+            Self::System(SystemCommand::Program(c, _)) => Some(&c.program),
+            _ => None,
+        }
+    }
+}
 enum SystemCommand {
+    Program(Box<xfm_core::menu_apps::Command>, bool),
+    Alias,
     OpenWith(PathBuf),
     Reveal,
     Terminal,
@@ -146,6 +163,47 @@ impl Applications {
 }
 
 impl Menu {
+    fn merge_app_groups(
+        &mut self,
+        groups: &HashMap<String, usize>,
+        fixed: &HashMap<String, usize>,
+    ) {
+        for (name, slot) in fixed {
+            if !groups.contains_key(name) {
+                continue;
+            }
+            let Some(dynamic) = self
+                .items
+                .iter()
+                .position(|i| matches!(i,MacMenuItem::ApplicationSubmenu{title,..} if title==name))
+            else {
+                continue;
+            };
+            let MacMenuItem::Submenu { items, .. } = &self.items[*slot] else {
+                continue;
+            };
+            let children = items.clone();
+            let MacMenuItem::ApplicationSubmenu { load, .. } = &self.items[dynamic] else {
+                continue;
+            };
+            let load = load.clone();
+            let first = dynamic.min(*slot);
+            let apps_first = dynamic == first;
+            self.items[first] = MacMenuItem::ApplicationSubmenu {
+                title: name.clone(),
+                load: Rc::new(move || {
+                    let mut apps = load();
+                    if apps_first {
+                        apps.extend(children.iter().cloned());
+                        apps
+                    } else {
+                        children.iter().cloned().chain(apps).collect()
+                    }
+                }),
+            };
+            self.items[dynamic.max(*slot)] = MacMenuItem::Separator;
+        }
+    }
     fn lazy_submenu(&mut self, title: &str, group: bool) {
         let Some(apps) = self.lazy.clone() else {
             return;
@@ -166,6 +224,16 @@ impl Menu {
         groups: &mut std::collections::HashMap<String, usize>,
     ) {
         let command = Command::System(SystemCommand::OpenWith(path));
+        self.grouped(title, command, group, groups);
+    }
+
+    fn grouped(
+        &mut self,
+        title: &str,
+        command: Command,
+        group: Option<&str>,
+        groups: &mut HashMap<String, usize>,
+    ) {
         let Some(group) = group else {
             self.add(title, command, true);
             return;
@@ -187,7 +255,15 @@ impl Menu {
 
     fn add(&mut self, title: &str, command: Command, enabled: bool) {
         let id = self.commands.borrow().len();
-        let system = matches!(command, Command::System(_) | Command::Share);
+        let system = matches!(
+            command,
+            Command::System(_)
+                | Command::FileService(..)
+                | Command::Share
+                | Command::Look
+                | Command::Services
+                | Command::Shortcuts
+        );
         self.commands.borrow_mut().push(command);
         self.items.push(MacMenuItem::Command {
             system,
@@ -239,7 +315,8 @@ impl Workspace {
         let entry = entry.cloned();
         let selection = tab.selection.snapshot();
         let tree = tab.tree_active();
-        let inline = paths.len() == 1
+        let inline = local_target(self, pane, &paths)
+            && paths.len() == 1
             && entry.as_ref().is_some_and(|entry| entry.kind == Kind::File)
             && needs_inline(&self.menu_order, &self.menu_groups, |label| {
                 self.mac_menu_item_hidden(label)
@@ -267,8 +344,9 @@ impl Workspace {
                     || tab.selection.snapshot() != selection
                     || this.privacy.active()
                     || entry.as_ref().is_some_and(|e| {
-                        tab.visible()
-                            .is_none_or(|list| list.row_for(&e.path).is_none())
+                        tab.visible().is_none_or(|list| {
+                            !same_entry(e, list.row_for(&e.path).and_then(|i| list.entry(i)))
+                        })
                     })
                 {
                     return None;
@@ -297,6 +375,10 @@ impl Workspace {
                     (f64::from(f32::from(point.x)), f64::from(f32::from(point.y))),
                     &menu.items,
                     icons,
+                    {
+                        let actions = menu.commands.clone();
+                        Rc::new(move |id| Some(actions.borrow().get(id)?.provider()?.to_owned()))
+                    },
                 )
             };
             let _ = view.update_in(cx, |this, window, cx| {
@@ -316,10 +398,9 @@ impl Workspace {
                             && this.pane(pane).tab().selection.snapshot() == selection
                             && !this.privacy.active()
                             && entry.as_ref().is_none_or(|e| {
-                                this.pane(pane)
-                                    .tab()
-                                    .visible()
-                                    .is_some_and(|list| list.row_for(&e.path).is_some())
+                                this.pane(pane).tab().visible().is_some_and(|list| {
+                                    same_entry(e, list.row_for(&e.path).and_then(|i| list.entry(i)))
+                                })
                             }) =>
                     {
                         if let Some(command) = std::mem::take(&mut *menu.commands.borrow_mut())
@@ -382,11 +463,63 @@ impl Workspace {
             .iter()
             .map(|name| xfm_platform::menu_label_key(name))
             .collect::<std::collections::HashSet<_>>();
+        let ext = paths
+            .first()
+            .and_then(|p| p.extension()?.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut choices = HashSet::new();
+        for scope in ["*", ext.as_str()] {
+            if let Some(set) = self.menu_hides.get(scope) {
+                choices.extend(
+                    set.keys()
+                        .filter_map(|s| s.strip_prefix("choice:").map(str::to_owned)),
+                );
+            }
+        }
         let is_hidden = |title: &str| {
             !hidden.is_empty() && hidden.contains(&xfm_platform::menu_label_key(title))
         };
-        let order = layout::order(&self.menu_order);
-        if applications.is_none() && count == 1 && entry.is_some_and(|e| e.kind == Kind::File) {
+        let configured = self
+            .menu_programs
+            .as_ref()
+            .ok()
+            .and_then(|c| c.as_ref())
+            .map_or(&[][..], |c| c.commands.as_slice());
+        let order = layout::program_order(&self.menu_order, configured);
+        let local = local_target(self, pane, paths);
+        let program_targets =
+            if local && !configured.is_empty() && count <= xfm_core::menu_apps::MAX_FILES {
+                let tab = self.pane(pane).tab();
+                if blank {
+                    Some(vec![xfm_core::menu_apps::Target {
+                        path: tab.path(),
+                        folder: true,
+                    }])
+                } else {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            let list = tab.visible()?;
+                            let item = list.entry(list.row_for(path)?)?;
+                            (!item.symlink).then_some(xfm_core::menu_apps::Target {
+                                path,
+                                folder: matches!(item.kind, Kind::Directory | Kind::Application),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                }
+            } else {
+                None
+            };
+        let action =
+            |id: &str| actions::action(id, entry, count, self.macos_settings.show_terminal, local);
+        if local
+            && applications.is_none()
+            && count == 1
+            && entry.is_some_and(|e| e.kind == Kind::File)
+        {
+            let choices = choices.clone();
             let mut grouped = HashMap::<String, Vec<String>>::new();
             let mut pinned = Vec::new();
             for id in &order {
@@ -407,7 +540,11 @@ impl Workspace {
                 menu.lazy = Some(Rc::new(LazyApps {
                     catalog: OnceCell::new(),
                     fetch: Box::new(move || {
-                        Applications::new(platform.mac_open_with_apps(&path), &pinned)
+                        let mut apps =
+                            Applications::new(platform.mac_open_with_apps(&path), &pinned);
+                        apps.remaining
+                            .retain(|(label, _)| !choices.contains(&key(label)));
+                        apps
                     }),
                     groups: grouped,
                     hidden: hidden.clone(),
@@ -415,8 +552,27 @@ impl Workspace {
             }
         }
         let mut apps = Applications::new(applications.unwrap_or_default(), &order);
+        apps.remaining
+            .retain(|(label, _)| !choices.contains(&key(label)));
         let mut groups = std::collections::HashMap::new();
+        let mut app_groups = HashMap::new();
         for id in &order {
+            if pane == PaneId::Results
+                && matches!(
+                    id.as_str(),
+                    "paste"
+                        | "folder"
+                        | "create"
+                        | "sort"
+                        | "view"
+                        | "refresh"
+                        | "mac-hidden"
+                        | "mac-scroll"
+                        | "mac-sidebar"
+                )
+            {
+                continue;
+            }
             if id == "|" {
                 if !matches!(menu.items.last(), None | Some(MacMenuItem::Separator)) {
                     menu.items.push(MacMenuItem::Separator);
@@ -424,7 +580,62 @@ impl Workspace {
                 continue;
             }
             let mut title = layout::title(id);
+            if let Some(key) = layout::program_id(id) {
+                if let Some(c) = configured.iter().find(|c| c.id == key)
+                    && program_targets
+                        .as_ref()
+                        .is_some_and(|targets| c.matches(targets, blank))
+                {
+                    let group = (!c.pinned && !c.group.is_empty()).then(|| c.group_label());
+                    menu.grouped(
+                        c.label(),
+                        Command::System(SystemCommand::Program(Box::new(c.clone()), blank)),
+                        group,
+                        &mut app_groups,
+                    );
+                }
+                continue;
+            }
             if is_hidden(&title) {
+                continue;
+            }
+            if layout::service_title(id).is_some() {
+                if local
+                    && !blank
+                    && count <= xfm_core::menu_apps::MAX_FILES
+                    && let Some(provider) = self.mac_file_services.get(id)
+                {
+                    let group = self.menu_groups.get(id).and_then(|g| layout::group_name(g));
+                    menu.grouped(
+                        &title,
+                        Command::FileService(id.clone(), provider.clone()),
+                        group,
+                        &mut app_groups,
+                    );
+                }
+                continue;
+            }
+            if id == "more" {
+                menu.submenu(
+                    &title,
+                    true,
+                    order.iter().filter_map(|child| {
+                        if !layout::secondary(child, &self.menu_groups) {
+                            return None;
+                        }
+                        let command = action(child)?;
+                        let name = layout::title(child);
+                        (!is_hidden(&name)).then_some((name, command))
+                    }),
+                );
+                continue;
+            }
+            if layout::movable(id) {
+                if !layout::secondary(id, &self.menu_groups)
+                    && let Some(command) = action(id)
+                {
+                    menu.add(&title, command, true);
+                }
                 continue;
             }
             if let Some(name) = id.strip_prefix("ext:") {
@@ -440,7 +651,7 @@ impl Workspace {
                 }
                 // 只绑定本次选择返回的唯一应用, 配置不提供可执行路径
                 if let Some(path) = apps.pinned.remove(name) {
-                    menu.application(name, path, group, &mut groups);
+                    menu.application(name, path, group, &mut app_groups);
                 }
                 continue;
             }
@@ -491,7 +702,11 @@ impl Workspace {
                 "mac-sidebar" if blank => Command::Background(Background::Sidebar),
                 "tab" if directory && count <= 1 => Command::Path(PathCommand::OpenTab),
                 "other" if directory && count <= 1 => Command::Path(PathCommand::OpenOther),
-                "reveal" if count == 1 && self.pane(pane).tab().search.recursive() => {
+                "reveal"
+                    if count == 1
+                        && (pane == PaneId::Results
+                            || self.pane(pane).tab().search.recursive()) =>
+                {
                     Command::Path(PathCommand::Reveal)
                 }
                 "properties" => Command::Inspect(Tool::FileDetails),
@@ -499,8 +714,6 @@ impl Workspace {
                 "file-checksum" if entry.is_some_and(|e| e.kind == Kind::File) => {
                     Command::Inspect(Tool::FileChecksum)
                 }
-                "mac-share" if !blank => Command::Share,
-                "mac-finder" => Command::System(SystemCommand::Reveal),
                 "folder" if blank => Command::File(FileCommand::Create(true)),
                 "create" if blank => Command::File(FileCommand::Create(false)),
                 "cut" if !blank => Command::File(FileCommand::Cut),
@@ -512,12 +725,19 @@ impl Workspace {
                 "rename" if count == 1 => Command::File(FileCommand::Rename),
                 "batch" if !blank => Command::File(FileCommand::BatchRename),
                 "delete" if !blank => Command::File(FileCommand::Delete(None)),
-                "transfer" if !blank && self.dual => {
+                "transfer" if !blank && (self.dual || pane == PaneId::Results) => {
                     menu.submenu(
                         &title,
                         false,
                         [
-                            ("复制到另一面板", FileCommand::CopyOther),
+                            (
+                                if pane == PaneId::Results {
+                                    "复制到活动面板"
+                                } else {
+                                    "复制到另一面板"
+                                },
+                                FileCommand::CopyOther,
+                            ),
                             ("移动到另一面板", FileCommand::MoveOther),
                         ]
                         .into_iter()
@@ -553,16 +773,23 @@ impl Workspace {
                     }
                     Command::Path(PathCommand::AddFavorite { file: !directory })
                 }
-                "terminal" if self.macos_settings.show_terminal && count <= 1 => {
-                    Command::System(SystemCommand::Terminal)
-                }
                 "refresh" => Command::Path(PathCommand::Refresh),
                 _ => continue,
             };
             if let Command::File(cmd) = &command {
                 enabled = self.can_file_command(pane, *cmd, entry)
             }
-            menu.add(&title, command, enabled);
+            if let Some(name) = self.menu_groups.get(id).and_then(|g| layout::group_name(g)) {
+                if enabled {
+                    menu.grouped(&title, command, Some(name), &mut app_groups);
+                }
+            } else {
+                menu.add(&title, command, enabled);
+            }
+        }
+        // 一个自建组可以同时包含固定应用和文件服务, 延迟展开时才查询应用
+        if !groups.is_empty() && !app_groups.is_empty() {
+            menu.merge_app_groups(&groups, &app_groups);
         }
         // 兼容旧版按实际标题隐藏的菜单, 包括打开方式和排序下的子项
         menu.items.retain_mut(|item| match item {
@@ -662,6 +889,14 @@ impl Workspace {
             Command::Display(mode) => self.set_display(pane, mode, window, cx),
             Command::Background(action) => self.apply_background(pane, action, window, cx),
             Command::Share => self.share_files(&paths, window, cx),
+            Command::Look => {
+                if let Some(file) = entry {
+                    self.menu_quick_look(pane, &file, window, cx);
+                }
+            }
+            Command::Services => self.menu_services(&paths, window, cx),
+            Command::FileService(id, _) => self.pinned_service(pane, id, paths, window, cx),
+            Command::Shortcuts => self.menu_shortcuts(pane, paths, window, cx),
             Command::Collect => self.collect_paths(paths, window, cx),
             Command::Tags => self.edit_tags(std::sync::Arc::new(paths), window, cx),
             Command::Pin => self.toggle_pin(&paths, window, cx),
@@ -678,11 +913,21 @@ impl Workspace {
             Command::CopyText { names } => self.copy_menu_text(&paths, names, cx),
             Command::System(command) => {
                 let platform = self.browser.platform.clone();
-                let target_directory = entry
-                    .filter(|entry| entry.kind == Kind::Directory)
-                    .map_or(directory, |entry| entry.path);
+                let target_directory =
+                    actions::terminal_directory(entry.as_ref(), &directory).to_owned();
                 let task = cx.background_spawn(async move {
                     match command {
+                        SystemCommand::Alias => platform.mac_create_alias(&paths[0]).map(|_| ()),
+                        SystemCommand::Program(action, blank) => {
+                            let items = paths
+                                .iter()
+                                .map(|path| xfm_core::menu_apps::Target {
+                                    path,
+                                    folder: path.is_dir(),
+                                })
+                                .collect::<Vec<_>>();
+                            xfm_filesystem::menu_programs::mac::run(&action, &items, blank)
+                        }
                         SystemCommand::Reveal => platform.mac_reveal(&paths),
                         SystemCommand::OpenWith(app) => platform.mac_open_with(&paths[0], &app),
                         SystemCommand::Terminal => platform.mac_open_terminal(&target_directory),
@@ -705,6 +950,30 @@ impl Workspace {
             }
         }
     }
+}
+
+fn local_target(ws: &Workspace, pane: PaneId, paths: &[PathBuf]) -> bool {
+    let tab = ws.pane(pane).tab();
+    !ws.privacy.active()
+        && (pane == PaneId::Results && !paths.is_empty() || !tab.virtual_location())
+        && (if paths.is_empty() {
+            tab.path().is_absolute()
+        } else {
+            paths
+                .iter()
+                .all(|p| p.is_absolute() && !xfm_core::is_virtual_location(p))
+        })
+}
+
+fn same_entry(entry: &Entry, now: Option<&Entry>) -> bool {
+    now.is_some_and(|e| {
+        e.path == entry.path
+            && e.kind == entry.kind
+            && e.symlink == entry.symlink
+            && e.details.created == entry.details.created
+            && e.modified == entry.modified
+            && e.size == entry.size
+    })
 }
 
 pub(crate) fn appkit_view(window: &Window) -> Option<std::ptr::NonNull<std::ffi::c_void>> {

@@ -2,15 +2,40 @@ use super::*;
 use gpui::KeyDownEvent;
 use std::{cell::Cell, rc::Rc};
 use xfm_core::{DeleteMode, tr};
-use xfm_filesystem::DeletePlan;
+use xfm_filesystem::{DeletePlan, DeleteProtection};
 
 #[derive(Clone, Copy)]
 pub(super) struct Options {
     pub count: usize,
     pub cloud: bool,
     pub removable: bool,
+    pub reason: Option<&'static str>,
     pub enter: bool,
 }
+
+pub(super) fn reason_label(
+    mode: DeleteMode,
+    local: bool,
+    cloud: bool,
+    reason: Option<DeleteProtection>,
+) -> Option<&'static str> {
+    if cloud {
+        return Some(tr("云盘中的删除始终需要确认"));
+    }
+    if !local {
+        return Some(tr("此位置不支持免确认删除"));
+    }
+    Some(match reason? {
+        DeleteProtection::UnverifiedLocation => tr("此位置不支持免确认删除"),
+        DeleteProtection::UnreadableFolder => tr("无法判断文件夹是否为空, 需要确认"),
+        DeleteProtection::NonemptyFolder if mode == DeleteMode::Recycle => {
+            tr("已开启回收非空文件夹时确认")
+        }
+        DeleteProtection::NonemptyFolder => tr("永久或快速删除非空文件夹始终需要确认"),
+        DeleteProtection::BatchWithFolders => tr("多选包含文件夹, 需要确认"),
+    })
+}
+
 fn confirm_key(key: &str, enter: bool, held: bool, plain: bool) -> bool {
     !held && plain && key == if enter { "enter" } else { "space" }
 }
@@ -28,6 +53,7 @@ pub(super) fn open(
         count,
         cloud,
         removable,
+        reason,
         enter,
     } = options;
     let view = cx.weak_entity();
@@ -43,7 +69,10 @@ pub(super) fn open(
         ("delete", 520., 210.)
     };
     let offer = recycle && removable;
-    let height = height + if cloud { 30. } else { 0. } + if offer { 40. } else { 0. };
+    let height = height
+        + if cloud { 30. } else { 0. }
+        + if offer { 40. } else { 0. }
+        + if reason.is_some() { 30. } else { 0. };
     let position = dialog_drag::DialogDrag::named(key, !fast, cx);
     let message = match (recycle, cfg!(target_os = "macos")) {
         (true, true) => tr("将所选项目移到废纸篓, 无法移入时停止"),
@@ -115,7 +144,16 @@ pub(super) fn open(
                 div()
                     .when(!recycle, |d| d.text_color(p.error))
                     .child(message),
-            );
+            )
+            .when_some(reason, |d, reason| {
+                d.child(
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(p.muted)
+                        .whitespace_normal()
+                        .child(reason),
+                )
+            });
         #[cfg(windows)]
         let dialog = if offer {
             let (pending, owner) = alternate.clone();
@@ -150,6 +188,7 @@ pub(super) fn open(
                                                 summary.clone(),
                                                 Options {
                                                     removable: false,
+                                                    reason: None,
                                                     ..options
                                                 },
                                                 w,

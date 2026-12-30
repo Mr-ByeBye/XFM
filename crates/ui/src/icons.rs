@@ -87,6 +87,7 @@ color_assets!(
     "menu-mac",
     "menu-more",
     "menu-share",
+    "menu-submenu",
     "menu-warning",
     "menu-windows",
     "moon",
@@ -177,6 +178,7 @@ const ICONS: &[(&str, &str)] = &[
     ),
     ("menu-color", "M3 20l4-1L20 6l-3-3L4 16zM14 6l3 3M12 21h9"),
     ("menu-share", "M12 15V3m-4 4 4-4 4 4M7 10H4v11h16V10h-3"),
+    ("menu-submenu", "M3 5h17M3 12h9M3 19h9M17 9l4 4-4 4"),
     ("menu-more", "M3 12h2m6 0h2m6 0h2"),
     (
         "menu-complete",
@@ -563,9 +565,66 @@ pub struct ShellIcons {
     order: VecDeque<Rc<FileIconKind>>,
     bytes: usize,
     loading: bool,
+    #[cfg(target_os = "macos")]
+    menu_requests: std::cell::RefCell<Vec<FileIconKind>>,
 }
 
+#[cfg(windows)]
+pub(crate) fn program_key(path: &std::path::Path) -> FileIconKind {
+    FileIconKind::Program(path.to_owned())
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn menu_image(
+    owner: gpui::WeakEntity<Workspace>,
+    path: std::path::PathBuf,
+) -> gpui::ImageSource {
+    // 仅渲染到屏幕的菜单行请求图标. 同帧去重并复用文件列表的限量缓存和后台加载
+    let key = FileIconKind::Path(path);
+    gpui::ImageSource::from(move |w: &mut gpui::Window, cx: &mut gpui::App| {
+        let view = owner.upgrade()?;
+        let cache = &view.read(cx).shell_icons;
+        if let Some(v) = cache.entries.get(&key) {
+            return v.clone().map(Ok);
+        }
+        let mut pending = cache.menu_requests.borrow_mut();
+        if pending.len() >= 64 || pending.contains(&key) {
+            return None;
+        }
+        pending.push(key.clone());
+        if pending.len() != 1 {
+            return None;
+        }
+        drop(pending);
+        let weak = owner.clone();
+        w.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                let keys = ws.shell_icons.menu_requests.take();
+                ws.load_shell_icons(keys, window, cx);
+            });
+        });
+        None
+    })
+}
 impl ShellIcons {
+    #[cfg(windows)]
+    pub(crate) fn missing_programs(
+        &self,
+        keys: impl Iterator<Item = FileIconKind>,
+    ) -> Vec<FileIconKind> {
+        if self.loading {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        for key in keys {
+            if !self.entries.contains_key(&key) && !missing.contains(&key) {
+                missing.push(key);
+                if missing.len() == 8 {
+                    break;
+                }
+            }
+        }
+        missing
+    }
     // 4K 下同屏的小图标可能多于 512 个. 同时限制像素和键数, 避免后排挤出首排后每帧重取.
     const ITEMS: usize = 4096;
     const BYTES: usize = 32 * 1024 * 1024;
@@ -666,6 +725,8 @@ impl Workspace {
             let _ = weak.update_in(cx, |this, window, cx| {
                 let cache = &mut this.shell_icons;
                 cache.loading = false;
+                #[cfg(target_os = "macos")]
+                window.refresh();
                 for (key, image) in batch {
                     cache.push(key, image, |old| {
                         let _ = window.drop_image(old);

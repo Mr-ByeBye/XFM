@@ -3,7 +3,15 @@ use super::*;
 use xfm_platform::PinnedHandler;
 
 pub(super) const QUICK: u32 = 0x2_0000;
-pub(super) const END: u32 = QUICK * 4;
+const REGISTERED: u32 = 4;
+pub(super) const LEAF: u32 = QUICK * (REGISTERED + layout::LIMIT as u32);
+pub(super) const SOURCES: usize = 3;
+pub(super) const END: u32 = LEAF + QUICK * SOURCES as u32;
+
+pub(super) fn leaf(id: u32) -> bool {
+    (LEAF..END).contains(&id)
+}
+
 pub(super) fn is_quick(id: u32) -> bool {
     (QUICK..END).contains(&id)
 }
@@ -15,6 +23,9 @@ pub(super) fn source(base: u32) -> Option<PinnedHandler> {
         1 => Some(PinnedHandler::Bandizip),
         2 => Some(PinnedHandler::SevenZip),
         3 => Some(PinnedHandler::WinRar),
+        n if n >= REGISTERED && base < LEAF => {
+            Some(PinnedHandler::Registered((n - REGISTERED) as u16))
+        }
         _ => None,
     }
 }
@@ -23,7 +34,10 @@ pub(super) fn slot(source: PinnedHandler) -> Option<u32> {
         PinnedHandler::Bandizip => Some(QUICK),
         PinnedHandler::SevenZip => Some(2 * QUICK),
         PinnedHandler::WinRar => Some(3 * QUICK),
-        PinnedHandler::SendTo => None,
+        PinnedHandler::Registered(index) if usize::from(index) < layout::LIMIT => {
+            Some((REGISTERED + u32::from(index)) * QUICK)
+        }
+        PinnedHandler::Registered(_) | PinnedHandler::SendTo => None,
     }
 }
 
@@ -89,6 +103,20 @@ impl Session {
 mod tests {
     use super::*;
     use xfm_platform::PinnedHandler::*;
+    #[test]
+    fn named_cascades_have_distinct_bounded_sessions() {
+        for n in [0, 1, layout::LIMIT as u16 - 1] {
+            let route = slot(Registered(n)).unwrap();
+            assert!(route > slot(WinRar).unwrap() && route + QUICK <= END);
+            assert_eq!(source(route), Some(Registered(n)));
+            assert_eq!(base(route + 0x10003), route);
+        }
+        assert_eq!(source(END), None);
+        assert!(leaf(LEAF) && leaf(END - 1) && !leaf(END) && !leaf(LEAF - 1));
+        assert_eq!(source(LEAF), None);
+        assert_eq!(slot(Registered(u16::MAX)), None);
+    }
+
     #[test]
     fn unknown_pins_never_select_a_provider_by_partial_brand_name() {
         assert_eq!(PinnedHandler::for_label("发送到(&N)"), Some(SendTo));

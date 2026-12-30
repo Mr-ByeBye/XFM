@@ -344,7 +344,7 @@ impl Workspace {
         pane: PaneId,
         point: gpui::Point<gpui::Pixels>,
         target: MenuTarget<'_>,
-        interaction: xfm_platform::ShellInteraction,
+        (route, interaction): (Option<u32>, xfm_platform::ShellInteraction),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -439,12 +439,6 @@ impl Workspace {
         let platform = self.browser.platform.clone();
         let (tx, rx) = async_channel::bounded(1);
         let generation = self.menus.generation;
-        let route = interaction.bridge.as_ref().map(|bridge| {
-            bridge
-                .priority
-                .and_then(windows::handler_slot)
-                .unwrap_or_default()
-        });
         let flag = interaction.cancel.clone();
         // 监督线程只负责本次弹窗. 不能在 GPUI 窗口线程或占用共享文件执行器等待用户选菜单.
         if std::thread::Builder::new()

@@ -189,6 +189,53 @@ impl Workspace {
             .aim
             .approaching(n, pos, p.levels.get(n + 1).map(|child| child.bounds));
         let old = p.hover.replace((n, i));
+        // 从菜单左上角进入首行时还没有跨行样本. 在固定入口继续向下移动时,
+        // 只在越过行中心并接近下边缘后准备下一项, 水平进入子菜单不触发
+        if n == 0
+            && !aiming
+            && p.presented.is_some()
+            && p.pending.0.is_none()
+            && !p.sessions.contains_key(&0)
+            && (i == 0
+                && matches!(p.root.first().map(|r| r.action), Some(Action::Open))
+                && aim::entering(p.at, pos)
+                || old == Some((0, i))
+                    && p.root.get(i).and_then(native::slot).is_some()
+                    && current.scroll.bounds_for_item(i).is_some_and(|b| {
+                        p.aim
+                            .leaving_down(pos, b.bottom() + current.scroll.offset().y)
+                    }))
+            && let Some((target, next)) = p
+                .root
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, r)| !r.line())
+            && next.enabled
+            && let Some(route) = native::prefetch_target(next)
+            && (route == 0
+                || (!p.requested.contains(&route)
+                    && p.paths
+                        .first()
+                        .is_some_and(|path| native::archive_hint(path))))
+            && current
+                .scroll
+                .bounds_for_item(target)
+                .is_some_and(|bounds| {
+                    current
+                        .scroll
+                        .bounds()
+                        .contains(&(bounds.center() + current.scroll.offset()))
+                })
+        {
+            self.prepare_extensions(route, w, cx);
+        }
+        let Some(p) = self.menus.open.as_mut() else {
+            return;
+        };
+        let Some(current) = p.levels.get(n) else {
+            return;
+        };
         if current.selected == Some(i)
             && (p.levels.get(n + 1).is_some()
                 || !p
@@ -205,20 +252,25 @@ impl Workspace {
             if p.levels.len() > n + 1 {
                 self.request_branch(w, cx);
             } else if n == 0
+                && p.root
+                    .get(i)
+                    .is_some_and(|row| !matches!(row.action, Action::Program(_)))
                 && p.presented.is_some()
                 && p.pending.0.is_none()
-                && let Some(target) = p
-                    .root
-                    .iter()
-                    .position(|r| r.enabled && matches!(r.action, Action::Branch(0)))
-                && aim::nearing(old, i, target)
+                && let Some(target) = p.root.iter().enumerate().find_map(|(target, r)| {
+                    (r.enabled
+                        && native::prefetch_target(r).is_some()
+                        && aim::nearing(old, i, target))
+                    .then_some(target)
+                })
                 && let Some(bounds) = p.levels[0].scroll.bounds_for_item(target)
                 && p.levels[0]
                     .scroll
                     .bounds()
                     .contains(&(bounds.center() + p.levels[0].scroll.offset()))
             {
-                self.prepare_extensions(w, cx);
+                let route = native::slot(&p.root[target]).unwrap_or(0);
+                self.prepare_extensions(route, w, cx);
             }
             gpui::App::notify(cx, layer);
             return;
@@ -354,6 +406,23 @@ impl Workspace {
         }
         self.request_branch(w, cx);
         let p = self.menus.open.as_mut()?;
+        if !p.hide_icons
+            && (!p.shortcuts.is_empty()
+                || p.programs.is_some()
+                || p.levels.iter().any(|level| level.id == 0)
+                || p.root.iter().any(|r| native::slot(r).is_some()))
+        {
+            let paths = p
+                .levels
+                .iter()
+                .flat_map(|l| p.rows(l.id))
+                .filter_map(|r| p.program_icon(r));
+            let keys = self.shell_icons.missing_programs(paths);
+            if !keys.is_empty() {
+                self.load_shell_icons(keys, w, cx);
+            }
+        }
+        let p = self.menus.open.as_mut()?;
         p.present(w);
         p.resize(w);
         let palette = self.palette;
@@ -430,8 +499,7 @@ impl Workspace {
                                 r.action,
                                 Action::Branch(0) | Action::Native | Action::Retry
                             ) || (r.binding.is_some() && !r.enabled);
-                            let loading = selected
-                                && p.levels.get(n + 1).is_some_and(|next| p.waiting(next.id));
+                            let affected = affected || native::slot(r).is_some();
                             let id = l.id;
                             let icon = if r.icon == "menu-warning" {
                                 palette.folder
@@ -464,6 +532,12 @@ impl Workspace {
                                             .flex()
                                             .items_center()
                                             .when(!r.icon.is_empty(), |d| {
+                                                if let Some(image) = p
+                                                    .program_icon(r)
+                                                    .and_then(|key| self.shell_icons.get(&key))
+                                                {
+                                                    return d.child(gpui::img(image).size(px(16.)));
+                                                }
                                                 d.when(!r.enabled && color_icons, |d| {
                                                     d.opacity(0.45)
                                                 })
@@ -492,7 +566,7 @@ impl Workspace {
                                     d.child(hint(&k.to_string(), palette))
                                 })
                                 .when(!r.hint.is_empty(), |d| d.child(hint(&r.hint, palette)))
-                                .when(loading || (affected && issue.is_some()), |d| {
+                                .when(affected && issue.is_some(), |d| {
                                     let mark = div()
                                         .id(("menu-health", i))
                                         .flex_none()
@@ -501,36 +575,26 @@ impl Workspace {
                                         .items_center()
                                         .justify_center()
                                         .child(
-                                            icons::icon(if issue.is_some() {
-                                                "menu-warning"
-                                            } else {
-                                                "history"
-                                            })
-                                            .colored(color_icons)
-                                            .size(px(15.))
-                                            .text_color(if issue.is_some() {
-                                                palette.folder
-                                            } else {
-                                                palette.muted
-                                            }),
+                                            icons::icon("menu-warning")
+                                                .colored(color_icons)
+                                                .size(px(15.))
+                                                .text_color(palette.folder),
                                         );
-                                    d.child(mark.when(issue.is_some(), |b| {
-                                        b.cursor_pointer().on_click(cx.listener(
-                                            move |ws, _, w, cx| {
-                                                cx.stop_propagation();
-                                                if ws.menus.generation == gen_id
-                                                    && ws
-                                                        .menus
-                                                        .open
-                                                        .as_ref()
-                                                        .is_some_and(|p| p.issue.is_some())
-                                                {
-                                                    ws.dismiss_menu(w, cx);
-                                                    ws.open_menu_health(w, cx);
-                                                }
-                                            },
-                                        ))
-                                    }))
+                                    d.child(mark.cursor_pointer().on_click(cx.listener(
+                                        move |ws, _, w, cx| {
+                                            cx.stop_propagation();
+                                            if ws.menus.generation == gen_id
+                                                && ws
+                                                    .menus
+                                                    .open
+                                                    .as_ref()
+                                                    .is_some_and(|p| p.issue.is_some())
+                                            {
+                                                ws.dismiss_menu(w, cx);
+                                                ws.open_menu_health(w, cx);
+                                            }
+                                        },
+                                    )))
                                 })
                                 .when(affected, |d| {
                                     d.when_some(issue.clone(), |d, reason| {
@@ -564,7 +628,9 @@ impl Workspace {
                                 ))
                                 .when(
                                     !p.drive
-                                        && (id == 0 || id == ROOT || is_group(id))
+                                        && (matches!(id, ROOT | OTHER_EXTENSIONS)
+                                            || is_group(id)
+                                            || id < priority::END)
                                         && (r.binding.is_some()
                                             || matches!(
                                                 r.action,

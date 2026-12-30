@@ -127,6 +127,31 @@ pub(super) fn decode(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
     if let Some(image) = turbo::decode(data, edge) {
         return Some(image);
     }
+    let codec = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(CLSID_WICPngDecoder2)
+    } else if data.starts_with(b"BM") {
+        Some(CLSID_WICBmpDecoder)
+    } else {
+        None
+    };
+    if let Some(codec) = codec
+        && let Some(bitmap) = render(edge, |factory| {
+            // 仅允许系统内置的只读解码器借用输入. 解码, 缩放和释放均在本线程同步完成,
+            // 流和帧不逃逸 render, 原切片至少持有到所有 COM 对象释放
+            unsafe {
+                let decoder: IWICBitmapDecoder =
+                    CoCreateInstance(&codec, None, CLSCTX_INPROC_SERVER).ok()?;
+                let stream = factory.CreateStream().ok()?;
+                stream.InitializeFromMemory(data).ok()?;
+                decoder
+                    .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+                    .ok()?;
+                Some(decoder)
+            }
+        })
+    {
+        return Some(bitmap);
+    }
     render(edge, |factory| {
         // 输入复制到内存流, 由 WIC 解码器持有该流
         unsafe {

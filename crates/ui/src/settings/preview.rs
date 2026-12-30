@@ -86,7 +86,7 @@ impl Settings {
                     .child(divider(p))
                     .child(setting_row(
                         tr("自动调整预览窗口大小"),
-                        tr("按内容调整独立窗口, 文件夹单独记忆大小和位置"),
+                        tr("首次按内容调整, 以后优先恢复上次的位置和大小"),
                         p,
                         Switch::new("preview-auto-size")
                             .small()

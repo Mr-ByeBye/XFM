@@ -31,11 +31,13 @@ mod console;
 mod context_menu;
 mod drag;
 mod file_ops;
+mod file_services;
 mod finder;
 mod icons;
 mod image_io;
 mod incoming;
 mod integration;
+mod menu_actions;
 mod preview;
 #[path = "mounts.rs"]
 mod search;
@@ -239,8 +241,9 @@ impl Platform for Mac {
         point: (f64, f64),
         items: &[xfm_platform::MacMenuItem],
         color_icons: Option<bool>,
+        provider: xfm_platform::MacMenuProvider,
     ) -> io::Result<Option<usize>> {
-        unsafe { context_menu::show(view, point, items, color_icons) }
+        unsafe { context_menu::show(view, point, items, color_icons, provider) }
     }
 
     unsafe fn mac_window_directory(
@@ -314,6 +317,35 @@ impl Platform for Mac {
             let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
             Some(url_path(&app).file_stem()?.to_string_lossy().into_owned())
         })
+    }
+
+    fn mac_file_services(&self) -> Vec<(String, PathBuf)> {
+        file_services::discover()
+    }
+
+    fn mac_perform_service(&self, id: &str, paths: &[PathBuf]) -> io::Result<()> {
+        file_services::perform(id, paths)
+    }
+
+    fn mac_create_alias(&self, path: &Path) -> io::Result<PathBuf> {
+        menu_actions::alias(path)
+    }
+
+    unsafe fn mac_services(
+        &self,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+        paths: &[PathBuf],
+    ) -> io::Result<()> {
+        // 入口保证 NSView 在本次同步菜单调用期间有效
+        unsafe { menu_actions::services(view, paths) }
+    }
+
+    fn mac_shortcuts(&self) -> io::Result<Vec<(String, String)>> {
+        menu_actions::shortcuts()
+    }
+
+    fn mac_run_shortcut(&self, id: &str, paths: &[PathBuf]) -> io::Result<()> {
+        menu_actions::run_shortcut(id, paths)
     }
 
     fn mac_open_with_apps(&self, path: &Path) -> Vec<(String, PathBuf)> {

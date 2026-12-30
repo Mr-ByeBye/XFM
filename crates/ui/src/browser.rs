@@ -1111,7 +1111,26 @@ impl Workspace {
             .visible()
             .filter(|_| self.track_file_use())
             .map(|l| l.directory.entries.clone());
+        #[cfg(windows)]
+        let preferred = self.preferred_program(pane, &path);
         let open = cx.background_spawn(async move {
+            #[cfg(windows)]
+            let result = if let Some((cmd, input)) = preferred {
+                cmd.expand(
+                    &[xfm_core::menu_apps::Target {
+                        path: &path,
+                        folder: false,
+                    }],
+                    false,
+                )
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                .and_then(|args| {
+                    platform.launch_menu_program(&cmd.program, &cmd.digest, &args, &[input])
+                })
+            } else {
+                platform.open(&path)
+            };
+            #[cfg(not(windows))]
             let result = platform.open(&path);
             let size = entries
                 .and_then(|entries| entries.iter().find(|e| e.path == path).and_then(|e| e.size));

@@ -4,6 +4,7 @@ mod bucket_key;
 mod cloud;
 mod computer;
 mod git;
+mod menu_apps;
 mod network;
 mod picker;
 use std::{
@@ -151,6 +152,33 @@ fn drive_kind(root: &Path) -> xfm_platform::DriveKind {
 }
 
 impl Platform for Windows {
+    fn recommended_menu_programs(
+        &self,
+        extension: &str,
+    ) -> io::Result<Vec<xfm_platform::MenuRecommendation>> {
+        menu_apps::recommended(extension)
+    }
+
+    fn registered_menu_extensions(&self) -> Vec<xfm_platform::PinnedHandler> {
+        shell_menu::pinned::registered()
+    }
+
+    fn installed_menu_programs(&self, open_with: bool) -> Vec<PathBuf> {
+        menu_apps::installed(open_with)
+    }
+    fn bind_menu_program(&self, path: &Path) -> io::Result<(PathBuf, String)> {
+        menu_apps::bind(path)
+    }
+    fn launch_menu_program(
+        &self,
+        program: &Path,
+        digest: &str,
+        args: &[OsString],
+        items: &[xfm_platform::MenuInput],
+    ) -> io::Result<()> {
+        menu_apps::launch(program, digest, args, items)
+    }
+
     fn bucket_key(&self, id: &str) -> io::Result<Vec<u8>> {
         bucket_key::read(id)
     }
@@ -723,6 +751,10 @@ impl Platform for Windows {
         shell_menu::host::reset_idle()
     }
 
+    fn menu_window_active(&self, active: bool) {
+        shell_menu::host::window_active(active)
+    }
+
     fn diagnose_menu(
         &self,
         blocked: Vec<String>,
@@ -786,7 +818,16 @@ impl Platform for Windows {
     }
 
     fn file_icon(&self, kind: &xfm_platform::FileIconKind) -> Option<xfm_platform::FileIcon> {
-        shell_worker::icon(kind)
+        if matches!(
+            kind,
+            xfm_platform::FileIconKind::Program(_)
+                | xfm_platform::FileIconKind::MenuExtension(_)
+                | xfm_platform::FileIconKind::MenuBranch(_)
+        ) {
+            icons::file_icon(kind)
+        } else {
+            shell_worker::icon(kind)
+        }
     }
 
     fn file_ops(&self) -> Option<&dyn xfm_platform::FileOps> {

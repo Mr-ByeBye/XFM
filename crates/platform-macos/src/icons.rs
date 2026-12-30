@@ -81,7 +81,13 @@ fn quick_look(path: &Path, pixels: usize) -> Option<FileIcon> {
     }
 }
 
-fn bitmap_icon(icon: &NSImage, size: usize) -> Option<FileIcon> {
+pub(super) fn menu_bitmap(path: &Path) -> Option<Vec<u8>> {
+    autoreleasepool(|_| {
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path.to_str()?));
+        Some(bitmap_rep(&icon, 32)?.TIFFRepresentation()?.to_vec())
+    })
+}
+fn bitmap_rep(icon: &NSImage, size: usize) -> Option<Retained<NSBitmapImageRep>> {
     let row = size * 4;
     let source = icon.size();
     if source.width <= 0. || source.height <= 0. {
@@ -111,7 +117,14 @@ fn bitmap_icon(icon: &NSImage, size: usize) -> Option<FileIcon> {
         NSSize::new(width, height),
     ));
     NSGraphicsContext::setCurrentContext(previous.as_deref());
-    let mut bgra = unsafe { std::slice::from_raw_parts(pixels, row * size) }.to_vec();
+    Some(bitmap)
+}
+
+fn bitmap_icon(icon: &NSImage, size: usize) -> Option<FileIcon> {
+    let bitmap = bitmap_rep(icon, size)?;
+    // bitmap_rep 已验证指针和每行字节数, 复制完成前持有位图
+    let mut bgra =
+        unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), size * size * 4) }.to_vec();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         let alpha = u16::from(pixel[3]);

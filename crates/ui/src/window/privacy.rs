@@ -176,6 +176,11 @@ impl Workspace {
             return;
         }
         self.privacy.notice = None;
+        #[cfg(windows)]
+        {
+            self.release_menu_host();
+            self.cancel_sidebar_empty(w, cx);
+        }
         self.close_tools(cx);
         self.close_settings(cx);
         if !self.mask_zip(true, cx) {
@@ -247,7 +252,12 @@ impl Workspace {
     fn finish_password(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.privacy.form = None;
         #[cfg(windows)]
-        self.privacy.external_blocked.set(false);
+        {
+            self.privacy.external_blocked.set(false);
+            self.browser
+                .platform
+                .menu_window_active(w.is_window_active());
+        }
         self.mask_zip(false, cx);
         if let Some((initial, restore)) = self.privacy.start.take() {
             #[cfg(not(windows))]

@@ -21,7 +21,7 @@ use windows::{
     core::w,
 };
 mod supervisor;
-pub(crate) use supervisor::{incidents, request, reset_idle};
+pub(crate) use supervisor::{incidents, request, reset_idle, window_active};
 
 const FLAG: &str = "--xfm-private-menu-host";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
@@ -38,7 +38,11 @@ struct Request {
     options: ShellMenuOptions,
     extended: bool,
     custom: bool,
+    #[serde(default)]
+    origin: Option<u64>,
     priority: Option<xfm_platform::PinnedHandler>,
+    #[serde(default)]
+    cascade: Option<String>,
     labels: Vec<String>,
     #[serde(default)]
     trace: bool,
@@ -60,6 +64,7 @@ enum Event {
 pub(super) enum Stage {
     Start,
     Binding,
+    Fallback,
     Query,
     Reading,
     Commands,
@@ -361,6 +366,16 @@ fn run(request: Request) -> io::Result<bool> {
     stage(request.trace, Stage::Binding)?;
     filter::install(&request.options.blocked)?;
     let owner = Owner::new(&request)?;
+    if let Some(label) = &request.cascade
+        && (request.priority.is_none()
+            || request.extended
+            || paths.is_empty()
+            || paths.len() > 64
+            || !same_parent(&paths)
+            || !xfm_platform::registered_menu_name(label))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let action = show(
         &owner,
         &directory,
@@ -370,8 +385,10 @@ fn run(request: Request) -> io::Result<bool> {
         Query {
             trace: request.trace,
             custom: request.custom,
+            origin: request.origin,
             extended: request.extended,
             priority: request.priority,
+            cascade: request.cascade,
         },
     );
     // 菜单对象先释放, 避免等待扩展自己持有的引用. 即使命令报错也不截断已启动的工作

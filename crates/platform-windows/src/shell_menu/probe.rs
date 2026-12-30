@@ -99,7 +99,7 @@ fn candidates() -> io::Result<Vec<(String, String)>> {
             let title = match id {
                 0x5b69a6b4_393b_459c_8ebb_214237a9e7ac => "Bandizip".into(),
                 0x23170f69_40c1_278a_1000_000100020000 => "7-Zip".into(),
-                0xb41db860_8ee4_11d2_9906_e49fadc173ca => "WinRAR".into(),
+                0xb41db860_64e4_11d2_9906_e49fadc173ca => "WinRAR".into(),
                 _ => title,
             };
             items

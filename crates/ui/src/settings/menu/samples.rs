@@ -12,7 +12,7 @@ impl Settings {
         };
         let main = owner.read(cx);
         let tab = main.pane(main.active).tab();
-        let scope = self.catalog.editor.scope;
+        let scope = self.catalog.scope();
         let selected = tab.selection.paths().next();
         let directory = if tab.virtual_location() {
             main.home()
@@ -148,7 +148,8 @@ impl Settings {
                     let mut keys = layout::reserved_keys(drive, sample_kind == Scope::Blank);
                     for xfm_platform::ShellLabel { name, submenu } in names {
                         let canonical = key(&name);
-                        if canonical.is_empty()
+                        if layout::open_with_label(&name)
+                            || canonical.is_empty()
                             || name.starts_with("XFM - ")
                             || !keys.insert(canonical.clone())
                         {

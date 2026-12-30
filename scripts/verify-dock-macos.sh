@@ -20,6 +20,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$app/Contents/MacOS" "$root/source" "$root/config"
 cp "$1" "$app/Contents/MacOS/XFM"
+types="$(dirname "$0")/../packaging/macos/document-types.xml"
+test -s "$types"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -27,12 +29,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>CFBundleExecutable</key><string>XFM</string>
 <key>CFBundleName</key><string>XFM Dock Probe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleDocumentTypes</key><array><dict>
-<key>CFBundleTypeName</key><string>Folder</string>
-<key>CFBundleTypeRole</key><string>Viewer</string>
-<key>LSHandlerRank</key><string>Alternate</string>
-<key>LSItemContentTypes</key><array><string>public.folder</string></array>
-</dict></array>
+$(cat "$types")
 </dict></plist>
 EOF
 codesign --force --sign - --timestamp=none "$app"

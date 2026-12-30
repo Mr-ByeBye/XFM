@@ -121,6 +121,13 @@ pub enum PreviewImage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileIconKind {
+    #[cfg(windows)]
+    Program(PathBuf),
+    #[cfg(windows)]
+    MenuExtension(PinnedHandler),
+    /// 原生级联按显示名缓存图标. Registered 的序号只在一次弹窗内有效
+    #[cfg(windows)]
+    MenuBranch(String),
     Preview {
         path: PathBuf,
         modified: Option<std::time::SystemTime>,
@@ -270,6 +277,9 @@ pub trait MacStatusItem {
 }
 
 #[cfg(target_os = "macos")]
+pub type MacMenuProvider = std::rc::Rc<dyn Fn(usize) -> Option<PathBuf>>;
+
+#[cfg(target_os = "macos")]
 pub type MacSubmenuLoader = std::rc::Rc<dyn Fn() -> Vec<(usize, String)>>;
 
 #[cfg(target_os = "macos")]
@@ -359,6 +369,9 @@ pub struct ShellLabel {
 #[cfg(windows)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ShellRow {
+    /// 仅来自隔离宿主核对过的扩展. 没有来源的行仍由完整菜单处理
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<u64>,
     pub id: u32,
     pub label: String,
     pub verb: String,
@@ -368,12 +381,28 @@ pub struct ShellRow {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PinnedHandler {
+    // 仅为本次弹窗区分不同的固定子菜单, 不是注册表值或命令编号
+    Registered(u16),
     Bandizip,
     SevenZip,
     WinRar,
     SendTo,
+}
+
+// 只允许单个可显示的注册项名称. 不接受路径, CLSID, 控制字符或省略号命令
+#[cfg(windows)]
+pub fn registered_menu_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " .-_+()".contains(c))
+        && !name.ends_with('.')
+        && !(name.len() == 36 && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
 #[cfg(windows)]
@@ -409,6 +438,10 @@ pub const SHELL_READING: u32 = u32::MAX - 1;
 
 #[cfg(windows)]
 pub struct ShellBridge {
+    /// 0 表示在完整菜单里核对已加载的提供者, 非零是需在本次选区重验的本机提示
+    pub origin: Option<u64>,
+    /// 请求已固定程序的原生级联, 不能用经典扩展的平铺命令代替
+    pub cascade: Option<String>,
     pub priority: Option<PinnedHandler>,
     pub rows: Box<dyn Fn(u32, Vec<ShellRow>) -> bool + Send>,
     pub choice: std::sync::mpsc::Receiver<u32>,
@@ -745,7 +778,51 @@ pub enum CloudStatus {
     Partial,
 }
 
+#[cfg(windows)]
+pub struct MenuInput {
+    pub path: PathBuf,
+    pub directory: bool,
+    pub modified: Option<std::time::SystemTime>,
+    pub created: Option<std::time::SystemTime>,
+    pub size: Option<u64>,
+}
+
+#[cfg(windows)]
+pub struct MenuRecommendation {
+    pub recommended: bool,
+    pub name: String,
+    // Shell 可能只给出关联名称, 无法安全绑定为独立程序
+    pub path: Option<PathBuf>,
+}
+
 pub trait Platform: Send + Sync {
+    #[cfg(windows)]
+    fn recommended_menu_programs(&self, _extension: &str) -> io::Result<Vec<MenuRecommendation>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(windows)]
+    fn registered_menu_extensions(&self) -> Vec<PinnedHandler> {
+        Vec::new()
+    }
+    #[cfg(windows)]
+    fn installed_menu_programs(&self, _open_with: bool) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    #[cfg(windows)]
+    fn bind_menu_program(&self, _path: &Path) -> io::Result<(PathBuf, String)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(windows)]
+    fn launch_menu_program(
+        &self,
+        _program: &Path,
+        _digest: &str,
+        _args: &[std::ffi::OsString],
+        _items: &[MenuInput],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(windows)]
     fn computer_action(
         &self,
@@ -1084,6 +1161,7 @@ pub trait Platform: Send + Sync {
         _point: (f64, f64),
         _items: &[MacMenuItem],
         _color_icons: Option<bool>,
+        _provider: MacMenuProvider,
     ) -> io::Result<Option<usize>> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -1114,6 +1192,42 @@ pub trait Platform: Send + Sync {
     #[cfg(target_os = "macos")]
     fn mac_paste_files(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_file_services(&self) -> Vec<(String, PathBuf)> {
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_perform_service(&self, _id: &str, _paths: &[PathBuf]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_create_alias(&self, _path: &Path) -> io::Result<PathBuf> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    /// # Safety
+    /// 主线程同步借用当前窗口的 NSView, 仅向用户选定的服务提供本次选区
+    unsafe fn mac_services(
+        &self,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+        _paths: &[PathBuf],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_shortcuts(&self) -> io::Result<Vec<(String, String)>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_run_shortcut(&self, _id: &str, _paths: &[PathBuf]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(target_os = "macos")]
@@ -1276,6 +1390,10 @@ pub trait Platform: Send + Sync {
 
     #[cfg(windows)]
     fn reset_menu_host(&self) {}
+
+    /// 文件管理主窗口的前台状态, 不跟随设置或预览等工具窗口
+    #[cfg(windows)]
+    fn menu_window_active(&self, _active: bool) {}
 
     #[cfg(windows)]
     fn menu_incidents(&self) -> (u32, u32) {

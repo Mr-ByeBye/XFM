@@ -61,7 +61,7 @@ fn buffer(bytes: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_scaled(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
+pub(super) fn decode(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
     if !data.starts_with(&[0xff, 0xd8, 0xff])
         || data.len() as u64 > MAX_INPUT
         || !(1..=4096).contains(&edge)
@@ -110,58 +110,68 @@ fn decode_scaled(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
     if sw * sh > 16_777_216 {
         return None;
     }
-    let mut bgra = buffer(sw as usize * sh as usize * 4)?;
-    // TurboJPEG 对每一边向上取整. 每行 sw * 4 字节, 输出与输入不重叠, 两者均存活到同步调用结束
+    // TurboJPEG 对每一边向上取整, 缩放因子在分配对应输出前固定
     let scale = Scale {
         numerator: 1,
         denominator: d as c_int,
     };
-    unsafe {
-        if tj3SetScalingFactor(h, scale) != 0
-            || tj3Decompress8(
+    if unsafe { tj3SetScalingFactor(h, scale) } != 0 {
+        return None;
+    }
+    let source = (w, height);
+    let target = |n: u32| (n * edge / major).max(1);
+    let (width, height) = (target(source.0), target(source.1));
+    if (width, height) == (sw, sh) {
+        let mut bgra = buffer(sw as usize * sh as usize * 4)?;
+        // 无需二次缩放时直接写入最终帧. 缓冲区恰好容纳 sh 行 BGRA
+        if unsafe {
+            tj3Decompress8(
                 h,
                 data.as_ptr(),
                 data.len(),
                 bgra.as_mut_ptr(),
                 (sw * 4) as c_int,
                 BGRA,
-            ) != 0
+            )
+        } != 0
         {
             return None;
         }
+        return Some(PreviewBitmap {
+            source,
+            width,
+            height,
+            bgra,
+        });
     }
-    Some(PreviewBitmap {
-        source: (w, height),
-        width: sw,
-        height: sh,
-        bgra,
-    })
-}
-
-fn finish(img: PreviewBitmap, edge: u32) -> Option<PreviewBitmap> {
-    let source = img.source;
-    let major = source.0.max(source.1);
-    let target = |n: u32| (n * edge / major).max(1);
-    let (width, height) = (target(source.0), target(source.1));
-    if (width, height) == (img.width, img.height) {
-        return Some(img);
-    }
-    // 沿用原预览的 Fant 插值. WIC 从有效 BGRA 切片建立自有位图, 所有 COM 对象在当前线程释放
+    // 直接写入 WIC 持有的中间图, 避免 CreateBitmapFromMemory 再复制整张 BGRA
+    // 位图锁和解码器仅在此后台线程使用. 先释放写锁, 再交给原 Fant 缩放器
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
         let _apt = Apartment;
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let bmp = factory
-            .CreateBitmapFromMemory(
-                img.width,
-                img.height,
-                &GUID_WICPixelFormat32bppBGRA,
-                img.width * 4,
-                &img.bgra,
-            )
+            .CreateBitmap(sw, sh, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)
             .ok()?;
-        drop(img);
+        let lock = bmp
+            .Lock(std::ptr::null(), WICBitmapLockWrite.0 as u32)
+            .ok()?;
+        let stride = lock.GetStride().ok()?;
+        let mut pixels = std::ptr::null_mut();
+        let mut len = 0;
+        lock.GetDataPointer(&mut len, &mut pixels).ok()?;
+        // 仅接受预期的紧密 BGRA 排列. sw * sh 已限制为 16777216 像素,
+        // 写入期间独占此区域, 指针在 lock 释放后不再使用
+        if pixels.is_null()
+            || stride != sw * 4
+            || len < stride * sh
+            || tj3Decompress8(h, data.as_ptr(), data.len(), pixels, stride as c_int, BGRA) != 0
+        {
+            return None;
+        }
+        drop(lock);
+        drop(decoder);
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler
             .Initialize(&bmp, width, height, WICBitmapInterpolationModeFant)
@@ -177,10 +187,6 @@ fn finish(img: PreviewBitmap, edge: u32) -> Option<PreviewBitmap> {
             bgra,
         })
     }
-}
-
-pub(super) fn decode(data: &[u8], edge: u32) -> Option<PreviewBitmap> {
-    finish(decode_scaled(data, edge)?, edge)
 }
 
 pub(super) fn file(mut file: &std::fs::File, len: u64, edge: u32) -> Option<PreviewBitmap> {

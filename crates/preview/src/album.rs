@@ -142,7 +142,7 @@ pub fn photo_header(
     )
 }
 
-fn read_to(
+pub(crate) fn read_to(
     file: &mut impl Read,
     data: &mut Vec<u8>,
     len: usize,

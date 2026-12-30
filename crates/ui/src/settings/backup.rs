@@ -33,7 +33,7 @@ fn time_text(plan: &BackupSettings, daily: bool) -> String {
     }
 }
 
-fn parse_time(text: &str, daily: bool) -> Option<u16> {
+pub(super) fn parse_time(text: &str, daily: bool) -> Option<u16> {
     let text = text.trim();
     if daily {
         let (h, m) = text.split_once(':')?;

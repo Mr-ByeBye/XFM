@@ -7,7 +7,9 @@ mod compare;
 pub(crate) mod computer;
 mod counts;
 pub(crate) mod dashboard;
+pub(crate) mod daylight;
 mod external;
+mod glow;
 mod menu_state;
 pub(crate) mod network;
 mod places;
@@ -321,15 +323,28 @@ pub fn new_root(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Root> {
+    // 仅迁移上一版完整的默认组合, 保留单独调过的亮度和关闭状态
+    let glow = &mut session.load.session.desktop.view.pane_glow;
+    if glow.defaults_version == 0 {
+        if (glow.dark, glow.light) == (68, 55) {
+            glow.dark = 40;
+            glow.light = 40;
+        }
+        glow.defaults_version = 1;
+    }
+    let (effective, delay) = daylight::resolve(
+        session.load.session.desktop.view.theme_schedule,
+        session.load.session.theme,
+    );
     #[cfg(target_os = "macos")]
-    platform.mac_appearance(match session.load.session.theme {
+    platform.mac_appearance(match effective {
         Appearance::System => None,
         Appearance::Light => Some(false),
         Appearance::Dark => Some(true),
     });
     session.load.session.desktop.upgrade_tag_settings();
     crate::folder_views::upgrade_preset_tags(&mut session.load.session.desktop.view.folders);
-    session.load.session.theme.apply(window, cx);
+    effective.apply(window, cx);
     crate::icons::set_color_icons(session.load.session.desktop.view.color_icons, cx);
     commands::shortcuts::install(
         cx,
@@ -351,6 +366,8 @@ pub fn new_root(
     view.update(cx, |this, cx| {
         #[cfg(target_os = "macos")]
         this.install_mac_pin(window, cx);
+        this.effective_theme = effective;
+        this.arm_theme(delay, window, cx);
         #[cfg(feature = "perf-probe")]
         if measure
             && let Some(root) = std::env::var_os("XFM_LIFECYCLE_PROBE").map(PathBuf::from)
@@ -418,6 +435,13 @@ pub fn new_root(
             .is_none_or(|view| view.update(cx, |this, cx| this.request_close(window, cx)))
     });
     let masked = workspace.privacy.active();
+    #[cfg(windows)]
+    if !masked {
+        workspace
+            .browser
+            .platform
+            .menu_window_active(window.is_window_active());
+    }
     #[cfg(windows)]
     let view = cx.new(|_| WindowLayers(view));
     let root = cx.new(|cx| Root::new(view, window, cx));
@@ -634,6 +658,8 @@ pub struct Workspace {
     pub(crate) popup_windows: std::collections::BTreeMap<String, xfm_core::WindowState>,
     pub(crate) dialog_offsets: crate::operations::dialog_drag::Offsets,
     pub(crate) privacy: privacy::Privacy,
+    #[cfg(windows)]
+    sidebar_empty: bin::SidebarEmpty,
     pub panes: [Pane; 3],
     pub(crate) consoles: terminal::Deck,
     pub(crate) tools: tools::ToolPanel,
@@ -643,6 +669,8 @@ pub struct Workspace {
     pub browser: Browser,
     focus: FocusHandle,
     pub(crate) appearance: Appearance,
+    effective_theme: Appearance,
+    theme_timer: Option<gpui::Task<()>>,
     pub(crate) rename_policy: RenamePolicy,
     pub(crate) rename_presets: Vec<xfm_core::rename::Preset>,
     pub(crate) tab_groups: Vec<xfm_core::TabGroup>,
@@ -669,6 +697,11 @@ pub struct Workspace {
     pub(crate) windows_shell_terminals: bool,
     pub(crate) hidden_native_menu_items: Vec<String>,
     pub(crate) menu_order: Vec<String>,
+    #[cfg(windows)]
+    pub(crate) menu_origins: std::collections::BTreeMap<String, u64>,
+    #[cfg(windows)]
+    pub(crate) menu_secondary: Vec<String>,
+    pub(crate) menu_hides: xfm_core::MenuHides,
     pub(crate) menu_groups: std::collections::BTreeMap<String, String>,
     #[cfg(windows)]
     pub(crate) menu_health: crate::settings::MenuHealth,
@@ -681,11 +714,16 @@ pub struct Workspace {
     #[cfg(target_os = "macos")]
     pub(crate) mac_app_labels: Vec<String>,
     #[cfg(target_os = "macos")]
+    pub(crate) mac_file_services: std::collections::BTreeMap<String, PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_app_paths: std::collections::BTreeMap<String, PathBuf>,
+    #[cfg(target_os = "macos")]
     mac_caption: Option<(PathBuf, String, bool)>,
     #[cfg(target_os = "macos")]
     pub(crate) shell_menu_open: bool,
     #[cfg(windows)]
     pub(crate) menus: crate::context_menu::WindowsMenus,
+    pub(crate) menu_programs: xfm_filesystem::menu_programs::Loaded,
     pub(crate) tab_targets: [crate::tab_strip::Targets; 2],
     pub(crate) folder_picker: Option<Entity<address_bar::Picker>>,
     pub(crate) tab_finder: Option<Entity<crate::tab_strip::Finder>>,
@@ -786,6 +824,7 @@ impl Workspace {
     ) -> Self {
         #[cfg(windows)]
         crate::file_drag::setup_window(window, platform.as_ref());
+        let mut session = session;
         let Session {
             popup_windows,
             dialog_offsets,
@@ -827,6 +866,11 @@ impl Workspace {
             windows_shell_terminals,
             hidden_native_menu_items,
             menu_order,
+            #[cfg(windows)]
+            menu_origins,
+            #[cfg(windows)]
+            menu_secondary,
+            menu_hides,
             menu_groups,
             #[cfg(windows)]
             menu_blocked,
@@ -837,7 +881,7 @@ impl Workspace {
             ..
         } = session.load.session;
         #[cfg(windows)]
-        let (menu_order, menu_groups, hidden_native_menu_items) = {
+        let (menu_order, menu_groups, hidden_native_menu_items, menu_secondary, menu_hides) = {
             let (mut order, mut groups, mut hidden) =
                 (menu_order, menu_groups, hidden_native_menu_items);
             crate::context_menu::windows::layout::migrate_archive_items(
@@ -845,7 +889,15 @@ impl Workspace {
                 &mut groups,
                 &mut hidden,
             );
-            (order, groups, hidden)
+            crate::context_menu::layout::fold_windows(&mut order);
+            let (mut secondary, mut hides) = (menu_secondary, menu_hides);
+            crate::context_menu::layout::migrate_leaves(
+                &mut order,
+                &mut groups,
+                &mut secondary,
+                &mut hides,
+            );
+            (order, groups, hidden, secondary, hides)
         };
         let mut marks = crate::marks::Marks::from_saved(file_marks);
         marks.restore_recent(recent_files, &desktop.view);
@@ -882,6 +934,8 @@ impl Workspace {
             }
             pane.sync_filter(window, cx);
         }
+        #[cfg(windows)]
+        cx.on_release(|this, _| this.release_menu_host()).detach();
         let index_path = session
             .store
             .as_ref()
@@ -900,6 +954,9 @@ impl Workspace {
             .store
             .as_ref()
             .map(|s| s.instance_profile().0.to_owned());
+        let menu_programs = session.store.as_mut().map_or(Ok(None), |s| {
+            std::mem::replace(&mut s.menu_programs, Ok(None))
+        });
         let secondary_writer = session
             .secondary
             .map(|slot| SessionWriter::secondary(slot, window, cx));
@@ -907,10 +964,30 @@ impl Workspace {
             .store
             .filter(|store| store.writable())
             .map(|store| SessionWriter::start(store, window, cx));
+        #[cfg(target_os = "macos")]
+        if menu_order.iter().any(|id| id.starts_with("svc:")) {
+            let api = platform.clone();
+            cx.spawn(async move |weak, cx| {
+                let services = cx
+                    .background_spawn(async move { api.mac_file_services() })
+                    .await;
+                let _ = weak.update(cx, |ws, _| {
+                    if ws.mac_file_services.is_empty() {
+                        ws.mac_file_services = services.into_iter().collect();
+                    }
+                });
+            })
+            .detach();
+        }
         let mut subscriptions = vec![
             cx.observe_window_activation(window, move |this, window, cx| {
                 #[cfg(windows)]
+                this.browser
+                    .platform
+                    .menu_window_active(window.is_window_active() && !this.privacy.active());
+                #[cfg(windows)]
                 if !window.is_window_active() {
+                    this.cancel_sidebar_empty(window, cx);
                     // 切到其他窗口后可能收不到原来的左键抬起, 不让上次框选污染下一次拖动.
                     this.cancel_file_drag(cx);
                     if this.marquee.take().is_some() {
@@ -918,6 +995,9 @@ impl Workspace {
                     }
                 }
                 if !measure && window.is_window_active() {
+                    if this.theme_timer.is_some() {
+                        this.sync_theme(window, cx);
+                    }
                     this.refresh_space(cx);
                     #[cfg(windows)]
                     {
@@ -932,8 +1012,8 @@ impl Workspace {
             address_bar::subscribe_filter(PaneId::Results, &panes[2].filter, window, cx),
             cx.observe_window_bounds(window, |this, window, _| this.remember(window)),
             cx.observe_window_appearance(window, |this, window, cx| {
-                if this.appearance == Appearance::System {
-                    this.set_appearance(Appearance::System, window, cx);
+                if this.effective_theme == Appearance::System {
+                    this.sync_theme(window, cx);
                 }
             }),
         ];
@@ -968,6 +1048,8 @@ impl Workspace {
             palette: Palette::new(gpui_component::Theme::global(cx).is_dark()),
             focus: cx.focus_handle(),
             appearance: theme,
+            effective_theme: theme,
+            theme_timer: None,
             rename_policy,
             rename_presets,
             tab_groups,
@@ -994,6 +1076,15 @@ impl Workspace {
             windows_shell_terminals,
             hidden_native_menu_items,
             menu_order,
+            #[cfg(windows)]
+            menu_origins: menu_origins
+                .into_iter()
+                .filter(|(k, v)| *v != 0 && crate::context_menu::layout::leaf_parts(k).is_some())
+                .take(crate::context_menu::layout::LIMIT)
+                .collect(),
+            #[cfg(windows)]
+            menu_secondary,
+            menu_hides,
             menu_groups,
             #[cfg(windows)]
             menu_health: crate::settings::MenuHealth::new(menu_blocked, menu_checked),
@@ -1006,11 +1097,16 @@ impl Workspace {
             #[cfg(target_os = "macos")]
             mac_app_labels: Vec::new(),
             #[cfg(target_os = "macos")]
+            mac_file_services: Default::default(),
+            #[cfg(target_os = "macos")]
+            mac_app_paths: Default::default(),
+            #[cfg(target_os = "macos")]
             mac_caption: None,
             #[cfg(target_os = "macos")]
             shell_menu_open: false,
             #[cfg(windows)]
             menus: Default::default(),
+            menu_programs,
             tab_targets: Default::default(),
             tab_drag: None,
             folder_picker: None,
@@ -1033,6 +1129,8 @@ impl Workspace {
             popup_windows,
             dialog_offsets: crate::operations::dialog_drag::install(dialog_offsets, window, cx),
             privacy: privacy::Privacy::new(session.access),
+            #[cfg(windows)]
+            sidebar_empty: Default::default(),
             preview_window,
             media_windows,
             #[cfg(target_os = "macos")]
@@ -1084,6 +1182,14 @@ impl Workspace {
         }
     }
 
+    // 普通失焦只通知平台. 隐藏, 锁定或关闭主窗口时同时撤销待选命令并回收空闲宿主
+    #[cfg(windows)]
+    pub(crate) fn release_menu_host(&mut self) {
+        self.menus.reset();
+        self.browser.platform.menu_window_active(false);
+        self.browser.platform.reset_menu_host();
+    }
+
     pub fn pane(&self, id: PaneId) -> &Pane {
         &self.panes[id.index()]
     }
@@ -1118,17 +1224,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "macos")]
-        if self.appearance != appearance {
-            self.browser.platform.mac_appearance(match appearance {
-                Appearance::System => None,
-                Appearance::Light => Some(false),
-                Appearance::Dark => Some(true),
-            });
-        }
+        self.desktop.view.theme_schedule.mode = xfm_core::ThemeCycle::Manual;
         self.appearance = appearance;
-        appearance.apply(window, cx);
-        self.palette = Palette::new(gpui_component::Theme::global(cx).is_dark());
+        self.sync_theme(window, cx);
         self.remember(window);
         cx.notify();
     }
@@ -1913,7 +2011,10 @@ impl Workspace {
             .flex_none();
         let wrap = Self::mouse_history(Some(id), wrap, cx);
         if !self.desktop.view.vertical_tabs {
-            return wrap.flex_col().child(tabs).child(body.flex_1().min_h_0());
+            return self.with_pane_glow(
+                wrap.flex_col().child(tabs).child(body.flex_1().min_h_0()),
+                id,
+            );
         }
         let right = self.tabs_on_right(id);
         let rail = div()
@@ -1938,7 +2039,7 @@ impl Workspace {
         } else {
             (wrap.child(rail).child(body), xfm_core::ToolPosition::Left)
         };
-        wrap.relative().child(split::dock(handle, side, extent))
+        self.with_pane_glow(wrap.relative().child(split::dock(handle, side, extent)), id)
     }
 
     fn panel_body(
@@ -1951,6 +2052,7 @@ impl Workspace {
         let p = self.palette;
         let pane = self.pane(id);
         let tab = pane.tab();
+        let joined = self.united_pane(id);
         let panel = div()
             .id(("pane", id.index()))
             .w(px(width))
@@ -1965,7 +2067,7 @@ impl Workspace {
             .border_color(if tab.analysis.is_some() {
                 p.chrome
             } else {
-                p.canvas
+                joined.map_or(p.canvas, |colors| colors.joint)
             })
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2038,6 +2140,14 @@ impl Workspace {
             && tab.search.error.is_none()
             && !tab.virtual_location();
         let highlight = stats && self.highlight_footer(id);
+        // 跨栏拖放的落点提示优先, 不改变底栏的布局或可点击区域
+        let (footer_bg, footer_line) = if highlight {
+            (gpui::Background::from(p.selected), p.accent)
+        } else if let Some(colors) = joined {
+            (colors.footer(p), p.border.blend(colors.stroke.opacity(0.6)))
+        } else {
+            (gpui::Background::from(p.header), p.border)
+        };
         let footer = self.footer_bounds[id.index()].clone();
         let zone = div().relative();
         #[cfg(target_os = "macos")]
@@ -2069,9 +2179,9 @@ impl Workspace {
                 .h(theme::FOOTER)
                 .flex_shrink_0()
                 .font(theme::numeric_font())
-                .bg(if highlight {p.selected}else{p.header})
+                .bg(footer_bg)
                 .border_t_1()
-                .border_color(if highlight{p.accent}else{p.border})
+                .border_color(footer_line)
                 .text_size(theme::SMALL_TEXT)
                 .text_color(p.muted)
                 .gap(theme::INSET)
@@ -2598,7 +2708,12 @@ impl Render for Workspace {
         #[cfg(windows)]
         let root = root
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, w, cx| {
-                this.menu_pointer_down(event.position, w, cx)
+                this.menu_pointer_down(
+                    event.position,
+                    event.button == gpui::MouseButton::Right,
+                    w,
+                    cx,
+                )
             }))
             .capture_key_down(
                 cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| this.menu_key(event, w, cx)),
@@ -2657,7 +2772,12 @@ impl Render for Workspace {
                 } else {
                     this.drag = None;
                     this.cancel_tab_drag(cx);
-                    this.cancel_file_drag(cx);
+                    if this.file_drag.is_some()
+                        || this.preview_press.is_some()
+                        || this.marks.brush.is_some()
+                    {
+                        this.cancel_file_drag(cx);
+                    }
                     if this.marquee.take().is_some() {
                         cx.notify();
                     }

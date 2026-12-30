@@ -46,10 +46,22 @@ impl Workspace {
         let p = self.palette;
         let q = &self.desktop.quick_tools;
         let mut row = div().flex().items_center().flex_none().gap(px(2.));
-        for (i, (style, label, symbol, enabled)) in [
-            (q.footer.commands, ITEMS[0].0, ITEMS[0].1, true),
-            (q.footer.tags, ITEMS[1].0, ITEMS[1].1, !q.disable_tags),
-            (q.footer.guide, "功能指引", "info", !self.privacy.active()),
+        for (i, (key, style, label, symbol, enabled)) in [
+            ("palette", q.footer.commands, ITEMS[0].0, ITEMS[0].1, true),
+            (
+                "file-tags",
+                q.footer.tags,
+                ITEMS[1].0,
+                ITEMS[1].1,
+                !q.disable_tags,
+            ),
+            (
+                "guide",
+                q.footer.guide,
+                "功能指引",
+                "info",
+                !self.privacy.active(),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -74,6 +86,12 @@ impl Workspace {
                     .when(style == FooterStyle::Labeled, |d| d.child(label))
                     .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                     .on_click(cx.listener(move |this, _, w, cx| {
+                        if this.privacy.active()
+                            || w.has_active_dialog(cx)
+                            || this.close_footer_tool(key, cx)
+                        {
+                            return;
+                        }
                         if i == 2 {
                             this.feature_guide(w, cx)
                         } else {

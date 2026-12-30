@@ -2,6 +2,7 @@ mod entry;
 pub mod i18n;
 pub use i18n::tr;
 mod filtering;
+pub mod menu_apps;
 mod navigation;
 pub mod rename;
 mod selection;

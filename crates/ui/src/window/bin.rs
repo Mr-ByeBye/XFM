@@ -25,6 +25,70 @@ enum Task {
     Details,
     Open,
 }
+
+#[derive(Clone)]
+enum Origin {
+    Tab(PaneId, Arc<()>),
+    #[cfg(windows)]
+    Sidebar,
+}
+
+// 读取任务和确认框持有本次票据. 关闭对话框即失效, 不依赖标签页或当前筛选.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) enum SidebarEmpty {
+    #[default]
+    Idle,
+    Reading(std::sync::Weak<()>),
+    Confirming(std::sync::Weak<Vec<BinItem>>, Option<FocusHandle>),
+    Erasing,
+}
+
+#[cfg(windows)]
+impl SidebarEmpty {
+    fn busy(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Reading(ticket) => ticket.strong_count() > 0,
+            Self::Confirming(snapshot, _) => snapshot.strong_count() > 0,
+            Self::Erasing => true,
+        }
+    }
+
+    fn begin(&mut self) -> Option<Arc<()>> {
+        if self.busy() {
+            return None;
+        }
+        let ticket = Arc::new(());
+        *self = Self::Reading(Arc::downgrade(&ticket));
+        Some(ticket)
+    }
+
+    fn matches(&self, ticket: &Arc<()>) -> bool {
+        matches!(self, Self::Reading(current) if current.ptr_eq(&Arc::downgrade(ticket)))
+    }
+
+    fn claim(&mut self, items: &Arc<Vec<BinItem>>) -> bool {
+        if items.is_empty()
+            || !matches!(self, Self::Confirming(snapshot, _) if snapshot.ptr_eq(&Arc::downgrade(items)))
+        {
+            return false;
+        }
+        *self = Self::Erasing;
+        true
+    }
+
+    fn cancel(&mut self) -> Option<FocusHandle> {
+        if matches!(self, Self::Erasing) {
+            return None;
+        }
+        if let Self::Confirming(_, focus) = std::mem::take(self) {
+            return focus;
+        }
+        None
+    }
+}
+
 impl Task {
     fn title(self) -> &'static str {
         tr(match self {
@@ -95,7 +159,7 @@ impl From<BinItem> for Row {
 
 pub(crate) struct Bin {
     pub(crate) query: String,
-    rows: Vec<Row>,
+    rows: Arc<[Row]>,
     visible: Vec<usize>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
@@ -106,15 +170,13 @@ pub(crate) struct Bin {
     restore_stop: Option<Arc<AtomicBool>>,
     error: Option<String>,
     ticket: Arc<()>,
-    #[cfg(windows)]
-    empty_prompt: Option<gpui::AnyWindowHandle>,
     scroll: UniformListScrollHandle,
 }
 impl Default for Bin {
     fn default() -> Self {
         Self {
             query: String::new(),
-            rows: vec![],
+            rows: Arc::default(),
             visible: vec![],
             selected: Default::default(),
             cursor: None,
@@ -125,8 +187,6 @@ impl Default for Bin {
             restore_stop: None,
             error: None,
             ticket: Arc::default(),
-            #[cfg(windows)]
-            empty_prompt: None,
             scroll: Default::default(),
         }
     }
@@ -139,6 +199,24 @@ impl Drop for Bin {
     }
 }
 impl Bin {
+    #[cfg(windows)]
+    fn sync_listing(&mut self, listing: &std::io::Result<Arc<[Row]>>) {
+        // 清空期间新打开的标签可能还有旧读取在途. 新票据让旧回包失效.
+        self.ticket = Arc::default();
+        self.busy = false;
+        match listing {
+            Ok(rows) => self.replace_rows(rows.clone()),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn replace_rows(&mut self, rows: Arc<[Row]>) {
+        self.rows = rows;
+        self.selected.clear();
+        self.error = None;
+        self.rebuild();
+    }
+
     pub(crate) fn has_items(&self) -> bool {
         !self.busy && !self.visible.is_empty()
     }
@@ -225,6 +303,10 @@ impl Bin {
         self.rebuild()
     }
 }
+fn read_rows(api: &dyn Platform) -> std::io::Result<Arc<[Row]>> {
+    Ok(api.bin_items()?.into_iter().map(Row::from).collect())
+}
+
 impl Workspace {
     fn bin_mut(&mut self, id: PaneId) -> Option<&mut Bin> {
         self.panes[id.index()].tab_mut().bin.as_mut()
@@ -235,7 +317,7 @@ impl Workspace {
     fn bin_request(
         &mut self,
         id: PaneId,
-        job: Option<(Task, Vec<BinItem>)>,
+        job: Option<(Task, Arc<Vec<BinItem>>)>,
         cx: &mut Context<Self>,
     ) {
         let Some(bin) = self.bin_mut(id) else { return };
@@ -243,10 +325,6 @@ impl Workspace {
             return;
         }
         bin.busy = true;
-        #[cfg(windows)]
-        {
-            bin.empty_prompt = None;
-        }
         let stop = Arc::new(AtomicBool::new(false));
         bin.restore_stop = matches!(job, Some((Task::Restore, _))).then(|| stop.clone());
         bin.error = None;
@@ -275,11 +353,7 @@ impl Workspace {
                 Some((Task::Empty | Task::Delete, items)) => api.erase_bin(&items),
                 _ => Ok(()),
             };
-            (
-                result,
-                api.bin_items()
-                    .map(|items| items.into_iter().map(Row::from).collect::<Vec<_>>()),
-            )
+            (result, read_rows(&*api))
         });
         cx.spawn(async move |weak, cx| {
             let (result, listing) = task.await;
@@ -294,9 +368,7 @@ impl Workspace {
                     bin.busy = false;
                     bin.restore_stop = None;
                     if let Ok(rows) = listing {
-                        bin.rows = rows;
-                        bin.selected.clear();
-                        bin.rebuild();
+                        bin.replace_rows(rows);
                     } else if let Err(e) = listing {
                         bin.error = Some(e.to_string())
                     }
@@ -305,28 +377,6 @@ impl Workspace {
                             tr("原位置已存在同名项目或回收项已变化, 已停止还原").into()
                         } else {
                             e.to_string()
-                        });
-                    }
-                    #[cfg(windows)]
-                    if let Some(handle) = bin.empty_prompt.take()
-                        && bin.error.is_none()
-                        && bin.ready(Task::Empty)
-                    {
-                        let owner = cx.weak_entity();
-                        cx.defer(move |cx| {
-                            let _ =
-                                handle.update(cx, |_, w, cx| {
-                                    let _ =
-                                        owner.update(cx, |ws, cx| {
-                                            if ws.active == id
-                                                && ws.pane(id).tab().bin.as_ref().is_some_and(|b| {
-                                                    Arc::ptr_eq(&ticket, &b.ticket)
-                                                })
-                                            {
-                                                ws.bin_action(id, Task::Empty, w, cx);
-                                            }
-                                        });
-                                });
                         });
                     }
                     cx.notify()
@@ -350,27 +400,110 @@ impl Workspace {
 
     #[cfg(windows)]
     pub(crate) fn confirm_empty_bin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.privacy.active() || w.has_active_dialog(cx) {
+        if self.privacy.active() || !w.is_window_active() || w.has_active_dialog(cx) {
             return;
         }
-        self.open_place(true, w, cx);
-        let id = self.active;
-        if self
-            .pane(id)
-            .tab()
-            .bin
-            .as_ref()
-            .is_some_and(|b| !b.query.is_empty())
-        {
-            self.close_filter(id, w, cx);
+        if self.bin_views().any(|b| b.busy) {
+            self.show_file_message(tr("请等待当前文件操作结束").into(), cx);
+            return;
         }
-        // 只允许本次完整列表返回后弹出确认框, 切换标签或再次刷新即失效
-        self.read_bin(id, cx);
-        if let Some(bin) = self.bin_mut(id)
-            && bin.busy
+        let Some(ticket) = self.sidebar_empty.begin() else {
+            return;
+        };
+        let api = self.browser.platform.clone();
+        let handle = w.window_handle();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = cx.background_spawn(async move { api.bin_items() }).await;
+            let _ = weak.update_in(cx, |ws, w, cx| {
+                if !ws.sidebar_empty.matches(&ticket) {
+                    return;
+                }
+                if handle != w.window_handle()
+                    || ws.privacy.active()
+                    || !w.is_window_active()
+                    || w.has_active_dialog(cx)
+                {
+                    ws.sidebar_empty.cancel();
+                    return;
+                }
+                match result {
+                    Err(e) => ws.show_file_error(e.to_string(), cx),
+                    Ok(items) if items.is_empty() => {
+                        ws.sync_bin_views(&Ok(Arc::default()));
+                        ws.show_file_message(tr("回收站为空").into(), cx);
+                    }
+                    Ok(items) => {
+                        let items = Arc::new(items);
+                        let snapshot = Arc::downgrade(&items);
+                        ws.confirm_bin_operation(Origin::Sidebar, Task::Empty, items, w, cx);
+                        ws.sidebar_empty = SidebarEmpty::Confirming(snapshot, w.focused(cx));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cancel_sidebar_empty(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.sidebar_empty.cancel()
+            && focus.contains_focused(w, cx)
+            && w.has_active_dialog(cx)
         {
-            bin.empty_prompt = Some(w.window_handle());
+            w.close_dialog(cx);
         }
+    }
+
+    #[cfg(windows)]
+    fn bin_views(&mut self) -> impl Iterator<Item = &mut Bin> {
+        self.panes
+            .iter_mut()
+            .flat_map(|p| &mut p.tabs)
+            .filter_map(|t| t.bin.as_mut())
+    }
+
+    #[cfg(windows)]
+    fn sync_bin_views(&mut self, listing: &std::io::Result<Arc<[Row]>>) {
+        for bin in self.bin_views() {
+            bin.sync_listing(listing);
+        }
+    }
+
+    #[cfg(windows)]
+    fn empty_snapshot(&mut self, items: Arc<Vec<BinItem>>, cx: &mut Context<Self>) {
+        if !self.sidebar_empty.claim(&items) {
+            return;
+        }
+        let api = self.browser.platform.clone();
+        cx.spawn(async move |weak, cx| {
+            // 平台重新核对每项身份. 只提交用户看到的快照, 不把确认期间新增的回收项带进去.
+            let erase = api.clone();
+            let result = cx
+                .background_spawn(async move { erase.erase_bin(&items) })
+                .await;
+            let Ok(refresh) = weak.update(cx, |ws, _| ws.bin_views().next().is_some()) else {
+                return;
+            };
+            let listing = if refresh {
+                Some(cx.background_spawn(async move { read_rows(&*api) }).await)
+            } else {
+                None
+            };
+            let _ = weak.update(cx, |ws, cx| {
+                ws.sidebar_empty = SidebarEmpty::Idle;
+                if let Some(rows) = &listing {
+                    ws.sync_bin_views(rows);
+                }
+                if let Err(e) = result {
+                    ws.show_file_error(e.to_string(), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn bin_details(&mut self, id: PaneId, w: &mut Window, cx: &mut Context<Self>) {
@@ -378,6 +511,11 @@ impl Workspace {
     }
     fn bin_action(&mut self, id: PaneId, task: Task, w: &mut Window, cx: &mut Context<Self>) {
         if self.privacy.active() || w.has_active_dialog(cx) {
+            return;
+        }
+        #[cfg(windows)]
+        if matches!(task, Task::Restore | Task::Delete | Task::Empty) && self.sidebar_empty.busy() {
+            self.show_file_message(tr("请等待当前文件操作结束").into(), cx);
             return;
         }
         let Some(bin) = &self.pane(id).tab().bin else {
@@ -490,6 +628,23 @@ impl Workspace {
                 .map(|i| bin.rows[*i].item.clone())
                 .collect()
         };
+        self.confirm_bin_operation(
+            Origin::Tab(id, bin.ticket.clone()),
+            task,
+            Arc::new(items),
+            w,
+            cx,
+        );
+    }
+
+    fn confirm_bin_operation(
+        &self,
+        origin: Origin,
+        task: Task,
+        items: Arc<Vec<BinItem>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut names = items
             .iter()
             .take(4)
@@ -500,19 +655,18 @@ impl Workspace {
             names.push_str("\n...")
         }
         let owner = cx.weak_entity();
-        let ticket = bin.ticket.clone();
+        let handle = w.window_handle();
         let text = tr(if task == Task::Restore {
             "还原到原位置, 遇到同名项目将停止"
         } else {
             "将永久删除以下回收项, 无法撤销"
         });
         let label = format!("{} ({} {})", text, items.len(), tr("项"));
-        let items = Arc::new(items);
         let drag = crate::operations::dialog_drag::DialogDrag::named("bin-operation", true, cx);
         w.open_dialog(cx, move |d, win, cx| {
             let p = crate::theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
             let owner = owner.clone();
-            let ticket = ticket.clone();
+            let origin = origin.clone();
             let items = items.clone();
             drag.standard(d, win, task.title(), 490., 320.)
                 .confirm()
@@ -543,17 +697,24 @@ impl Workspace {
                         .overflow_y_scroll()
                         .child(names.clone()),
                 )
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, w, cx| {
                     let _ = owner.update(cx, |ws, cx| {
-                        if !ws.privacy.active()
-                            && ws
-                                .pane(id)
-                                .tab()
-                                .bin
-                                .as_ref()
-                                .is_some_and(|b| Arc::ptr_eq(&ticket, &b.ticket) && !b.busy)
+                        if ws.privacy.active()
+                            || handle != w.window_handle()
+                            || !w.is_window_active()
                         {
-                            ws.bin_request(id, Some((task, items.as_ref().clone())), cx)
+                            return;
+                        }
+                        match &origin {
+                            Origin::Tab(id, ticket) => {
+                                if ws.pane(*id).tab().bin.as_ref().is_some_and(|b| {
+                                    Arc::ptr_eq(ticket, &b.ticket) && b.ready(task)
+                                }) {
+                                    ws.bin_request(*id, Some((task, items.clone())), cx)
+                                }
+                            }
+                            #[cfg(windows)]
+                            Origin::Sidebar => ws.empty_snapshot(items.clone(), cx),
                         }
                     });
                     true
@@ -960,22 +1121,80 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn recycled(id: usize, dir: &str) -> BinItem {
+        BinItem {
+            item: format!("item{id}").into(),
+            original: PathBuf::from(dir).join("duplicate.txt"),
+            deleted: id as u64,
+            bytes: id as u64,
+            folder: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn empty_request_expires_on_cancel_or_dropped_dialog_and_cannot_repeat() {
+        let mut state = SidebarEmpty::default();
+        let items = Arc::new(vec![recycled(0, "A"), recycled(1, "B")]);
+        let old = state.begin().unwrap();
+        assert!(state.begin().is_none());
+        state.cancel();
+        let latest = state.begin().unwrap();
+        assert!(!state.matches(&old) && state.matches(&latest));
+        assert!(!state.claim(&items));
+        let empty = Arc::new(vec![]);
+        state = SidebarEmpty::Confirming(Arc::downgrade(&empty), None);
+        assert!(!state.claim(&empty));
+        drop(empty);
+        assert!(!state.busy());
+        state = SidebarEmpty::Confirming(Arc::downgrade(&items), None);
+        state.cancel();
+        assert!(!state.claim(&items));
+        state = SidebarEmpty::Confirming(Arc::downgrade(&items), None);
+        assert!(!state.claim(&Arc::new(items.as_ref().clone())));
+        assert!(state.claim(&items));
+        state.cancel();
+        assert!(!state.claim(&items));
+        assert!(state.begin().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_snapshot_refreshes_filtered_bin_tabs_without_reusing_old_tickets() {
+        let mut left = Bin::default();
+        let mut right = Bin::default();
+        left.replace_rows(vec![recycled(0, "A").into()].into());
+        left.filter(&format!("A{}", std::path::MAIN_SEPARATOR));
+        left.change_sort(Field::Origin);
+        left.choose(0, false, false);
+        let old = left.ticket.clone();
+        let listing = Ok(vec![recycled(1, "B").into()].into());
+        left.sync_listing(&listing);
+        right.sync_listing(&listing);
+        assert!(Arc::ptr_eq(&left.rows, &right.rows));
+        assert!(!Arc::ptr_eq(&old, &left.ticket));
+        assert_eq!(left.query, format!("A{}", std::path::MAIN_SEPARATOR));
+        assert!(left.sort == Field::Origin && !left.desc);
+        assert!(left.visible.is_empty() && left.selected.is_empty());
+        assert_eq!(right.visible, [0]);
+        assert_eq!(right.rows[0].item, recycled(1, "B"));
+        right.sync_listing(&Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(right.error.is_some());
+        assert_eq!(right.rows[0].item, recycled(1, "B"));
+        left.sync_listing(&Ok(Arc::default()));
+        assert!(left.rows.is_empty() && !left.query.is_empty());
+    }
+
     #[test]
     fn duplicate_names_stay_distinct_and_filter_drops_hidden_selection() {
         let mut b = Bin::default();
-        for (id, dir) in ["A", "B", "C"].into_iter().enumerate() {
-            b.rows.push(
-                BinItem {
-                    item: format!("item{id}").into(),
-                    original: PathBuf::from(dir).join("duplicate.txt"),
-                    deleted: id as u64,
-                    bytes: id as u64,
-                    folder: false,
-                }
-                .into(),
-            )
-        }
-        b.rebuild();
+        b.replace_rows(
+            ["A", "B", "C"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, dir)| Row::from(recycled(id, dir)))
+                .collect(),
+        );
         b.choose(0, false, false);
         b.choose(1, true, false);
         assert_eq!(b.selected, BTreeSet::from([2, 1]));

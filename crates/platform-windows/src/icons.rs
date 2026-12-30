@@ -13,7 +13,7 @@ use windows::{
             Shell::{
                 SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
             },
-            WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON},
+            WindowsAndMessaging::{DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, HICON},
         },
     },
     core::PCWSTR,
@@ -27,6 +27,15 @@ const SIZE: i32 = 16;
 pub(super) fn file_icon(kind: &FileIconKind) -> Option<FileIcon> {
     let mut name = OsString::from("item");
     let attributes = match kind {
+        FileIconKind::MenuExtension(handler) => {
+            let path = crate::shell_menu::pinned::application(*handler)?;
+            return shortcut::program(&path);
+        }
+        FileIconKind::MenuBranch(label) => {
+            let path = crate::shell_menu::pinned::branch_application(label)?;
+            return shortcut::program(&path);
+        }
+        FileIconKind::Program(path) => return shortcut::program(path),
         FileIconKind::Preview {
             path,
             pixels,
@@ -123,7 +132,17 @@ pub(super) unsafe fn icon_pixels(icon: HICON, size: i32) -> Option<Vec<u8>> {
                     let drawn = DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).is_ok();
                     let flushed = GdiFlush().as_bool();
                     (drawn && flushed).then(|| {
-                        std::slice::from_raw_parts(pixels.cast::<u8>(), byte_count).to_vec()
+                        let mut bgra =
+                            std::slice::from_raw_parts(pixels.cast::<u8>(), byte_count).to_vec();
+                        // 7-Zip 等旧式图标用单色 AND 遮罩表达透明度, 只有颜色位图缺少 alpha 时才额外读取
+                        if bgra.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0)
+                            && DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_MASK).is_ok()
+                            && GdiFlush().as_bool()
+                        {
+                            let mask = std::slice::from_raw_parts(pixels.cast::<u8>(), byte_count);
+                            apply_mask(&mut bgra, mask);
+                        }
+                        bgra
                     })
                 };
                 if !old.is_invalid() {
@@ -134,6 +153,21 @@ pub(super) unsafe fn icon_pixels(icon: HICON, size: i32) -> Option<Vec<u8>> {
             });
         let _ = DeleteDC(dc);
         result.filter(|data| data.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0))
+    }
+}
+
+fn apply_mask(bgra: &mut [u8], mask: &[u8]) {
+    for (pixel, bit) in bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<4>().0)
+    {
+        if bit[0] == 0 {
+            pixel[3] = 255
+        } else {
+            *pixel = [0; 4]
+        }
     }
 }
 
@@ -260,6 +294,13 @@ fn read_bitmap(bitmap: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<FileIco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_icon_keeps_black_and_white_and_clears_masked_pixels() {
+        let mut bgra = [0, 0, 0, 0, 255, 255, 255, 0, 36, 22, 90, 0];
+        apply_mask(&mut bgra, &[0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0]);
+        assert_eq!(bgra, [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn network_items_use_builtin_icons_in_all_preview_modes() {

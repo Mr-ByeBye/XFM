@@ -38,7 +38,7 @@ macro_rules! sections {
 sections! {
     General, Appearance, "语言与图标", ["界面语言", "打开语言包目录", "制作语言包教程", "语言包加载失败", "界面缩放", "XFM 图标风格", "线框", "彩色", "文件列表图标", "使用系统图标的扩展名", "跟随系统"]
         windows ["隐藏快捷方式扩展名"];
-    Window, Appearance, "窗口与任务栏" / "窗口与标题栏", ["窗口外观", "浅色", "深色", "跟随系统"]
+    Window, Appearance, "窗口与任务栏" / "窗口与标题栏", ["窗口外观", "浅色", "深色", "跟随系统", "定时", "日出日落", "时区", "纬度", "经度", "活动分栏高亮", "高亮方式", "连体标签", "边框发光", "活动分栏发光", "发光亮度"]
         windows ["在标题栏显示路径", "隐藏顶部文字导航栏", "标题栏路径靠左显示", "菜单栏", "标题栏图标", "在任务栏显示文件夹名称", "任务栏图标", "XFM 文件夹", "Windows 文件夹"]
         macos ["在标题栏显示完整路径", "标题栏显示文件夹图标"];
     TabButtons, Toolbar, "标签栏图标", ["切换显示方式","分栏浏览按钮","树形列表","分栏浏览","标签栏","恢复默认顺序","拖动左侧按钮调整标签栏顺序, 工具栏顺序在工具栏布局中调整"];
@@ -82,8 +82,8 @@ sections! {
         macos ["使用 macOS 原生右键菜单", "AppKit"];
     FolderView, Headers, "文件夹视图", ["列头与视图", "列头设置", "应用范围", "列方案", "方案与规则", "表头菜单", "启用 Git", "Git 状态", "git.exe", "仓库", "同时应用到子文件夹", "自定义模板", "多列排序", "手动排序", "显示列", "分组", "筛选", "缩放", "文件夹在前", "文件夹在后", "列头菜单", "列头右键菜单", "新建组合", "组合名称", "编辑组合", "文件列表表头菜单", "文件标签", "列标题", "表头右键菜单", "名称", "大小", "类型", "修改时间", "扩展名", "创建时间", "访问时间", "属性", "所在文件夹", "分辨率", "时长", "快捷方式目标"];
     MenuHealth, Menu, "右键菜单性能诊断", ["检测扩展","屏蔽扩展","重新检测","加载耗时"];
-    MenuItems, Menu, "菜单项管理", ["右键菜单图标", "跟随外观", "线框", "彩色", "无图标", "主菜单布局", "搜索菜单项", "按名称隐藏", "当前选区", "空白处", "加入分组", "移出分组", "插入分隔线", "恢复默认顺序", "来源", "固定到主菜单", "取消固定"]
-        windows ["Windows 扩展", "其他 Windows 操作", "直接显示", "放入子菜单"]
+    MenuItems, Menu, "菜单项管理", ["菜单布局","应用管理","可用命令","启用优先","新建子菜单","删除子菜单","第三方应用", "添加应用", "自定义命令", "右键菜单图标", "跟随外观", "线框", "彩色", "无图标", "主菜单布局", "搜索菜单项", "按名称隐藏", "当前选区", "空白处", "加入分组", "移出分组", "插入分隔线", "恢复默认顺序", "来源", "固定到主菜单", "取消固定"]
+        windows ["菜单布局", "原生扩展", "打开方式", "添加打开方式", "添加命令", "应用命令", "系统推荐", "Windows 扩展", "其他 Windows 操作", "直接显示", "放入子菜单"]
         macos ["打开方式", "在 Finder 中显示", "分享..."];
     System, Integration, "应用到 Windows" / "应用到 macOS", []
         windows ["资源管理器替换", "排除目录", "用 XFM 打开此电脑", "用 Win+E 打开 XFM", "登录 Windows 时自动启动 XFM","静默启动到系统托盘","开机自启", "不替换资源管理器", "仅添加 '用 XFM 打开' 右键菜单", "对所有常规文件夹使用 XFM (推荐)", "对指定排除目录以外的常规文件夹使用 XFM"]
@@ -113,6 +113,7 @@ impl Group {
                 | Self::Pane
                 | Self::Places
                 | Self::Tech
+                | Self::MenuHealth
         )
     }
 
@@ -206,11 +207,27 @@ pub(super) struct Navigation {
     pub(super) keys: Entity<InputState>,
     pub(super) modified: bool,
     expanded: HashSet<Group>,
+    system_menu_touched: bool,
     pub(super) only: Option<Group>,
     _events: [Subscription; 3],
 }
 
 impl Navigation {
+    // 小窗口优先让菜单列表和底部操作同时可见, 手动展开或收起后尊重用户选择
+    pub(super) fn size_menu(&mut self, height: gpui::Pixels) {
+        if self.system_menu_touched || self.only.is_some() {
+            return;
+        }
+        if height < px(820.) {
+            self.expanded.remove(&Group::SystemMenu);
+        } else {
+            self.expanded.insert(Group::SystemMenu);
+        }
+    }
+
+    pub(super) fn open(&self, g: Group) -> bool {
+        self.shows(g) && (self.only.is_some() || self.expanded.contains(&g))
+    }
     pub(super) fn shows(&self, group: Group) -> bool {
         self.only.is_none_or(|only| only == group)
     }
@@ -284,6 +301,7 @@ impl Navigation {
             scroll: Default::default(),
             keys,
             modified: false,
+            system_menu_touched: false,
             expanded: Group::ALL
                 .iter()
                 .copied()
@@ -335,7 +353,7 @@ impl Settings {
             return div();
         }
         let fold = self.nav.only.is_none();
-        let open = !fold || self.nav.expanded.contains(&g);
+        let open = self.nav.open(g);
         let header = div()
             .w_full()
             .border_b_1()
@@ -349,6 +367,9 @@ impl Settings {
             .px(theme::INSET)
             .py(theme::GAP);
         div()
+            .when(g == Group::MenuItems && open, |d| {
+                d.flex().flex_col().flex_grow().flex_shrink_0()
+            })
             .child(if fold {
                 div().child(
                     header
@@ -358,6 +379,9 @@ impl Settings {
                         .child(icon(if open { "down" } else { "chevron" }).size(px(14.)))
                         .child(g.title())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if g == Group::SystemMenu {
+                                this.nav.system_menu_touched = true;
+                            }
                             if !this.nav.expanded.remove(&g) {
                                 this.nav.expanded.insert(g);
                             }
@@ -373,7 +397,13 @@ impl Settings {
     fn hits(&self, q: &str, cx: &Context<Self>) -> Vec<(Group, String, Option<String>)> {
         let mut hits = matching_groups(q)
             .into_iter()
-            .map(|hit| (hit.group, hit.label.to_owned(), None))
+            .map(|hit| {
+                (
+                    hit.group,
+                    hit.label.to_owned(),
+                    (hit.group == Group::MenuItems).then(|| hit.label.to_owned()),
+                )
+            })
             .collect::<Vec<_>>();
         let commands = crate::commands::shortcuts::catalog();
         let current = self.shortcuts(&commands, cx);
@@ -407,6 +437,27 @@ impl Settings {
     ) {
         self.navigate(g.category(), w, cx);
         self.nav.only = Some(g);
+        if g == Group::MenuItems {
+            let title = key.as_deref().unwrap_or(tr("菜单布局"));
+            let tab = if [
+                "应用管理",
+                "原生扩展",
+                "第三方应用",
+                "添加打开方式",
+                "添加应用",
+                "自定义命令",
+                "添加命令",
+                "应用命令",
+            ]
+            .into_iter()
+            .any(|name| tr(name) == title)
+            {
+                1
+            } else {
+                0
+            };
+            self.studio_tab(tab, cx)
+        }
         if g == Group::Keys {
             self.nav.modified = false;
             self.nav
@@ -458,6 +509,9 @@ impl Settings {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.zone_key(e, w, cx) {
+            return;
+        }
         let key = e.keystroke.unparse();
         if self.keys.capturing() || e.is_held {
             return;
@@ -499,6 +553,9 @@ impl Settings {
                                 .update(cx, |field, cx| field.set_value("", w, cx));
                         }
                         this.nav.scroll.set_offset(Default::default());
+                        if group == Group::SystemMenu {
+                            this.nav.system_menu_touched = true;
+                        }
                         this.nav.expanded.insert(group);
                     }
                     cx.notify();

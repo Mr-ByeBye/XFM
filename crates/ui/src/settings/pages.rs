@@ -2,8 +2,28 @@ use super::*;
 
 use xfm_core::tr;
 
+fn setting_switch(
+    id: &'static str,
+    checked: bool,
+    change: fn(bool) -> Change,
+    cx: &Context<Settings>,
+) -> Switch {
+    Switch::new(id)
+        .small()
+        .checked(checked)
+        .on_click(cx.listener(move |this, value, window, cx| {
+            this.apply(change(*value), window, cx);
+        }))
+}
+
 impl Settings {
-    pub(super) fn controls(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn controls(
+        &self,
+        main: &Workspace,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let t = &main.toolbar_settings;
         match self.category {
             Category::Appearance => self.appearance(main, p, cx),
@@ -22,24 +42,24 @@ impl Settings {
                                 "显示第一个弹性间隔前的按钮名称, 没有间隔时适用于全部按钮",
                             ),
                             p,
-                            Switch::new("toolbar-left-labels")
-                                .small()
-                                .checked(t.left_labels)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::ToolbarLeftLabels(*checked), window, cx);
-                                })),
+                            setting_switch(
+                                "toolbar-left-labels",
+                                t.left_labels,
+                                Change::ToolbarLeftLabels,
+                                cx,
+                            ),
                         ))
                         .child(divider(p))
                         .child(setting_row(
                             xfm_core::tr("右侧工具栏显示文字"),
                             xfm_core::tr("显示第一个弹性间隔后的按钮名称"),
                             p,
-                            Switch::new("toolbar-right-labels")
-                                .small()
-                                .checked(t.right_labels)
-                                .on_click(cx.listener(|this, checked, window, cx| {
-                                    this.apply(Change::ToolbarRightLabels(*checked), window, cx);
-                                })),
+                            setting_switch(
+                                "toolbar-right-labels",
+                                t.right_labels,
+                                Change::ToolbarRightLabels,
+                                cx,
+                            ),
                         ))
                         .child(divider(p))
                         .child(setting_row(
@@ -66,7 +86,7 @@ impl Settings {
             }
             Category::Operations => self.operations(p, cx, main),
             Category::Headers => self.header_settings(),
-            Category::Menu => self.menu(main, p, cx),
+            Category::Menu => self.menu(main, p, window, cx),
             Category::Integration => self.integration_controls(p, cx),
             Category::Keys => self.key_controls(p, cx),
             Category::Backup => {
@@ -140,7 +160,6 @@ impl Settings {
         let prefs = &main.desktop;
         let system_file_icons = main.system_file_icons();
         let macos = main.macos_settings;
-        let appearances = [Appearance::System, Appearance::Light, Appearance::Dark];
         div()
             .child(self.section(Group::General, p, cx, || {
                 let rows = div()
@@ -183,12 +202,12 @@ impl Settings {
                             tr("隐藏快捷方式扩展名"),
                             tr("仅在列表中隐藏 .lnk, 重命名和文件操作仍使用原名"),
                             p,
-                            Switch::new("hide-lnk")
-                                .small()
-                                .checked(prefs.view.hide_lnk_extension)
-                                .on_click(cx.listener(|this, checked, w, cx| {
-                                    this.apply(Change::HideShortcutExtension(*checked), w, cx);
-                                })),
+                            setting_switch(
+                                "hide-lnk",
+                                prefs.view.hide_lnk_extension,
+                                Change::HideShortcutExtension,
+                                cx,
+                            ),
                         ))
                     })
                     .child(divider(p))
@@ -231,50 +250,31 @@ impl Settings {
                 })
             }))
             .child(self.section(Group::Window, p, cx, || {
-                div()
-                    .child(setting_row(
-                        xfm_core::tr("窗口外观"),
-                        xfm_core::tr("应用于 XFM 的所有窗口"),
-                        p,
-                        RadioGroup::horizontal("window-appearance")
-                            .children(
-                                appearances.map(|item| {
-                                    Radio::new(item.label()).small().label(item.label())
-                                }),
-                            )
-                            .selected_index(
-                                appearances.iter().position(|item| *item == main.appearance),
-                            )
-                            .on_click(cx.listener(move |this, index, window, cx| {
-                                if let Some(&value) = appearances.get(*index) {
-                                    this.apply(Change::Appearance(value), window, cx);
-                                }
-                            })),
-                    ))
+                self.lighting_rows(main, p, cx)
                     .when(cfg!(target_os = "macos"), |rows| {
                         rows.child(divider(p))
                             .child(setting_row(
                                 xfm_core::tr("在标题栏显示完整路径"),
                                 xfm_core::tr("关闭后显示当前文件夹名称"),
                                 p,
-                                Switch::new("mac-title-path")
-                                    .small()
-                                    .checked(macos.title_path)
-                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                        this.apply(Change::MacTitlePath(*checked), window, cx);
-                                    })),
+                                setting_switch(
+                                    "mac-title-path",
+                                    macos.title_path,
+                                    Change::MacTitlePath,
+                                    cx,
+                                ),
                             ))
                             .child(divider(p))
                             .child(setting_row(
                                 xfm_core::tr("标题栏显示文件夹图标"),
                                 xfm_core::tr("使用 macOS 的窗口文件夹图标"),
                                 p,
-                                Switch::new("mac-folder-icon")
-                                    .small()
-                                    .checked(macos.title_folder_icon)
-                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                        this.apply(Change::MacFolderIcon(*checked), window, cx);
-                                    })),
+                                setting_switch(
+                                    "mac-folder-icon",
+                                    macos.title_folder_icon,
+                                    Change::MacFolderIcon,
+                                    cx,
+                                ),
                             ))
                     })
                     .when(cfg!(windows), |rows| {
@@ -304,36 +304,36 @@ impl Settings {
                                 xfm_core::tr("在标题栏显示路径"),
                                 xfm_core::tr("显示当前活动标签页的完整目录路径"),
                                 p,
-                                Switch::new("title-path")
-                                    .small()
-                                    .checked(main.windows_title_path)
-                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                        this.apply(Change::TitlePath(*checked), window, cx);
-                                    })),
+                                setting_switch(
+                                    "title-path",
+                                    main.windows_title_path,
+                                    Change::TitlePath,
+                                    cx,
+                                ),
                             ))
                             .child(divider(p))
                             .child(setting_row(
                                 tr("隐藏顶部文字导航栏"),
                                 tr("隐藏文件, 操作, 视图和导航菜单, 保留工具栏和快捷键"),
                                 p,
-                                Switch::new("hide-text-menu")
-                                    .small()
-                                    .checked(main.windows_hide_menu)
-                                    .on_click(cx.listener(|this, checked, w, cx| {
-                                        this.apply(Change::HideMenu(*checked), w, cx);
-                                    })),
+                                setting_switch(
+                                    "hide-text-menu",
+                                    main.windows_hide_menu,
+                                    Change::HideMenu,
+                                    cx,
+                                ),
                             ))
                             .when(main.windows_hide_menu && main.windows_title_path, |rows| {
                                 rows.child(divider(p)).child(child_setting(
                                     tr("标题栏路径靠左显示"),
                                     tr("将当前路径显示在标题栏图标右侧"),
                                     p,
-                                    Switch::new("title-path-left")
-                                        .small()
-                                        .checked(main.windows_title_path_left)
-                                        .on_click(cx.listener(|this, checked, w, cx| {
-                                            this.apply(Change::TitlePathLeft(*checked), w, cx);
-                                        })),
+                                    setting_switch(
+                                        "title-path-left",
+                                        main.windows_title_path_left,
+                                        Change::TitlePathLeft,
+                                        cx,
+                                    ),
                                 ))
                             })
                             .child(divider(p))
@@ -341,12 +341,12 @@ impl Settings {
                                 xfm_core::tr("在任务栏显示文件夹名称"),
                                 xfm_core::tr("使用活动标签页的文件夹名称作为任务栏标题"),
                                 p,
-                                Switch::new("taskbar-folder-name")
-                                    .small()
-                                    .checked(main.windows_taskbar_folder_name)
-                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                        this.apply(Change::TaskbarFolderName(*checked), window, cx);
-                                    })),
+                                setting_switch(
+                                    "taskbar-folder-name",
+                                    main.windows_taskbar_folder_name,
+                                    Change::TaskbarFolderName,
+                                    cx,
+                                ),
                             ))
                             .child(divider(p))
                             .child(setting_row(
@@ -416,12 +416,7 @@ impl Settings {
                 icon_label,
                 xfm_core::tr("单击恢复窗口, 右键可退出 XFM"),
                 p,
-                Switch::new("tray-icon")
-                    .small()
-                    .checked(tray)
-                    .on_click(cx.listener(|this, value, window, cx| {
-                        this.apply(Change::TrayIcon(*value), window, cx)
-                    })),
+                setting_switch("tray-icon", tray, Change::TrayIcon, cx),
             ))
             .child(divider(p))
             .child(child_setting(
@@ -586,12 +581,7 @@ impl Settings {
                     xfm_core::tr("显示文件列表滚动条"),
                     xfm_core::tr("内容超出可见区域时显示, 详情视图可用 Shift + 滚轮横向滚动"),
                     p,
-                    Switch::new("file-list-scrollbar")
-                        .small()
-                        .checked(main.file_scrollbar)
-                        .on_click(cx.listener(|this, checked, window, cx| {
-                            this.apply(Change::FileScrollbar(*checked), window, cx);
-                        })),
+                    setting_switch("file-list-scrollbar", main.file_scrollbar, Change::FileScrollbar, cx),
                 ))
         ))
         .child(self.section(Group::Photos,p,cx,||div()
@@ -605,23 +595,21 @@ impl Settings {
         let rename_policy = main.rename_policy;
         div().child(self.section(Group::Rename,p,cx,||div()
             .child(setting_row(tr("直接新建文件夹"),tr("创建后就地重命名, 批量创建可从新建文件对话框切换到文件夹"),p,
-                Switch::new("direct-folder").small().checked(main.desktop.direct_folder)
-                .on_click(cx.listener(|this,v,w,cx| this.apply(Change::DirectFolder(*v), w,cx)))))
+                setting_switch("direct-folder", main.desktop.direct_folder, Change::DirectFolder, cx)))
             .child(divider(p))
             .child(setting_row(tr("慢速双击重命名"),tr("单选文件或文件夹后, 稍等再单击名称, 双击仍然打开"),p,
-                Switch::new("click-rename").small().checked(main.desktop.click_rename)
-                .on_click(cx.listener(|this,v,w,cx| this.apply(Change::ClickRename(*v), w,cx)))))
+                setting_switch("click-rename", main.desktop.click_rename, Change::ClickRename, cx)))
             .child(divider(p))
             .child(setting_row(
                     xfm_core::tr("重命名时分开编辑扩展名"),
                     xfm_core::tr("关闭后, 按 F2 可直接编辑完整文件名"),
                     p,
-                    Switch::new("separate-extension")
-                        .small()
-                        .checked(self.owner.upgrade().is_none_or(|o| o.read(cx).desktop.separate_extension))
-                        .on_click(cx.listener(|this, checked, w, cx| {
-                            this.apply(Change::SeparateExtension(*checked), w, cx);
-                        })),
+                    setting_switch(
+                        "separate-extension",
+                        self.owner.upgrade().is_none_or(|o| o.read(cx).desktop.separate_extension),
+                        Change::SeparateExtension,
+                        cx,
+                    ),
                 ))
                 .child(divider(p))
             .child(setting_group(xfm_core::tr("重命名遇到非法字符时")).child(
@@ -676,20 +664,19 @@ impl Settings {
                     tr("复制后校验"),
                     tr("提交前读取源文件和副本并比对 SHA-256, 适用于普通文件和文件夹, 会增加读取量"),
                     p,
-                    Switch::new("verify-copy").small().checked(desktop.verify_copy)
-                        .on_click(cx.listener(|this, checked, w, cx| {
-                            this.apply(Change::VerifyCopy(*checked), w, cx)
-                        })),
+                    setting_switch("verify-copy", desktop.verify_copy, Change::VerifyCopy, cx),
                 ))
                 .map(|page| page.child(divider(p))
                 .child(setting_row(
                     tr("后台传输完成通知"),
                     tr(if cfg!(windows){"窗口在后台时提醒复制或移动结果, 关闭托盘图标时改为闪烁任务栏"}else{"窗口在后台时通过程序坞提醒复制或移动结果"}),
                     p,
-                    Switch::new("transfer-notifications").small().checked(desktop.transfer_notifications)
-                        .on_click(cx.listener(|this, checked, w, cx| {
-                            this.apply(Change::TransferNotifications(*checked), w, cx)
-                        })),
+                    setting_switch(
+                        "transfer-notifications",
+                        desktop.transfer_notifications,
+                        Change::TransferNotifications,
+                        cx,
+                    ),
                 )))
                 .when(cfg!(windows), |page| page.child(divider(p))
                 .child(setting_row(
@@ -749,13 +736,8 @@ impl Settings {
                                     .child(xfm_core::tr("远程删除始终确认, 无法回收时不会自动永久删除")),
                             );
                         let rows = rows.child(group).child(divider(p));
-                        let flags=owner.read(cx).desktop.skip_delete_prompt;
-                        let rows=rows.child(setting_group(xfm_core::tr("删除前确认")).child(div().flex().flex_wrap().gap_4().children(modes.map(|mode|{
-                            div().flex().items_center().gap_2().child(Switch::new(("delete-before",mode as usize)).small().checked(!flags[mode as usize]).on_click(cx.listener(move|s,on:&bool,w,cx|{
-                                if !*on && mode!=xfm_core::DeleteMode::Recycle {s.ask(Confirm::Skip(mode),cx)} else {s.apply(Change::SkipPrompt(mode,!*on),w,cx)}
-                            }))).child(mode.label())
-                        })))).child(divider(p));
-                        let rows = rows.child(setting_row(xfm_core::tr("回收非空文件夹时确认"),xfm_core::tr("永久或快速删除非空文件夹, 以及无法判断是否为空时始终确认"),p,Switch::new("protect-folder").small().checked(!owner.read(cx).desktop.allow_nonempty_without_prompt).on_click(cx.listener(|s,on:&bool,w,cx|s.apply(Change::ProtectFolders(*on),w,cx))))).child(divider(p));
+                        let rows = rows.child(self.delete_prompts(main, p, cx)).child(divider(p));
+                        let rows = rows.child(setting_row(xfm_core::tr("回收非空文件夹时确认"),xfm_core::tr("永久或快速删除非空文件夹, 以及无法判断是否为空时始终确认"),p,setting_switch("protect-folder", !owner.read(cx).desktop.allow_nonempty_without_prompt, Change::ProtectFolders, cx))).child(divider(p));
                         let rows = rows.child(setting_row(
                             xfm_core::tr("删除确认键"),
                             xfm_core::tr("适用于全部三种删除方式, Esc 取消"),
@@ -771,22 +753,24 @@ impl Settings {
                             xfm_core::tr("移动前确认"),
                             xfm_core::tr(if cfg!(windows) {"关闭后本窗口发起的移动直接排队, 同名冲突仍会提示"} else {"关闭后本窗口发起的移动直接排队, 外部剪切和同名冲突仍会提示"}),
                             p,
-                            Switch::new("confirm-move").small()
-                                .checked(owner.read(cx).desktop.confirm_move)
-                                .on_click(cx.listener(|this, checked, w, cx| {
-                                    this.apply(Change::ConfirmMove(*checked), w, cx);
-                                })),
+                            setting_switch(
+                                "confirm-move",
+                                owner.read(cx).desktop.confirm_move,
+                                Change::ConfirmMove,
+                                cx,
+                            ),
                         )).child(divider(p));
                         #[cfg(windows)]
                         let rows = rows.child(setting_row(
                             xfm_core::tr("外部剪切到本机同盘时确认"),
                             xfm_core::tr("适用于其他窗口或应用的剪切, 跨盘或无法确认时仍提示"),
                             p,
-                            Switch::new("confirm-external-same-volume").small()
-                                .checked(owner.read(cx).desktop.confirm_external_same_volume)
-                                .on_click(cx.listener(|this, checked, w, cx| {
-                                    this.apply(Change::ConfirmExternalSameVolume(*checked), w, cx);
-                                })),
+                            setting_switch(
+                                "confirm-external-same-volume",
+                                owner.read(cx).desktop.confirm_external_same_volume,
+                                Change::ConfirmExternalSameVolume,
+                                cx,
+                            ),
                         )).child(divider(p));
                         return rows;
                     }
@@ -795,11 +779,9 @@ impl Settings {
         ))
         .child(self.page_link(Category::Menu,cx))
     }
-    fn menu(&self, main: &Workspace, p: Palette, cx: &Context<Self>) -> Div {
+    fn menu(&self, main: &Workspace, p: Palette, window: &Window, cx: &Context<Self>) -> Div {
         let macos = main.macos_settings;
-        let page = div();
-        #[cfg(windows)]
-        let page = page.child(self.section(Group::MenuItems, p, cx, || self.menu_controls(p, cx)));
+        let page = div().flex().flex_col().flex_grow().flex_shrink_0();
         page.child(self.section(Group::SystemMenu, p, cx, || {
             div()
                 .when(cfg!(target_os = "macos"), |rows| {
@@ -824,7 +806,6 @@ impl Settings {
                         Switch::new("mac-menu-terminal")
                             .small()
                             .checked(macos.show_terminal)
-                            .disabled(!macos.native_menu)
                             .on_click(cx.listener(|this, checked, window, cx| {
                                 this.apply(Change::MacTerminal(*checked), window, cx);
                             })),
@@ -834,38 +815,38 @@ impl Settings {
                 .when(cfg!(windows), |rows| {
                     rows.child(setting_row(
                         xfm_core::tr("使用 Windows 原生右键菜单"),
-                        xfm_core::tr("启用后由 Windows 排列菜单, 关闭后使用上方布局"),
+                        xfm_core::tr("启用后由 Windows 排列菜单, 关闭后使用 XFM 布局"),
                         p,
-                        Switch::new("windows-native-menu")
-                            .small()
-                            .checked(main.windows_native_menu)
-                            .on_click(cx.listener(|this, checked, window, cx| {
-                                this.apply(Change::WindowsNativeMenu(*checked), window, cx)
-                            })),
+                        setting_switch(
+                            "windows-native-menu",
+                            main.windows_native_menu,
+                            Change::WindowsNativeMenu,
+                            cx,
+                        ),
                     ))
                     .child(divider(p))
                     .child(setting_row(
                         xfm_core::tr("完整 Windows 菜单跟随 XFM 主题"),
                         xfm_core::tr("仅影响原生菜单, 包括手动打开的完整 Windows 菜单"),
                         p,
-                        Switch::new("shell-menu-theme")
-                            .small()
-                            .checked(main.windows_shell_menu_follows_theme)
-                            .on_click(cx.listener(|this, checked, window, cx| {
-                                this.apply(Change::ShellMenuTheme(*checked), window, cx);
-                            })),
+                        setting_switch(
+                            "shell-menu-theme",
+                            main.windows_shell_menu_follows_theme,
+                            Change::ShellMenuTheme,
+                            cx,
+                        ),
                     ))
                     .child(divider(p))
                     .child(setting_row(
                         xfm_core::tr("在右键菜单显示终端"),
                         xfm_core::tr("可在当前目录打开 CMD 或 PowerShell"),
                         p,
-                        Switch::new("shell-terminals")
-                            .small()
-                            .checked(main.windows_shell_terminals)
-                            .on_click(cx.listener(|this, checked, window, cx| {
-                                this.apply(Change::ShellTerminals(*checked), window, cx);
-                            })),
+                        setting_switch(
+                            "shell-terminals",
+                            main.windows_shell_terminals,
+                            Change::ShellTerminals,
+                            cx,
+                        ),
                     ))
                     .child(divider(p))
                 })
@@ -876,9 +857,9 @@ impl Settings {
                 d.child(self.section(Group::MenuHealth, p, cx, || self.menu_health(main, p, cx)));
             d
         })
-        .when(cfg!(target_os = "macos"), |page| {
-            page.child(self.section(Group::MenuItems, p, cx, || self.menu_controls(p, cx)))
-        })
+        .child(self.section(Group::MenuItems, p, cx, || {
+            self.menu_controls(p, window, cx)
+        }))
     }
     fn result_settings(&self, t: &ToolbarSettings, p: Palette, cx: &Context<Self>) -> Div {
         div()
@@ -886,14 +867,12 @@ impl Settings {
                 tr("独立显示搜索结果"),
                 tr("关闭时在当前标签页显示结果, 切换会改变当前搜索的显示区域"),
                 p,
-                Switch::new("separate-results")
-                    .small()
-                    .checked(t.separate_results)
-                    .on_click(
-                        cx.listener(|this, v, w, cx| {
-                            this.apply(Change::SeparateResults(*v), w, cx)
-                        }),
-                    ),
+                setting_switch(
+                    "separate-results",
+                    t.separate_results,
+                    Change::SeparateResults,
+                    cx,
+                ),
             ))
             .child(divider(p))
             .child(self.position_row(false, t.positions().results, p, cx))

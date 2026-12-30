@@ -1,4 +1,8 @@
-//! 定向查询只使用明确支持的已注册处理器, 不从输入解析 CLSID, 不读取或执行注册表命令行
+//! 定向查询只使用当前选区的已注册处理器, 不从输入解析 CLSID, 不读取或执行注册表命令行
+pub(super) mod cascade;
+mod discovery;
+pub(super) mod origin;
+mod package;
 use super::*;
 use windows::Win32::{
     System::{
@@ -15,9 +19,9 @@ fn registration(source: PinnedHandler) -> Option<(u128, &'static str)> {
     match source {
         PinnedHandler::Bandizip => Some((0x5b69a6b4_393b_459c_8ebb_214237a9e7ac, "AABdzCtx")),
         PinnedHandler::SevenZip => Some((0x23170f69_40c1_278a_1000_000100020000, "7-Zip")),
-        PinnedHandler::WinRar => Some((0xb41db860_8ee4_11d2_9906_e49fadc173ca, "WinRAR")),
+        PinnedHandler::WinRar => Some((0xb41db860_64e4_11d2_9906_e49fadc173ca, "WinRAR")),
         // 发送到依赖系统菜单站点, 查询 AllFilesystemObjects 还会加载无关扩展
-        PinnedHandler::SendTo => None,
+        PinnedHandler::SendTo | PinnedHandler::Registered(_) => None,
     }
 }
 
@@ -61,12 +65,83 @@ fn class_key(class: &str, handler: &str, name: &str) -> Option<Key> {
     Some(key)
 }
 
+// 仅在打开扩展选择器或按需获取图标时读取. 不加载注册的 DLL, 不扫描磁盘
+fn registered_path(source: PinnedHandler) -> Option<PathBuf> {
+    let (id, handler) = registration(source)?;
+    let cls = GUID::from_u128(id);
+    let name = format!("{{{cls:?}}}");
+    if !policy_allows(&name) {
+        return None;
+    }
+    class_key("*", handler, &name).or_else(|| class_key("Directory", handler, &name))?;
+    local_dll(&name)
+}
+
+fn local_dll(name: &str) -> Option<PathBuf> {
+    let dll = CLASSES_ROOT
+        .open(format!(r"CLSID\{name}\InprocServer32"))
+        .ok()?
+        .get_string("")
+        .ok()?;
+    let dll = PathBuf::from(dll.trim().trim_matches('"'));
+    if !dll.extension()?.eq_ignore_ascii_case("dll") {
+        return None;
+    }
+    crate::menu_apps::discovery::local_file(&dll).then_some(dll)
+}
+
+pub(crate) fn registered() -> Vec<PinnedHandler> {
+    use PinnedHandler::*;
+    [Bandizip, SevenZip, WinRar]
+        .into_iter()
+        .filter(|s| registered_path(*s).is_some())
+        .collect()
+}
+
+pub(crate) fn application(source: PinnedHandler) -> Option<PathBuf> {
+    let exe = match source {
+        PinnedHandler::Bandizip => "Bandizip.exe",
+        PinnedHandler::SevenZip => "7zFM.exe",
+        PinnedHandler::WinRar => "WinRAR.exe",
+        PinnedHandler::SendTo | PinnedHandler::Registered(_) => return None,
+    };
+    let path = registered_path(source)?.with_file_name(exe);
+    crate::menu_apps::discovery::candidate(&path).then_some(path)
+}
+
+pub(crate) fn branch_application(label: &str) -> Option<PathBuf> {
+    discovery::icon(label).or_else(|| package::icon(label))
+}
+
+pub(super) fn package_for(
+    paths: &[PathBuf],
+    label: &str,
+    source: PinnedHandler,
+    blocked: &[String],
+) -> Option<GUID> {
+    if matches!(source, PinnedHandler::Registered(_)) {
+        return package::resolve(label, &discovery::Selection::inspect(paths)?, blocked);
+    }
+    cascade::package(source, blocked)
+}
+
 pub(super) fn context(
     hwnd: HWND,
     paths: &[PathBuf],
     source: PinnedHandler,
     blocked: &[String],
+    cascade: Option<&str>,
 ) -> Option<IContextMenu> {
+    if matches!(source, PinnedHandler::Registered(_)) {
+        let selection = discovery::Selection::inspect(paths)?;
+        let candidate = discovery::classic(&selection, cascade?, blocked)?;
+        return initialize(
+            hwnd,
+            paths,
+            candidate.class,
+            Some(HKEY(candidate.key.as_raw())),
+        );
+    }
     if !eligible(paths, source, blocked) {
         return None;
     }
@@ -100,12 +175,20 @@ pub(super) fn context(
         (Some(key), None) | (None, Some(key)) => Some(HKEY(key.as_raw())),
         _ => None,
     };
+    initialize(hwnd, paths, cls, key)
+}
+
+fn initialize(hwnd: HWND, paths: &[PathBuf], cls: GUID, key: Option<HKEY>) -> Option<IContextMenu> {
     let data: IDataObject = items_ui_object(hwnd, paths).ok()?;
+    initialize_with_data(&data, cls, key)
+}
+
+fn initialize_with_data(data: &IDataObject, cls: GUID, key: Option<HKEY>) -> Option<IContextMenu> {
     // 仅在已初始化 OLE 的隔离宿主 STA 调用, 数据对象和只读类键保持有效直到初始化返回
     // 同一 STA 负责查询, 处理子菜单消息和释放接口
     unsafe {
         let init: IShellExtInit = CoCreateInstance(&cls, None, CLSCTX_INPROC_SERVER).ok()?;
-        init.Initialize(None, &data, key).ok()?;
+        init.Initialize(None, data, key).ok()?;
         init.cast().ok()
     }
 }
