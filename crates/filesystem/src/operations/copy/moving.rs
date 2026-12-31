@@ -280,8 +280,8 @@ pub(in crate::operations) fn run(
                 return Err(changed(xfm_core::tr("项目已更改或目标已存在"), &target));
             }
             let kind = ConflictKind::between(stamp.kind, other.kind);
-            let action = if let Some(&decision) = worker.answers.get(&kind) {
-                decision
+            let action = if let Some(answer) = worker.answers.get(&kind) {
+                answer.decision
             } else {
                 // 移动不允许覆盖或合并, 避免部分移动后丢失源项目
                 let answer = (worker.conflict)(&Conflict {
@@ -290,12 +290,13 @@ pub(in crate::operations) fn run(
                     target: ConflictItem::new(target.clone(), other),
                 });
                 if answer.repeat {
-                    worker.answers.insert(kind, answer.decision);
+                    worker.answers.insert(kind, answer);
                 }
                 answer.decision
             };
             match action {
                 Decision::Skip => {
+                    control.record_skip(path, &target);
                     worker.report.skipped += 1;
                     control.update(|p| p.processed_files = index as u64 + 1);
                     continue;

@@ -506,6 +506,9 @@ impl Workspace {
             tabs: pane.tabs.iter().map(|tab| tab.snapshot()).collect(),
             current: pane.current,
             collapsed_groups: pane.collapsed_groups.clone(),
+            line_groups: pane.line.snapshot(&pane.tabs),
+            group_last: pane.line.recent_snapshot(&pane.tabs),
+            tree_pins: pane.line.tree_pins.clone(),
             columns: pane.column_weights,
         })
     }

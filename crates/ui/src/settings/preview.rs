@@ -221,51 +221,28 @@ impl Settings {
             System => (1, tr("独立窗口使用系统界面, 固定窗格内嵌 Quick Look")),
             Xfm => (2, tr("保留 XFM 工具栏和信息面板, 必要时内嵌 Quick Look")),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::GAP)
-            .p(theme::INSET)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(theme::GAP)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr("预览引擎")),
-                    )
-                    .child(
-                        RadioGroup::horizontal("mac-preview-engine")
-                            .children([tr("智能选择"), tr("系统 Quick Look"), tr("XFM 内置")])
-                            .selected_index(Some(selected))
-                            .on_click(cx.listener(move |this, index, window, cx| {
-                                if let Some(&mac_engine) = [Smart, System, Xfm].get(*index)
-                                    && mac_engine != preview.mac_engine
-                                {
-                                    this.apply(
-                                        Change::Preview(PreviewSettings {
-                                            mac_engine,
-                                            ..preview
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_size(theme::SMALL_TEXT)
-                    .text_color(p.muted)
-                    .child(hint),
-            )
+        radio_row(
+            tr("预览引擎"),
+            hint,
+            p,
+            RadioGroup::horizontal("mac-preview-engine")
+                .children([tr("智能选择"), tr("系统 Quick Look"), tr("XFM 内置")])
+                .selected_index(Some(selected))
+                .on_click(cx.listener(move |this, index, window, cx| {
+                    if let Some(&mac_engine) = [Smart, System, Xfm].get(*index)
+                        && mac_engine != preview.mac_engine
+                    {
+                        this.apply(
+                            Change::Preview(PreviewSettings {
+                                mac_engine,
+                                ..preview
+                            }),
+                            window,
+                            cx,
+                        );
+                    }
+                })),
+        )
     }
 
     fn network_preferences(&self, preview: PreviewSettings, p: Palette, cx: &Context<Self>) -> Div {

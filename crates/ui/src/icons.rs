@@ -119,6 +119,7 @@ color_assets!(
     "star",
     "sun",
     "swap",
+    "tab-groups",
     "tab-left",
     "tab-list",
     "tab-right",
@@ -298,6 +299,10 @@ const ICONS: &[(&str, &str)] = &[
     ("window-maximize", "M5 5h14v14H5z"),
     ("window-restore", "M5 8h11v11H5zM8 8V5h11v11h-3"),
     ("chevron", "m9 5 7 7-7 7"),
+    (
+        "tab-groups",
+        "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+    ),
     ("tab-left", "m15 5-7 7 7 7"),
     (
         "tree",
@@ -427,8 +432,15 @@ const ICONS: &[(&str, &str)] = &[
     ("address", "M4 7h16v10H4zm3 5h.1m3 0h7"),
 ];
 
+// 组首双箭头以蒙版复用组色, 避免每帧绘制路径
+pub(crate) const LINE_GRIP: &str = "xfm/line-grip.svg";
+const LINE_GRIP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M7 3.5 2.5 8 7 12.5M13.5 3.5 9 8l4.5 4.5"/></svg>"#;
+
 impl AssetSource for XfmAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == LINE_GRIP {
+            return Ok(Some(Cow::Borrowed(LINE_GRIP_SVG)));
+        }
         if path.starts_with("xfm/color/") {
             return Ok(COLORS
                 .iter()
@@ -466,6 +478,7 @@ impl AssetSource for XfmAssets {
             ICONS
                 .iter()
                 .map(|(name, _)| format!("xfm/{name}.svg").into())
+                .chain(std::iter::once(LINE_GRIP.into()))
                 .collect()
         } else {
             Vec::new()
@@ -828,6 +841,23 @@ mod color_icon_tests {
             );
         }
     }
+    #[test]
+    fn line_grip_is_a_small_reusable_mask() {
+        let data = XfmAssets.load(LINE_GRIP).unwrap().unwrap();
+        let tree = resvg::usvg::Tree::from_data(&data, &Default::default()).unwrap();
+        assert_eq!((tree.size().width(), tree.size().height()), (16., 16.));
+        let mut pixels = resvg::tiny_skia::Pixmap::new(32, 32).unwrap();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(2., 2.),
+            &mut pixels.as_mut(),
+        );
+        for x in [5, 18] {
+            assert!(pixels.pixel(x, 16).unwrap().alpha() > 200);
+            assert!(pixels.pixel(x + 6, 16).unwrap().alpha() < 80);
+        }
+    }
+
     #[test]
     fn every_action_has_a_color_icon() {
         for &(name, _) in ICONS {

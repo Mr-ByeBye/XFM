@@ -4,9 +4,8 @@ fn file(s: &str) -> Entry {
     let path = PathBuf::from(s);
     Entry {
         details: Default::default(),
-        extension: path.extension().map(ToOwned::to_owned),
+        label: Default::default(),
         path,
-        name: s.into(),
         kind: Kind::File,
         symlink: false,
         hidden: false,
@@ -113,10 +112,10 @@ fn folder_patterns_separate_files_directories_and_legacy_exclusions() {
 fn attribute_only_and_combined_filters() {
     let mut opts = FolderOptions::default();
     let mut item = file("x.pdf");
-    item.details.attributes = Some(crate::Attributes {
+    item.details.set_attributes(Some(crate::Attributes {
         readonly: true,
         ..Default::default()
-    });
+    }));
     opts.attributes[0] = 1 | 2;
     assert!(opts.accepts(&item));
     assert!(!opts.accepts(&file("x.pdf")));

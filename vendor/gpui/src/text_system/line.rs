@@ -26,6 +26,9 @@ pub struct DecorationRun {
     pub strikethrough: Option<StrikethroughStyle>,
 }
 
+// 单色文本只有一段, 富文本超过内联容量时自动扩展, 不限制样式段数
+pub(super) type DecorationRuns = SmallVec<[DecorationRun; 4]>;
+
 /// A line of text that has been shaped and decorated.
 #[derive(Clone, Default, Debug, Deref, DerefMut)]
 pub struct ShapedLine {
@@ -34,7 +37,7 @@ pub struct ShapedLine {
     pub(crate) layout: Arc<LineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    pub(crate) decoration_runs: DecorationRuns,
 }
 
 impl ShapedLine {
@@ -114,7 +117,7 @@ pub struct WrappedLine {
     pub(crate) layout: Arc<WrappedLineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    pub(crate) decoration_runs: DecorationRuns,
 }
 
 impl WrappedLine {
@@ -433,6 +436,10 @@ fn paint_line_background(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
+    // 无文字背景时不建立空图层, 也无需再次遍历字形
+    if decoration_runs.iter().all(|run| run.background_color.is_none()) {
+        return Ok(());
+    }
     let line_bounds = Bounds::new(
         origin,
         size(

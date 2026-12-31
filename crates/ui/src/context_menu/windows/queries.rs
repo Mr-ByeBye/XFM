@@ -325,7 +325,9 @@ impl Workspace {
             || p.inline
             || p.paths.len() != 1
             || p.hit.as_ref().is_none_or(|e| {
-                e.kind != Kind::File || e.symlink || e.details.attributes.is_some_and(|a| a.offline)
+                e.kind != Kind::File
+                    || e.symlink
+                    || e.details.attributes().is_some_and(|a| a.offline)
             })
             || !self.local_menu_list(p.pane)
         {
@@ -364,7 +366,7 @@ impl Workspace {
             || p.paths.len() != 1
             || p.hit
                 .as_ref()
-                .is_none_or(|e| e.symlink || e.details.attributes.is_some_and(|a| a.offline))
+                .is_none_or(|e| e.symlink || e.details.attributes().is_some_and(|a| a.offline))
             || self.privacy.active()
             || !w.is_window_active()
             || !self.local_menu_list(p.pane)

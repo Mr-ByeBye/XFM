@@ -327,6 +327,7 @@ impl DissolvePlan {
                 let row = &self.rows[i];
                 control.check(&row.source)?;
                 let Some(tree) = trees[i].take() else {
+                    control.record_skip(&row.source, &row.target);
                     report.skipped += 1;
                     keep = true;
                     control.update(|p| p.processed_files += 1);

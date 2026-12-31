@@ -74,7 +74,7 @@ fn index<'a>(
     for e in entries {
         check(cancel)?;
         result
-            .entry(e.name.to_string_lossy().to_lowercase())
+            .entry(e.name().to_string_lossy().to_lowercase())
             .or_default()
             .push(e)
     }
@@ -84,7 +84,7 @@ impl Scan<'_> {
     fn pair(&self, a: &Entry, b: &Entry, depth: usize) -> io::Result<Option<Diff>> {
         if [a, b].iter().any(|e| {
             e.symlink
-                || e.details.attributes.is_some_and(|v| v.link || v.offline)
+                || e.details.attributes().is_some_and(|v| v.link || v.offline)
                 || matches!(e.kind, Kind::Other | Kind::Unknown)
         }) {
             return Ok(Some(Diff::Unknown));
@@ -138,7 +138,7 @@ impl Scan<'_> {
                 return Ok(Some(Diff::Unknown));
             }
         }
-        Ok((a.name != b.name).then_some(Diff::Case))
+        Ok((a.name() != b.name()).then_some(Diff::Case))
     }
     fn scan(&self, l: &[Entry], r: &[Entry], depth: usize) -> io::Result<Marks> {
         let mut marks = Marks::new();

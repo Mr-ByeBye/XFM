@@ -561,10 +561,12 @@ impl Batch {
                 "将重命名 {} 个文件和 {} 个文件夹, 包含折叠项",
                 &[(count - folders).to_string(), folders.to_string()],
             );
-            window.open_dialog(cx, move |d, _, _| {
+            let drag =
+                crate::operations::dialog_drag::DialogDrag::named("recursive-rename", true, cx);
+            window.open_dialog(cx, move |d, w, _| {
                 let weak = weak.clone();
                 let plan = plan.clone();
-                d.title(xfm_core::tr("确认递归重命名"))
+                drag.standard(d, w, xfm_core::tr("确认递归重命名"), 480., 176.)
                     .confirm()
                     .child(text.clone())
                     .button_props(
@@ -680,7 +682,13 @@ impl Batch {
                                 format!("{} | {error}", xfm_core::tr("批量重命名未完成")),
                             ),
                         };
-                        main.pane_feedback(target, notice.with_history_warning(warning), cx);
+                        main.pane_feedback(
+                            target,
+                            notice
+                                .with_history_warning(warning)
+                                .with_action(xfm_core::tr("批量重命名")),
+                            cx,
+                        );
                         main.refresh_renamed(&this.paths, main_win, cx);
                         main.next_transfer(main_win, cx);
                         cx.notify();

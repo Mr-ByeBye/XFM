@@ -2,20 +2,10 @@ use super::*;
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
 const NOTICE_TIME: Duration = Duration::from_secs(3);
-const HISTORY_LIMIT: usize = 20;
-
-// 仅保存当前窗口的异常详情和新建草稿, 不保留任务句柄, 也不写入会话
-#[derive(Clone)]
-pub(super) struct Review {
-    details: gpui::SharedString,
-    retry: Option<(PathBuf, CreationDraft)>,
-}
-
-#[derive(Default)]
-pub(super) struct NoticeHistory {
-    next_id: usize,
-    recent: VecDeque<Rc<Review>>,
-}
+mod panel;
+mod records;
+pub(super) use records::NoticeHistory;
+use records::Review;
 
 pub(super) struct FileNotice {
     owner: Option<(PaneId, usize)>,
@@ -23,6 +13,7 @@ pub(super) struct FileNotice {
     pub(super) text: gpui::SharedString,
     pub(super) failed: bool,
     pub(super) review: Option<Rc<Review>>,
+    more: Vec<Review>,
     remaining: Duration,
     started: Option<Instant>,
     dismiss: Option<gpui::Task<()>>,
@@ -36,29 +27,10 @@ impl FileNotice {
             text: text.into(),
             failed: false,
             review: None,
+            more: Vec::new(),
             remaining: NOTICE_TIME,
             started: None,
             dismiss: None,
-        }
-    }
-
-    pub(super) fn warning(text: String) -> Self {
-        let mut notice = Self::finished(text);
-        notice.review = Some(Rc::new(Review {
-            details: notice.text.clone(),
-            retry: None,
-        }));
-        notice
-    }
-
-    pub(super) fn error(summary: String, details: String) -> Self {
-        Self {
-            failed: true,
-            review: Some(Rc::new(Review {
-                details: details.into(),
-                retry: None,
-            })),
-            ..Self::finished(summary)
         }
     }
 
@@ -140,13 +112,10 @@ impl Operations {
     }
 
     pub(super) fn record_notice(&mut self, mut notice: FileNotice) {
-        if let Some(review) = &notice.review {
-            self.notices.recent.push_front(review.clone());
-            self.notices.recent.truncate(HISTORY_LIMIT);
-        }
         self.queue.collapse_failure();
         self.notices.next_id = self.notices.next_id.wrapping_add(1);
         notice.id = self.notices.next_id;
+        self.notices.insert(&mut notice);
         self.message = Some(notice);
     }
 
@@ -466,7 +435,7 @@ impl Workspace {
                         .xsmall()
                         .label(xfm_core::tr("详情"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.file_notice_details(vec![review.clone()], window, cx);
+                            this.file_notice_details(Some(review.clone()), window, cx);
                         })),
                 )
             })
@@ -497,8 +466,7 @@ impl Workspace {
                 ))
                 .tooltip(xfm_core::tr("查看本窗口最近的文件操作提示"))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    let records = this.operations.notices.recent.iter().cloned().collect();
-                    this.file_notice_details(records, window, cx);
+                    this.file_notice_details(None, window, cx);
                 })),
         )
     }
@@ -516,112 +484,25 @@ impl Workspace {
             self.creation_dialog(dir.clone(), draft.kind, draft.source.clone(), w, cx);
         }
     }
-
-    pub(super) fn file_notice_details(
-        &self,
-        records: Vec<Rc<Review>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.privacy.active() {
-            return;
-        }
-        let owner = cx.weak_entity();
-        let parent = window.window_handle();
-        let height = if records.len() > 1 { 440. } else { 250. };
-        crate::tool_window::open(
-            "file-notice",
-            "文件操作详情",
-            [620., height],
-            [380., 200.],
-            window,
-            cx,
-            move |_, cx| {
-                crate::tool_window::content(
-                    move |_, cx| {
-                        let p = theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
-                        let busy = owner
-                            .upgrade()
-                            .is_none_or(|ws| !ws.read(cx).operations.can_drag());
-                        let mut list = div().w_full().min_w_0().flex().flex_col().gap(theme::GAP);
-                        for (i, record) in records.iter().enumerate() {
-                            let details = record.details.clone();
-                            let mut actions = div().flex().items_center().gap(theme::GAP).child(
-                                Button::new(("copy-notice", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(xfm_core::tr("复制详情"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            details.to_string(),
-                                        ));
-                                    }),
-                            );
-                            if record.retry.is_some() {
-                                let item = record.clone();
-                                let target = owner.clone();
-                                actions = actions.child(
-                                    Button::new(("retry-notice", i))
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(busy)
-                                        .label(xfm_core::tr("重新编辑"))
-                                        .on_click(move |_, w, cx| {
-                                            if crate::tool_window::with_main(
-                                                parent,
-                                                &target,
-                                                cx,
-                                                |ws, main, cx| {
-                                                    if !ws.operations.can_drag() {
-                                                        return false;
-                                                    }
-                                                    ws.retry_creation(&item, main, cx);
-                                                    true
-                                                },
-                                            ) == Some(true)
-                                            {
-                                                w.remove_window();
-                                            }
-                                        }),
-                                );
-                            }
-                            list = list.child(
-                                div()
-                                    .py(theme::GAP)
-                                    .pr(theme::INSET)
-                                    .when(i > 0, |d| d.border_t_1().border_color(p.border))
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_none()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .whitespace_normal()
-                                            .child(record.details.clone()),
-                                    )
-                                    .child(actions),
-                            );
-                        }
-                        list.child(
-                            div().flex().justify_end().pt(theme::GAP).child(
-                                Button::new("close-file-notice")
-                                    .small()
-                                    .primary()
-                                    .label(xfm_core::tr("确定"))
-                                    .on_click(|_, w, _| w.remove_window()),
-                            ),
-                        )
-                    },
-                    cx,
-                )
-            },
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_only_seen_records_preserves_identical_new_errors() {
+        let mut ops = Operations::default();
+        ops.record_notice(FileNotice::warning("same".into()));
+        let seen: Vec<_> = ops.notices.recent.iter().cloned().collect();
+        ops.record_notice(FileNotice::warning("same".into()));
+        ops.clear_reviews(&seen);
+        assert_eq!(ops.notices.recent.len(), 1);
+        assert!(ops.notice().is_some());
+        let remaining = ops.notices.recent[0].clone();
+        ops.clear_reviews(&[remaining]);
+        assert!(ops.notices.recent.is_empty() && ops.notice().is_none());
+    }
 
     #[test]
     fn completed_notices_share_one_timeout_and_honor_hover() {
@@ -701,9 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn only_twenty_reviews_survive_dismissal_in_the_originating_window() {
+    fn only_bounded_batches_survive_dismissal_in_the_originating_window() {
         let mut ops = Operations::default();
-        for i in 1..=24 {
+        for i in 1..=records::BATCH_LIMIT + 4 {
             ops.record_notice(FileNotice::warning(format!("跳过 {i}")));
         }
         let draft = CreationDraft {
@@ -721,8 +602,8 @@ mod tests {
         ops.record_notice(FileNotice::finished("完成".into()));
         assert!(!ops.notice().unwrap().can_retry_creation());
         let history = &ops.notices.recent;
-        assert_eq!(history.len(), 20);
-        assert_eq!(history[19].details.as_ref(), "跳过 6");
+        assert_eq!(history.len(), records::BATCH_LIMIT);
+        assert_eq!(history[records::BATCH_LIMIT - 1].details.as_ref(), "跳过 6");
         assert_eq!(history[0].details.as_ref(), details);
         let (dir, draft) = history[0].retry.as_ref().unwrap();
         assert_eq!(dir, Path::new("temporary/test"));

@@ -146,8 +146,7 @@ impl FolderViews {
         for f in entries.iter().take(512).filter(|e| e.kind == Kind::File) {
             total += 1;
             let ext = f
-                .extension
-                .as_deref()
+                .extension()
                 .and_then(|x| x.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();

@@ -37,7 +37,7 @@ impl Cache {
     ) -> Option<&'static str> {
         use xfm_platform::CloudStatus::*;
         #[cfg(target_os = "macos")]
-        if file.details.attributes.is_some_and(|a| a.offline) && !file.symlink {
+        if file.details.attributes().is_some_and(|a| a.offline) && !file.symlink {
             return Some(xfm_core::tr("仅联机"));
         }
         let value = self.cloud[id.index()].get(&file.path)?;
@@ -69,7 +69,7 @@ fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
     #[cfg(target_os = "macos")]
     {
         if !file.symlink
-            && (file.details.attributes.is_some_and(|a| a.offline)
+            && (file.details.attributes().is_some_and(|a| a.offline)
                 || file.path.components().any(|p| {
                     p.as_os_str() == "Mobile Documents" || p.as_os_str() == "CloudStorage"
                 }))
@@ -80,13 +80,16 @@ fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
             return Some(Source::Shortcut);
         }
     }
-    if cfg!(windows) && !file.symlink && file.details.attributes.is_some_and(|a| a.link) {
+    if cfg!(windows) && !file.symlink && file.details.attributes().is_some_and(|a| a.link) {
         return Some(Source::Cloud);
     }
     if cfg!(windows)
         && file.kind == Kind::Directory
         && !file.symlink
-        && !file.details.attributes.is_some_and(|a| a.link || a.offline)
+        && !file
+            .details
+            .attributes()
+            .is_some_and(|a| a.link || a.offline)
         && cols
             .iter()
             .any(|(key, _)| matches!(key, SortKey::Owner | SortKey::ShortName))
@@ -95,14 +98,16 @@ fn source(file: &Entry, cols: &[(SortKey, f32)]) -> Option<Source> {
     }
     if file.kind != Kind::File
         || file.symlink
-        || file.details.attributes.is_some_and(|a| a.link || a.offline)
+        || file
+            .details
+            .attributes()
+            .is_some_and(|a| a.link || a.offline)
     {
         return None;
     }
     let shown = |key| cols.iter().any(|c| c.0 == key);
     let ext = file
-        .extension
-        .as_ref()
+        .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -189,7 +194,7 @@ impl Workspace {
         let jobs = range
             .filter_map(|row| {
                 let file = list.entry(row)?;
-                if cfg!(windows) && !media && !file.details.attributes.is_some_and(|a| a.link) {
+                if cfg!(windows) && !media && !file.details.attributes().is_some_and(|a| a.link) {
                     return None;
                 }
                 let src = source(file, &layout.cells)?;

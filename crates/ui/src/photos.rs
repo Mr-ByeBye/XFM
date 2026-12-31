@@ -411,10 +411,7 @@ mod tests {
         ]
         .map(|(name, kind)| Entry {
             path: name.into(),
-            name: name.into(),
-            extension: std::path::Path::new(name)
-                .extension()
-                .map(ToOwned::to_owned),
+            label: Default::default(),
             kind,
             hidden: name == "hidden.jpg",
             symlink: false,

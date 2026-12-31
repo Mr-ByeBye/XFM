@@ -25,6 +25,7 @@ pub(super) struct Position {
     tree: bool,
     single: Option<PathBuf>,
     manual: bool,
+    pub(super) deferred: bool,
 }
 
 pub(super) struct Wall {
@@ -48,7 +49,8 @@ pub(super) struct Wall {
     pub(super) picks: Picks,
     videos: bool,
     fonts: bool,
-    tree: bool,
+    pub(super) tree: bool,
+    pub(super) deferred: bool,
     manual: bool,
     dragging: Option<f32>,
     wheel: picture::Wheel,
@@ -84,6 +86,7 @@ impl Wall {
             device: None,
             layout,
             tree: !album.remote && pos.as_ref().is_some_and(|p| p.tree),
+            deferred: false,
             manual: album.remote && manual,
             tried: vec![false; album.images.len()],
             videos: album.images.iter().any(xfm_preview::album::video),
@@ -127,6 +130,7 @@ impl Wall {
             tree: self.tree,
             single: self.single.map(|i| self.album.images[i].path.clone()),
             manual: self.manual,
+            deferred: self.deferred,
         }
     }
     fn local(&self) -> bool {
@@ -142,6 +146,15 @@ impl Wall {
 
     pub(super) fn grid(&self) -> bool {
         self.single.is_none() && !self.tree
+    }
+    pub(super) fn pause_tree(&mut self, win: &mut Window) {
+        self.pending.clear();
+        self.settling = None;
+        for (_, tile) in self.cache.drain() {
+            tile.release(win);
+        }
+        self.bytes = 0;
+        self.tried.fill(false);
     }
     pub(super) fn release(self, win: &mut Window) {
         for tile in self.cache.into_values() {
@@ -184,7 +197,11 @@ impl Preview {
     }
     pub(super) fn manual_folder_identity(&self) -> Option<StationSource> {
         // 手动许可只跟随原目录. 窗口交接和刷新时, 在列举之前拒绝同名替换.
-        let position = self.resume.wall.as_ref().filter(|p| p.manual)?;
+        let position = self
+            .resume
+            .wall
+            .as_ref()
+            .filter(|p| p.manual || p.deferred)?;
         Some(StationSource::Path(position.id))
     }
     pub(super) fn album_preferences(
@@ -419,7 +436,7 @@ impl Preview {
             let entry = &wall.album.images[i];
             let loaded = wall.cache.get(&i);
             let failed = loaded.is_some_and(|frame| frame.image.is_none());
-            let name = entry.name.to_string_lossy().into_owned();
+            let name = entry.name().to_string_lossy().into_owned();
             let over_limit = wall.album.remote
                 && entry
                     .size

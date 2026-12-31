@@ -56,7 +56,7 @@ pub fn save(root: &Path, path: &Path, directory: &Directory) -> io::Result<()> {
         total += 1;
         if rows.len() < ROWS {
             rows.push((
-                e.name.to_string_lossy().into_owned(),
+                e.name().to_string_lossy().into_owned(),
                 e.kind == Kind::Directory,
                 e.size,
                 e.modified,
@@ -127,17 +127,16 @@ mod tests {
             let name = format!("文档 {i}.txt");
             entries.push(xfm_core::Entry {
                 path: path.join(&name),
-                name: name.into(),
                 kind: Kind::File,
                 size: Some(42),
                 modified: None,
-                extension: None,
+                label: xfm_core::EntryLabel::custom(name.into(), None),
                 hidden: i == 0,
                 symlink: false,
                 details: Default::default(),
             });
         }
-        entries[1].path = path.join("nested").join(&entries[1].name);
+        entries[1].path = path.join("nested").join(entries[1].name());
         let mut list = Directory {
             entries: entries.into(),
             skipped: 0,

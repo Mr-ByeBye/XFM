@@ -1031,6 +1031,13 @@ impl Default for ThemeSchedule {
 #[serde(default)]
 pub struct ViewOptions {
     pub vertical_tabs: bool,
+    pub level_tabs: bool,
+    pub single_tab_group: bool,
+    pub single_tree_group: bool,
+    pub tab_opening: TabOpening,
+    pub ghost_crumbs: bool,
+    #[cfg(windows)]
+    pub drive_label: DriveLabel,
     /// 按面板记忆, Auto 跟随单栏/双栏布局
     pub tab_sides: [TabSide; 2],
     pub tab_widths: [u16; 2],
@@ -1135,6 +1142,13 @@ impl Default for ViewOptions {
             hide_tree_button: false,
             double_click_close: true,
             vertical_tabs: false,
+            level_tabs: false,
+            single_tab_group: true,
+            single_tree_group: false,
+            tab_opening: TabOpening::default(),
+            ghost_crumbs: true,
+            #[cfg(windows)]
+            drive_label: DriveLabel::default(),
             tab_sides: [TabSide::Auto; 2],
             tab_widths: [160; 2],
             tab_close: TabClose::Hover,
@@ -1292,6 +1306,25 @@ pub struct DirectoryView {
     #[serde(default)]
     pub extra: crate::SortOptions,
     pub columns: Vec<DetailColumn>,
+}
+
+#[test]
+fn retired_group_button_option_does_not_reset_toolbar_preferences() {
+    let legacy = r#"{
+        "group_button":"current",
+        "order":["up","tab-groups","back"],
+        "right_labels":true,
+        "hidden":["copy"]
+    }"#;
+    let t: ToolbarSettings = serde_json::from_str(legacy).unwrap();
+    assert!(t.right_labels && !t.left_labels && t.hidden.contains("copy"));
+    assert_eq!(t.order, ["up", "tab-groups", "back"]);
+    assert!(
+        serde_json::to_value(t)
+            .unwrap()
+            .get("group_button")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1527,6 +1560,10 @@ impl ViewOptions {
 pub struct ExternalFolders {
     #[cfg(windows)]
     pub computer_tab: bool,
+    #[cfg(windows)]
+    pub computer_target: OpenLocation,
+    #[cfg(windows)]
+    pub win_e_target: OpenLocation,
     pub new_tab: bool,
     pub reuse_tab: bool,
     pub active_pane: bool,
@@ -1549,6 +1586,10 @@ impl Default for ExternalFolders {
         Self {
             #[cfg(windows)]
             computer_tab: false,
+            #[cfg(windows)]
+            computer_target: OpenLocation::Inherit,
+            #[cfg(windows)]
+            win_e_target: OpenLocation::Inherit,
             new_tab: true,
             reuse_tab: true,
             active_pane: true,
@@ -2136,11 +2177,27 @@ pub enum ThemeChoice {
     Dark,
 }
 
+/// 仅横排使用, last 是本次保存的面板内标签索引
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct LineGroup {
+    pub last: usize,
+    pub pinned: bool,
+    pub folded: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PaneState {
     pub tree_default: bool,
     pub collapsed_groups: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub line_groups: std::collections::BTreeMap<String, LineGroup>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub tree_pins: std::collections::BTreeSet<String>,
+    // 会话只存最近成员的位置, 组名由同一份标签快照还原, 未分组页也无需空键
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_last: Vec<usize>,
     pub tabs: Vec<TabState>,
     pub current: usize,
     pub columns: [f32; 4],
@@ -2211,6 +2268,9 @@ impl Default for PaneState {
             current: 0,
             columns: DEFAULT_COLUMNS,
             collapsed_groups: Default::default(),
+            line_groups: Default::default(),
+            tree_pins: Default::default(),
+            group_last: Default::default(),
         }
     }
 }
@@ -2295,8 +2355,19 @@ pub struct FileMark {
     pub tags: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupPosition {
+    Start,
+    #[default]
+    Free,
+    End,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TabGroup {
+    #[serde(default)]
+    pub position: GroupPosition,
     #[serde(default)]
     pub color: TabColor,
     pub name: String,
@@ -2427,6 +2498,8 @@ impl FavoriteList {
     }
 }
 
+mod opening;
+pub use opening::*;
 mod folders;
 pub use folders::*;
 mod sidebar;

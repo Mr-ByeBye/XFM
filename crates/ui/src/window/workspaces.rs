@@ -6,10 +6,14 @@ use gpui_component::{
     dialog::DialogButtonProps,
     input::{Input, InputState},
 };
-use xfm_core::{NamedWorkspace, WorkspaceLayout, Workspaces};
+use xfm_core::{NamedWorkspace, TabLayout, WorkspaceLayout, Workspaces, tr};
+mod layout;
+use layout::{preview, shortcut_row};
 
 #[derive(Default)]
 struct Recorder {
+    draft: String,
+    selected: usize,
     active: Option<(usize, Subscription)>,
     error: Option<String>,
 }
@@ -117,9 +121,11 @@ impl Workspace {
             for key in old {
                 self.cancel_tab(id, key);
             }
-            let state = state.prepare(self.home());
+            let mut state = state.prepare(self.home());
             let pane = &mut self.panes[id.index()];
             let first = pane.next_id;
+            pane.line = crate::tab_strip::line::State::from_pane(&mut state, first);
+            pane.closed_batch = None;
             pane.tree_default = state.tree_default;
             pane.next_id += state.tabs.len();
             // 不复用旧标签 ID, 防止上一个布局的读目录任务回填. 离线标签保留原路径供 F5 重试
@@ -146,6 +152,7 @@ impl Workspace {
             pane.collapsed_groups = state.collapsed_groups;
             pane.collapsed_groups
                 .retain(|g| pane.tabs.iter().any(|t| &t.group == g));
+            pane.sync_line(&self.desktop.view);
             pane.reveal_search = false;
             pane.column_scroll = Default::default();
             pane.sync_address(w, cx);
@@ -250,7 +257,16 @@ impl Workspace {
                             &value,
                             cx.keyboard_mapper().as_ref(),
                         )?;
-                        Arc::make_mut(&mut this.workspaces).saved[index].shortcut = value;
+                        // 保存表单中的快捷键随新记录一起提交, 取消时不影响现有绑定
+                        if index == this.workspaces.saved.len() {
+                            editor.update(cx, |r, _| r.draft = value);
+                            return Ok(());
+                        }
+                        let Some(item) = Arc::make_mut(&mut this.workspaces).saved.get_mut(index)
+                        else {
+                            return Err(tr("工作区已变更, 请重新打开").to_owned());
+                        };
+                        item.shortcut = value;
                         shortcuts::install(cx, &this.desktop, &this.workspaces);
                         state.update(cx, |s, _| *s = this.workspaces.clone());
                         this.remember(w);
@@ -286,189 +302,293 @@ impl Workspace {
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;
         }
-        if self.workspaces.saved.is_empty()
-            && self.workspaces.previous.is_none()
-            && self.can_save_workspace()
-        {
-            self.new_workspace(w, cx);
-            return;
-        }
         let owner = cx.weak_entity();
         let p = self.palette;
         let state = cx.new(|_| self.workspaces.clone());
         let recorder = cx.new(|_| Recorder::default());
+        let mode = self.desktop.view.tab_layout();
+        let drag = DialogDrag::layout("workspaces", "workspaces-side", mode, cx);
+        let focus = cx.focus_handle();
+        let keys = focus.clone();
+        let scroll = ScrollHandle::new();
+        // 弹窗随 Workspace 一起绘制, 绘制中不能再次借用宿主. 提交和打开时仍复核条件
         let writable = self.can_save_workspace();
-        let ready = self.operations.can_switch_workspace(cx) && !self.station_pending();
-        let summary = description(&self.current_layout());
-        let drag = DialogDrag::named("workspaces", true, cx);
+        let can_switch = self.operations.can_switch_workspace(cx) && !self.station_pending();
         w.open_dialog(cx, move |d, w, cx| {
             let current = state.read(cx);
-            let recording = recorder.read(cx).active.as_ref().map(|(i, _)| *i);
-            let writable = writable && recording.is_none();
-            let ready = ready && recording.is_none();
-            let height = (w.viewport_size().height - px(268.)).min(px(300.));
-            let visible = height.min(px(52. * current.saved.len().max(1) as f32));
-            let header = div().id("workspaces-title").child(xfm_core::tr("工作区"));
+            let rec = recorder.read(cx);
+            let count = current.saved.len();
+            let selected = rec.selected.min(count.saturating_sub(1));
+            let recording = rec.active.is_some();
+            let ready = !recording && can_switch;
+            let side = mode == TabLayout::Levels;
+            let compact = mode == TabLayout::Tree;
+            let stacked = mode != TabLayout::Line || w.viewport_size().width < px(670.);
+            let width = if side {
+                440.
+            } else if compact {
+                594.
+            } else {
+                694.
+            };
+            let size = if stacked {
+                if compact { 33. } else { 46. }
+            } else {
+                50.
+            };
+            let list_height = if stacked {
+                (count.clamp(1, 4) as f32 * size + 2.)
+                    .min((f32::from(w.viewport_size().height) - 358.).max(66.))
+            } else {
+                222.
+            };
+            let back = owner.clone();
             let save = owner.clone();
             let snapshot = state.clone();
-            let back = owner.clone();
             let tools = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(theme::GAP)
+                .gap(px(8.))
+                .when(writable, |r| {
+                    r.child(
+                        Button::new("save-workspace")
+                            .small()
+                            .ghost()
+                            .child(icon("plus").size(px(14.)))
+                            .child(tr("新建工作区"))
+                            .disabled(recording)
+                            .on_click(move |_, w, cx| {
+                                let _ = save.update(cx, |this, cx| {
+                                    this.edit_workspace(Edit::Save, snapshot.clone(), w, cx)
+                                });
+                            }),
+                    )
+                })
                 .child(
-                    Button::new("save-workspace")
-                        .primary()
+                    Button::new("previous-layout")
                         .small()
-                        .label(xfm_core::tr("保存当前工作区..."))
-                        .disabled(!writable)
+                        .ghost()
+                        .label(tr("返回上次布局"))
+                        .disabled(!ready || current.previous.is_none())
                         .on_click(move |_, w, cx| {
-                            let _ = save.update(cx, |this, cx| {
-                                this.edit_workspace(Edit::Save, snapshot.clone(), w, cx)
-                            });
+                            w.close_dialog(cx);
+                            let _ = back.update(cx, |this, cx| this.switch_workspace(None, w, cx));
                         }),
-                )
+                );
+            let select = recorder.clone();
+            let navigate = scroll.clone();
+            let mut rows = div()
+                .id("workspaces-list")
+                .track_focus(&keys)
+                .track_scroll(&scroll)
+                .overflow_y_scroll()
+                .flex_none()
+                .h(px(list_height))
+                .flex()
+                .flex_col()
+                .bg(p.chrome)
+                .border_1()
+                .border_color(p.border)
+                .rounded(theme::RADIUS)
+                .map(|r| if stacked { r.w_full() } else { r.w(px(204.)) })
+                .on_key_down(move |e, w, cx| {
+                    if recording || count == 0 {
+                        return;
+                    }
+                    let next = match e.keystroke.key.as_str() {
+                        "up" => selected.saturating_sub(1),
+                        "down" => (selected + 1).min(count - 1),
+                        "home" => 0,
+                        "end" => count - 1,
+                        _ => return,
+                    };
+                    select.update(cx, |r, _| r.selected = next);
+                    navigate.scroll_to_item(next);
+                    cx.stop_propagation();
+                    w.refresh();
+                });
+            for (i, item) in current.saved.iter().enumerate() {
+                let open = owner.clone();
+                let select = recorder.clone();
+                let key = keys.clone();
+                let name = item.name.clone();
+                let row = div()
+                    .id(("workspace", i))
+                    .flex_none()
+                    .h(px(size))
+                    .flex()
+                    .gap(px(if compact { 10. } else { 2. }))
+                    .px(px(10.))
+                    .justify_center()
+                    .when(!compact, |d| d.flex_col())
+                    .when(compact, |d| d.items_center())
+                    .cursor_default()
+                    .when(i == selected, |d| d.bg(p.selected).text_color(p.accent))
+                    .when(i != selected, |d| d.hover(move |s| s.bg(p.hover)))
+                    .child(
+                        div()
+                            .when(compact, |d| d.flex_1())
+                            .min_w_0()
+                            .truncate()
+                            .child(item.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(description(&item.layout)),
+                    )
+                    .when(compact, |d| {
+                        d.child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(theme::SMALL_TEXT)
+                                .min_w(px(80.))
+                                .child(shortcuts::display(&item.shortcut).replace(" + ", "+")),
+                        )
+                    })
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx)
+                    })
+                    .on_click(move |e, w, cx| {
+                        if recording {
+                            return;
+                        }
+                        if e.click_count() == 2 && ready {
+                            w.close_dialog(cx);
+                            let _ =
+                                open.update(cx, |this, cx| this.switch_workspace(Some(i), w, cx));
+                        } else {
+                            key.focus(w);
+                            select.update(cx, |r, _| {
+                                r.selected = i;
+                                r.error = None
+                            });
+                            w.refresh();
+                        }
+                    });
+                rows = rows.child(row);
+            }
+            let mut content = div()
+                .flex()
+                .w_full()
+                .gap(px(12.))
+                .when(stacked, |d| d.flex_col());
+            if let Some(item) = current.saved.get(selected) {
+                let mut detail = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .when(!stacked, |d| d.flex_1())
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(item.name.clone()),
+                    )
+                    .child(preview(&item.layout, p));
+                if writable {
+                    let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+                    for (label, edit) in [
+                        (tr("改名"), Edit::Rename(selected)),
+                        (tr("更新布局"), Edit::Update(selected)),
+                        (tr("删除"), Edit::Remove(selected)),
+                    ] {
+                        let view = owner.clone();
+                        let copy = state.clone();
+                        actions = actions.child(
+                            Button::new(label)
+                                .ghost()
+                                .small()
+                                .label(label)
+                                .disabled(recording)
+                                .when(matches!(edit, Edit::Remove(_)), |b| b.text_color(p.error))
+                                .on_click(move |_, w, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.edit_workspace(edit, copy.clone(), w, cx)
+                                    });
+                                }),
+                        );
+                    }
+                    detail = detail
+                        .child(shortcut_row(selected, &recorder, &state, &owner, p, cx))
+                        .child(actions);
+                } else if !item.shortcut.is_empty() {
+                    detail = detail.child(shortcuts::display(&item.shortcut));
+                }
+                content = content.child(rows).child(detail);
+            } else {
+                content = content.child(
+                    div()
+                        .p(px(16.))
+                        .text_color(p.muted)
+                        .child(tr("还没有工作区, 保存后可在这里打开")),
+                );
+            }
+            let hint = if !ready && !recording {
+                tr("请先完成文件操作或关闭批量重命名窗口, 再切换工作区")
+            } else if !writable {
+                tr("当前窗口无法写入配置, 仅可打开工作区")
+            } else {
+                tr("在当前窗口切换, 保留驿站和终端. 浏览后需手动更新工作区")
+            };
+            let open = owner.clone();
+            let footer = div()
+                .flex()
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(p.border)
+                .pt(px(10.))
+                .items_center()
                 .child(
                     div()
                         .flex_1()
-                        .text_size(theme::SMALL_TEXT)
+                        .min_w_0()
                         .text_color(p.muted)
-                        .child(summary.clone()),
+                        .text_size(theme::SMALL_TEXT)
+                        .child(hint),
                 )
-                .when(current.previous.is_some(), |row| {
-                    row.child(
-                        Button::new("previous-layout")
-                            .small()
-                            .label(xfm_core::tr("返回上次布局"))
+                .when(count > 0, |r| {
+                    r.child(
+                        Button::new("open-workspace")
+                            .primary()
+                            .label(tr("打开工作区"))
                             .disabled(!ready)
                             .on_click(move |_, w, cx| {
                                 w.close_dialog(cx);
-                                let _ =
-                                    back.update(cx, |this, cx| this.switch_workspace(None, w, cx));
+                                let _ = open.update(cx, |this, cx| {
+                                    this.switch_workspace(Some(selected), w, cx)
+                                });
                             }),
                     )
                 });
-            let mut rows = div()
-                .id("workspaces-list")
-                .my(theme::INSET)
-                .overflow_y_scroll()
-                .max_h(height)
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(p.border)
-                .rounded(theme::RADIUS);
-            if current.saved.is_empty() {
-                rows = rows.child(
-                    div()
-                        .p(theme::INSET)
-                        .text_color(p.muted)
-                        .child(xfm_core::tr("还没有工作区, 保存后可在这里打开")),
-                );
-            }
-            for (i, item) in current.saved.iter().enumerate() {
-                let open = owner.clone();
-                let mut row = div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::GAP)
-                    .flex_shrink_0()
-                    .px(theme::INSET)
-                    .py(theme::GAP)
-                    .when(i > 0, |r| r.border_t_1().border_color(p.border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().child(item.name.clone()))
-                            .child(
-                                div()
-                                    .text_color(p.muted)
-                                    .text_size(theme::SMALL_TEXT)
-                                    .child(description(&item.layout)),
-                            ),
-                    );
-                let view = owner.clone();
-                let keys = recorder.clone();
-                let snapshot = state.clone();
-                let label = if recording == Some(i) {
-                    xfm_core::tr("请按键...").to_owned()
-                } else if item.shortcut.is_empty() {
-                    xfm_core::tr("快捷键").to_owned()
-                } else {
-                    shortcuts::display(&item.shortcut).replace(" + ", "+")
-                };
-                row = row.child(
-                    Button::new(("workspace-key", i))
-                        .small()
-                        .outline()
-                        .label(label)
-                        .disabled(!writable && recording != Some(i))
-                        .on_click(move |_, w, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.record_workspace_key(i, &keys, snapshot.clone(), w, cx)
-                            });
-                        }),
-                );
-                for (label, edit) in [
-                    (xfm_core::tr("更新"), Edit::Update(i)),
-                    (xfm_core::tr("改名"), Edit::Rename(i)),
-                    (xfm_core::tr("删除"), Edit::Remove(i)),
-                ] {
-                    let view = owner.clone();
-                    let snapshot = state.clone();
-                    row = row.child(
-                        Button::new((label, i))
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .disabled(!writable)
-                            .on_click(move |_, w, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.edit_workspace(edit, snapshot.clone(), w, cx)
-                                });
-                            }),
-                    );
-                }
-                rows = rows.child(
-                    row.child(
-                        Button::new(("open-workspace", i))
-                            .small()
-                            .label(xfm_core::tr("打开"))
-                            .disabled(!ready)
-                            .on_click(move |_, w, cx| {
-                                w.close_dialog(cx);
-                                let _ = open
-                                    .update(cx, |this, cx| this.switch_workspace(Some(i), w, cx));
-                            }),
-                    ),
-                );
-            }
-            let error = recorder.read(cx).error.clone();
-            let hint = if let Some(message) = error.as_deref() {
-                message
-            } else if recording.is_some() {
-                xfm_core::tr("按组合键或 F1-F24, Backspace 清除, Esc 取消")
-            } else if !ready {
-                xfm_core::tr("请先完成文件操作或关闭批量重命名窗口, 再切换工作区")
-            } else if writable {
-                xfm_core::tr("在当前窗口切换, 保留驿站和终端. 浏览后需手动更新工作区")
+            let estimate = if count == 0 {
+                220.
+            } else if stacked {
+                362. + list_height
             } else {
-                xfm_core::tr("当前窗口无法写入配置, 仅可打开工作区")
+                393.
             };
-            let width = (w.viewport_size().width - px(24.)).min(px(640.));
-            drag.place(d, w, header, width, visible + px(146.))
+            let view = owner.clone();
+            drag.standard(d, w, tr("工作区管理"), width, estimate)
                 .child(tools)
-                .child(rows)
-                .child(
-                    div()
-                        .text_size(theme::SMALL_TEXT)
-                        .text_color(if error.is_some() { p.error } else { p.muted })
-                        .child(hint.to_owned()),
-                )
+                .child(content)
+                .child(footer)
+                .on_ok(move |_, w, cx| {
+                    if !ready || count == 0 {
+                        return false;
+                    }
+                    let _ =
+                        view.update(cx, |this, cx| this.switch_workspace(Some(selected), w, cx));
+                    true
+                })
         });
+        if !self.workspaces.saved.is_empty() {
+            w.on_next_frame(move |w, _| focus.focus(w));
+        }
     }
 
     fn edit_workspace(
@@ -481,9 +601,9 @@ impl Workspace {
         let saved = &state.read(cx).saved;
         let (title, initial, hint, ok) = match edit {
             Edit::Save => (
-                xfm_core::tr("保存当前工作区"),
+                tr("新建工作区"),
                 Some(String::new()),
-                xfm_core::tr("保存面板布局, 目录和标签页").to_owned(),
+                tr("仅保存浏览布局, 不含文件任务, 驿站和终端").to_owned(),
                 xfm_core::tr("保存"),
             ),
             Edit::Rename(i) => (
@@ -520,85 +640,196 @@ impl Workspace {
         });
         let focus = input.clone();
         let owner = cx.weak_entity();
-        let drag = DialogDrag::named("workspace-edit", true, cx);
+        let mode = self.desktop.view.tab_layout();
+        let drag = if matches!(edit, Edit::Save) {
+            DialogDrag::layout("workspace-edit", "workspace-side", mode, cx)
+        } else {
+            DialogDrag::named("workspace-change", true, cx)
+        };
         let error = cx.new(|_| None::<&'static str>);
-        let color = self.palette.error;
+        let p = self.palette;
+        let recorder = cx.new(|_| Recorder::default());
+        let current =
+            matches!(edit, Edit::Save | Edit::Update(_)).then(|| Arc::new(self.current_layout()));
+        let changes = input.as_ref().map(|field| {
+            let error = error.clone();
+            cx.subscribe(
+                field,
+                move |_, _, event: &gpui_component::input::InputEvent, cx| {
+                    if !matches!(event, gpui_component::input::InputEvent::Change) {
+                        return;
+                    }
+                    if error.read(cx).is_some() {
+                        error.update(cx, |e, _| *e = None)
+                    }
+                    cx.notify();
+                },
+            )
+        });
         w.open_dialog(cx, move |d, w, cx| {
+            let _keep = &changes;
             let owner = owner.clone();
             let state = state.clone();
             let input = input.clone();
             let error = error.clone();
-            drag.place(
-                d,
-                w,
-                div().id("workspace-edit-title").child(title),
-                px(440.),
-                px(220.),
-            )
-            .confirm()
-            .button_props(
-                DialogButtonProps::default()
-                    .ok_text(ok)
-                    .cancel_text(xfm_core::tr("取消")),
-            )
-            .child(hint.clone())
-            .when_some(input.as_ref(), |d, i| d.child(Input::new(i)))
-            .when_some(*error.read(cx), |d, e| {
-                d.child(div().text_color(color).child(e))
-            })
-            .on_ok(move |_, w, cx| {
-                let name = input
-                    .as_ref()
-                    .map(|i| i.read(cx).value().trim().to_owned())
-                    .unwrap_or_default();
-                let result = owner.update(cx, |this, cx| {
-                    if !this.can_save_workspace() {
-                        return Err(xfm_core::tr("当前无法保存工作区"));
+            let rec = recorder.clone();
+            let save = matches!(edit, Edit::Save);
+            let compare = matches!(edit, Edit::Update(_));
+            let estimate = if save {
+                356.
+            } else if compare {
+                410.
+            } else {
+                214.
+            };
+            let width = if compare {
+                516.
+            } else if save && mode == TabLayout::Levels {
+                410.
+            } else {
+                458.
+            };
+            let mut body = div().flex().flex_col().gap(px(10.));
+            if let Edit::Update(i) = edit {
+                body = body
+                    .child(hint.clone())
+                    .child(div().text_color(p.muted).child(tr("原布局")))
+                    .child(
+                        div()
+                            .id("workspace-before")
+                            .child(preview(&state.read(cx).saved[i].layout, p)),
+                    )
+                    .child(div().text_color(p.muted).child(tr("当前布局")));
+            }
+            if let Some(layout) = &current
+                && (compare || mode == TabLayout::Tree)
+            {
+                body = body.child(preview(layout, p))
+            }
+            if let Some(input) = &input {
+                let len = input.read(cx).value().trim().chars().count();
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(tr("工作区名称"))
+                            .child(
+                                div()
+                                    .text_size(theme::SMALL_TEXT)
+                                    .text_color(if len > 48 { p.error } else { p.muted })
+                                    .child(format!("{len} / 48")),
+                            ),
+                    )
+                    .child(Input::new(input));
+            }
+            if let Some(layout) = &current
+                && save
+                && mode != TabLayout::Tree
+            {
+                body = body.child(preview(layout, p))
+            }
+            if save {
+                body = body
+                    .child(shortcut_row(
+                        state.read(cx).saved.len(),
+                        &rec,
+                        &state,
+                        &owner,
+                        p,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(p.muted)
+                            .child(hint.clone()),
+                    );
+            } else if matches!(edit, Edit::Remove(_)) {
+                body = body.child(hint.clone())
+            }
+            drag.standard(d, w, title, width, estimate)
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(ok)
+                        .cancel_text(tr("取消")),
+                )
+                .child(body)
+                .when_some(*error.read(cx), |d, e| {
+                    d.child(div().text_color(p.error).child(e))
+                })
+                .on_ok(move |_, w, cx| {
+                    if rec.read(cx).active.is_some()
+                        || input.as_ref().is_some_and(|i| i.read(cx).is_composing())
+                    {
+                        return false;
                     }
-                    if !Arc::ptr_eq(&this.workspaces, state.read(cx)) {
-                        return Err(xfm_core::tr("工作区已变更, 请重新打开"));
-                    }
-                    let workspaces = &this.workspaces;
-                    match edit {
-                        Edit::Save => {
-                            workspaces.validate_name(&name, None)?;
-                            let layout = this.current_layout();
-                            Arc::make_mut(&mut this.workspaces)
-                                .saved
-                                .push(NamedWorkspace {
-                                    name,
-                                    layout,
-                                    shortcut: String::new(),
-                                });
+                    let name = input
+                        .as_ref()
+                        .map(|i| i.read(cx).value().trim().to_owned())
+                        .unwrap_or_default();
+                    let result = owner.update(cx, |this, cx| {
+                        if !this.can_save_workspace() {
+                            return Err(xfm_core::tr("当前无法保存工作区"));
                         }
-                        Edit::Rename(i) => {
-                            workspaces.validate_name(&name, Some(i))?;
-                            Arc::make_mut(&mut this.workspaces).saved[i].name = name;
+                        if !Arc::ptr_eq(&this.workspaces, state.read(cx)) {
+                            return Err(xfm_core::tr("工作区已变更, 请重新打开"));
                         }
-                        Edit::Update(i) => {
-                            let layout = this.current_layout();
-                            Arc::make_mut(&mut this.workspaces).saved[i].layout = layout;
+                        let workspaces = &this.workspaces;
+                        match edit {
+                            Edit::Save => {
+                                workspaces.validate_name(&name, None)?;
+                                let shortcut = rec.read(cx).draft.clone();
+                                if let Err(message) = shortcuts::check_workspace_key(
+                                    &this.desktop,
+                                    workspaces,
+                                    workspaces.saved.len(),
+                                    &shortcut,
+                                    cx.keyboard_mapper().as_ref(),
+                                ) {
+                                    rec.update(cx, |r, _| r.error = Some(message));
+                                    return Err(tr("请重新设置快捷键"));
+                                }
+                                let layout = this.current_layout();
+                                Arc::make_mut(&mut this.workspaces)
+                                    .saved
+                                    .push(NamedWorkspace {
+                                        name,
+                                        layout,
+                                        shortcut,
+                                    });
+                                shortcuts::install(cx, &this.desktop, &this.workspaces);
+                            }
+                            Edit::Rename(i) => {
+                                workspaces.validate_name(&name, Some(i))?;
+                                Arc::make_mut(&mut this.workspaces).saved[i].name = name;
+                            }
+                            Edit::Update(i) => {
+                                let layout = this.current_layout();
+                                Arc::make_mut(&mut this.workspaces).saved[i].layout = layout;
+                            }
+                            Edit::Remove(i) => {
+                                Arc::make_mut(&mut this.workspaces).saved.remove(i);
+                                shortcuts::install(cx, &this.desktop, &this.workspaces);
+                            }
                         }
-                        Edit::Remove(i) => {
-                            Arc::make_mut(&mut this.workspaces).saved.remove(i);
-                            shortcuts::install(cx, &this.desktop, &this.workspaces);
-                        }
-                    }
-                    state.update(cx, |s, cx| {
-                        *s = this.workspaces.clone();
+                        state.update(cx, |s, cx| {
+                            *s = this.workspaces.clone();
+                            cx.notify();
+                        });
+                        this.remember(w);
                         cx.notify();
+                        Ok(())
                     });
-                    this.remember(w);
-                    cx.notify();
-                    Ok(())
-                });
-                if let Ok(Err(message)) = result {
-                    error.update(cx, |e, _| *e = Some(message));
-                    w.refresh();
-                    return false;
-                }
-                true
-            })
+                    if let Ok(Err(message)) = result {
+                        error.update(cx, |e, _| *e = Some(message));
+                        w.refresh();
+                        return false;
+                    }
+                    true
+                })
         });
         if let Some(input) = focus {
             w.on_next_frame(move |w, cx| input.update(cx, |i, cx| i.focus(w, cx)));

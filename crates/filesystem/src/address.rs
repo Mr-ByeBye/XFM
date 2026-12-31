@@ -53,9 +53,9 @@ pub fn suggestions(
             if entry.kind == Kind::Directory
                 && (show_hidden || !entry.hidden)
                 && entry.path.parent() == Some(parent)
-                && matches(&entry.name, &prefix)
+                && matches(entry.name(), &prefix)
             {
-                collect_name(&mut names, entry.name.clone());
+                collect_name(&mut names, entry.name().to_owned());
             }
         }
     } else if may_read(platform, parent) && !cancel.load(Ordering::Relaxed) {
@@ -211,7 +211,7 @@ mod tests {
                 .entries,
         );
         for entry in &mut rows {
-            entry.hidden = entry.name == "目录2";
+            entry.hidden = entry.name() == "目录2";
         }
         let listing = Directory {
             entries: rows.into(),

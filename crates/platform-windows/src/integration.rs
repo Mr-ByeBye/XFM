@@ -45,6 +45,7 @@ struct Plan {
     except: String,
     login: String,
     computer: String,
+    win_e: String,
 }
 impl Plan {
     fn new(exe: &str) -> Self {
@@ -53,6 +54,7 @@ impl Plan {
             except: format!(r#""{exe}" --except "%1""#),
             login: format!(r#""{exe}" --login"#),
             computer: format!(r#""{exe}" --this-pc"#),
+            win_e: format!(r#""{exe}" --win-e"#),
         }
     }
     fn folders(&self, default: Option<&Value>, command: Option<&Value>) -> io::Result<FolderMode> {
@@ -171,8 +173,10 @@ fn changes(
         return Err(io::Error::other("XFM 右键命令缺少路径"));
     }
     let login = value(run.as_ref(), "XFM")?;
+    let (win_e, win_e_legacy) = win_e::active(&reg, plan)?;
     let current = Integration {
-        win_e: win_e::active(&reg, plan)?,
+        win_e,
+        win_e_legacy,
         computer: computer::active(&reg, plan)?,
         folders: plan.folders(default.as_ref(), cmd.as_ref())?,
         login: login == Some(Value::from(plan.login.as_str())),
@@ -183,8 +187,13 @@ fn changes(
     if before != current {
         return Err(io::Error::other("系统设置已变化, 请重新打开系统集成页面"));
     }
+    if next.win_e_legacy && (!current.win_e_legacy || !next.win_e) {
+        return Err(io::Error::other("Win+E 设置已变化, 请重新读取"));
+    }
     if current.win_e != next.win_e {
         win_e::set(&reg, plan, next.win_e)?;
+    } else if current.win_e_legacy && !next.win_e_legacy {
+        win_e::upgrade(&reg, plan)?;
     }
     if current.computer != next.computer {
         computer::set(&reg, plan, next.computer)?;
@@ -269,7 +278,11 @@ pub(super) fn settings(edit: Option<(Integration, Integration)>) -> io::Result<I
     let result = changes(Registry::User(&tx), &plan, edit)?;
     if let Some((old, new)) = edit {
         tx.commit()?;
-        if old.folders != new.folders || old.computer != new.computer || old.win_e != new.win_e {
+        if old.folders != new.folders
+            || old.computer != new.computer
+            || old.win_e != new.win_e
+            || old.win_e_legacy != new.win_e_legacy
+        {
             // 事务成功后异步通知 Shell, 不传递对象指针
             unsafe {
                 SHChangeNotify(
@@ -362,18 +375,21 @@ mod tests {
         let menu = Integration {
             computer: false,
             win_e: false,
+            win_e_legacy: false,
             folders: FolderMode::Menu,
             login: true,
         };
         let default = Integration {
             computer: false,
             win_e: false,
+            win_e_legacy: false,
             folders: FolderMode::Default,
             login: true,
         };
         let except = Integration {
             computer: false,
             win_e: false,
+            win_e_legacy: false,
             folders: FolderMode::Except,
             login: false,
         };

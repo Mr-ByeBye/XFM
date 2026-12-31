@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -64,6 +64,7 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
+    destroying: Cell<bool>,
     pub(super) this: Weak<Self>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: RefCell<WindowsWindowState>,
@@ -226,6 +227,16 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    pub(super) fn begin_destroy(&self) -> bool {
+        if self.destroying.replace(true) {
+            return false;
+        }
+        // UI 线程在销毁窗口前或 WM_DESTROY 中仍持有有效 HWND 和窗口强引用
+        // 注销拖放会释放 OLE 对窗口的引用, 延迟任务不能再次操作可能已复用的句柄
+        unsafe { RevokeDragDrop(self.hwnd).log_err() };
+        true
+    }
+
     fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsWindowState::new(
             hwnd,
@@ -240,6 +251,7 @@ impl WindowsWindowInner {
 
         Ok(Rc::new_cyclic(|this| Self {
             hwnd,
+            destroying: Cell::new(false),
             this: this.clone(),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
@@ -547,10 +559,9 @@ impl Drop for WindowsWindow {
         self.0
             .executor
             .spawn(async move {
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
+                if this.begin_destroy() {
+                    // 仅管理此 UI 线程尚未进入原生销毁流程的窗口
+                    unsafe { DestroyWindow(this.hwnd).log_err() };
                 }
                 let trim = this.state.borrow().renderer.release_large_images();
                 drop(this);

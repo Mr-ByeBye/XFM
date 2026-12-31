@@ -10,8 +10,7 @@ use xfm_platform_windows::Windows;
 fn folder(path: &Path) -> Entry {
     Entry {
         path: path.to_path_buf(),
-        name: "相册".into(),
-        extension: None,
+        label: xfm_core::EntryLabel::custom("相册".into(), None),
         kind: Kind::Directory,
         symlink: false,
         hidden: false,
@@ -21,8 +20,7 @@ fn folder(path: &Path) -> Entry {
     }
 }
 fn jpeg(item: &Entry) -> bool {
-    item.extension
-        .as_deref()
+    item.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new("jpg")))
 }
 
@@ -47,7 +45,7 @@ fn album_is_shallow_natural_and_not_limited_to_the_summary() {
     assert!(!list.truncated && !list.remote);
     assert_eq!(list.images.len(), 45);
     for (n, item) in list.images.iter().enumerate() {
-        assert_eq!(item.name.to_string_lossy(), format!("图 {}.JpG", n + 1));
+        assert_eq!(item.name().to_string_lossy(), format!("图 {}.JpG", n + 1));
     }
     let all = scan(&Windows, &entry, Some(list.id), true, false, || false, jpeg).unwrap();
     assert_eq!(all.images.len(), 46);

@@ -86,6 +86,40 @@ impl<I> Request<I> {
             Some(Summary::Folder { id, .. }) => Some(*id),
             _ => expected,
         };
+        // 混合目录先交付树. 切到照片墙才构建完整清单
+        if !options.restore_album
+            && let Some(Summary::Folder {
+                id, items, more, ..
+            }) = &tree
+            && items
+                .iter()
+                .any(|e| e.kind == Kind::File && !album::local_media(&e.path))
+        {
+            let id = *id;
+            let probe = *more
+                || items
+                    .iter()
+                    .any(|e| e.kind == Kind::File && album::local_media(&e.path));
+            if let Some(value) = tree {
+                send(Output::Summary(value));
+            }
+            if probe
+                && !cancel()
+                && let Ok(first) = xfm_filesystem::preview::album::first_media(
+                    platform,
+                    &self.file,
+                    id,
+                    options.show_hidden,
+                    cancel,
+                    album::local_media,
+                )
+                && !first.images.is_empty()
+                && !cancel()
+            {
+                send(Output::Album(Arc::new(first), None));
+            }
+            return;
+        }
         let result = album::scan(
             platform,
             &self.file,

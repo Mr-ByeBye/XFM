@@ -27,6 +27,25 @@ fn request_edge(width: f32, scale: f32, targets: usize, budget: usize) -> u32 {
 }
 
 impl Wall {
+    pub(in crate::preview) fn trim_idle(&mut self, win: &mut Window, low: bool) {
+        let keep = self
+            .layout
+            .range(if low { 0. } else { self.layout.height * 0.3 });
+        let victims: Vec<_> = self
+            .cache
+            .keys()
+            .filter(|i| !keep.contains(i))
+            .copied()
+            .collect();
+        for i in victims {
+            if let Some(tile) = self.cache.remove(&i) {
+                self.bytes -= tile.bytes;
+                tile.release(win);
+                self.tried[i] = false;
+            }
+        }
+    }
+
     fn next(&mut self, dpi: f32) -> Option<(usize, u32, Quality)> {
         let grid = &self.layout;
         let margin = grid.height * if self.album.remote { 0.15 } else { 0.8 };
@@ -70,7 +89,7 @@ impl Wall {
                 && self.album.images[i]
                     .size
                     .is_some_and(|len| len > 128 * 1024)
-                && self.album.images[i].extension.as_ref().is_some_and(|e| {
+                && self.album.images[i].extension().is_some_and(|e| {
                     ["jpg", "jpeg", "jpe"]
                         .iter()
                         .any(|ext| e.eq_ignore_ascii_case(std::ffi::OsStr::new(ext)))

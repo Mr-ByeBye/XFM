@@ -195,7 +195,7 @@ fn wait(
         if now >= check {
             let next = cpu_time(child);
             if private_bytes(child).is_none_or(|n| n > MAX_PRIVATE)
-                || menu_memory_low()
+                || xfm_platform::Platform::is_memory_low(&crate::Windows)
                 || cpu
                     .zip(next)
                     .is_none_or(|(a, b)| b.saturating_sub(a) > 2_500_000)

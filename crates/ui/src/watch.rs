@@ -115,6 +115,8 @@ impl Worker {
 
 impl Workspace {
     pub fn sync_watch(&mut self, pane: PaneId, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.ensure_drive_label(pane, cx);
         let current = self.pane(pane).tab();
         let target = current
             .normal_listing()

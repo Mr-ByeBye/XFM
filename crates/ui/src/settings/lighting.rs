@@ -230,11 +230,11 @@ impl Settings {
                 }
             }));
         div()
-            .child(setting_row_content(
+            .child(radio_row(
                 tr("窗口外观"),
                 tr("应用于 XFM 的所有窗口"),
                 p,
-                div().flex_none().max_w_full().min_w_0().child(radios),
+                radios,
             ))
             .when(plan.mode != ThemeCycle::Manual, |rows| {
                 rows.child(divider(p)).child(self.schedule_row(plan, p, cx))
@@ -266,12 +266,8 @@ impl Settings {
                             this.apply(Change::PaneHighlight(style), w, cx);
                         }
                     }));
-                rows.child(divider(p)).child(setting_row_content(
-                    tr("高亮方式"),
-                    "",
-                    p,
-                    div().flex_none().max_w_full().min_w_0().child(options),
-                ))
+                rows.child(divider(p))
+                    .child(radio_row(tr("高亮方式"), "", p, options))
             })
             .when(glow.enabled && glow.style == PaneHighlight::Glow, |rows| {
                 let sliders = div()

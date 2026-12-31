@@ -170,9 +170,7 @@ impl Preview {
                     .read_with(cx, |v, _| {
                         let e = v.displayed_entry();
                         if index.is_none()
-                            && e.extension
-                                .as_ref()
-                                .is_some_and(|x| x.eq_ignore_ascii_case("ico"))
+                            && e.extension().is_some_and(|x| x.eq_ignore_ascii_case("ico"))
                         {
                             v.source.map(|(w, h)| w.max(h))
                         } else {
@@ -263,7 +261,7 @@ impl Preview {
         // 动图复制当前帧, 图标复制选中的尺寸. 其余静态图较大时重新解码.
         if let Some(target) = target
             && (size.width.0 as u32, size.height.0 as u32) != source
-            && !target.entry.extension.as_ref().is_some_and(|e| {
+            && !target.entry.extension().is_some_and(|e| {
                 ["gif", "webp", "ico"]
                     .iter()
                     .any(|s| e.eq_ignore_ascii_case(s))
@@ -505,8 +503,7 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         let folder = Entry {
             path: dir.path().into(),
-            name: "Album".into(),
-            extension: None,
+            label: xfm_core::EntryLabel::custom("Album".into(), None),
             kind: xfm_core::Kind::Directory,
             size: None,
             modified: None,
@@ -558,9 +555,8 @@ mod tests {
         let file = dir.join("相片 1.png");
         image::RgbaImage::new(1800, 320).save(&file).unwrap();
         let folder = Entry {
-            name: dir.file_name().unwrap().to_owned(),
             path: dir.clone(),
-            extension: None,
+            label: Default::default(),
             kind: xfm_core::Kind::Directory,
             size: None,
             modified: None,

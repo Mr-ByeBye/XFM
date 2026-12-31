@@ -119,7 +119,7 @@ impl Workspace {
             || self.privacy.active()
             || entry.symlink
             || entry.kind != Kind::File
-            || entry.details.attributes.is_some_and(|a| a.offline)
+            || entry.details.attributes().is_some_and(|a| a.offline)
             || !self.menu_order.iter().any(|id| id.starts_with("leaf:*|"))
             || !self.local_menu_list(pane)
         {
@@ -452,7 +452,8 @@ impl Workspace {
             if !direct
                 || extended
                 || paths.is_empty()
-                || hit.is_none_or(|e| e.symlink || e.details.attributes.is_some_and(|a| a.offline))
+                || hit
+                    .is_none_or(|e| e.symlink || e.details.attributes().is_some_and(|a| a.offline))
             {
                 plan.full();
                 break;

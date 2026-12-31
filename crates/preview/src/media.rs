@@ -221,6 +221,9 @@ pub fn stream(
             if target.shared { 7 } else { 32 }
         } else if state.playing {
             80
+        } else if Instant::now() >= poll_until {
+            // 暂停后仍可由播放, 拖动, 改变尺寸或关闭立即唤醒
+            1000
         } else {
             250
         };

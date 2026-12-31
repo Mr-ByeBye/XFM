@@ -74,6 +74,65 @@ pub struct TaskControl {
     queued: std::sync::OnceLock<Vec<xfm_platform::FileStamp>>,
     expected: std::sync::OnceLock<Vec<xfm_platform::FileId>>,
     skipped_roots: Mutex<Vec<usize>>,
+    // 仅前台任务按需采集, 不把路径放入频繁克隆的进度
+    review: std::sync::OnceLock<Mutex<SkippedItems>>,
+}
+
+#[derive(Default)]
+struct SkippedItems {
+    items: Vec<(PathBuf, PathBuf)>,
+    bytes: usize,
+    omitted: usize,
+}
+
+#[test]
+fn preview_of_skips_is_opt_in_bounded_and_drained() {
+    let control = TaskControl::default();
+    let src = Path::new("folder/entry");
+    let dest = Path::new("target/entry");
+    control.record_skip(src, dest);
+    assert_eq!(control.take_review(), Default::default());
+    control.enable_review();
+    control.record_skip(Path::new(&"x".repeat(128 * 1024)), dest);
+    for _ in 0..513 {
+        control.record_skip(src, dest)
+    }
+    let (paths, lost) = control.take_review();
+    assert_eq!(paths.len(), 512);
+    assert_eq!(lost, 2);
+    assert_eq!(paths[0], (src.into(), dest.into()));
+    assert_eq!(control.take_review(), Default::default());
+}
+
+impl TaskControl {
+    pub(crate) fn enable_review(&self) {
+        self.review.get_or_init(Default::default);
+    }
+
+    pub(super) fn record_skip(&self, source: &Path, target: &Path) {
+        let Some(slot) = self.review.get() else {
+            return;
+        };
+        let Ok(mut log) = slot.lock() else { return };
+        let size = source
+            .as_os_str()
+            .len()
+            .saturating_add(target.as_os_str().len());
+        if log.items.len() >= 512 || size > (128 * 1024usize).saturating_sub(log.bytes) {
+            log.omitted += 1;
+            return;
+        }
+        log.bytes += size;
+        log.items.push((source.to_owned(), target.to_owned()));
+    }
+
+    pub(crate) fn take_review(&self) -> (Vec<(PathBuf, PathBuf)>, usize) {
+        let Some(mut slot) = self.review.get().and_then(|m| m.lock().ok()) else {
+            return Default::default();
+        };
+        let items = std::mem::take(&mut *slot);
+        (items.items, items.omitted)
+    }
 }
 
 impl Default for TaskControl {
@@ -91,6 +150,7 @@ impl Default for TaskControl {
             queued: Default::default(),
             expected: Default::default(),
             skipped_roots: Default::default(),
+            review: Default::default(),
             history: Default::default(),
         }
     }

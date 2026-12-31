@@ -98,7 +98,7 @@ impl Gallery {
                         continue;
                     };
                     let mut file = std::fs::File::open(&tmp.entry.path).ok()?;
-                    let ext = tmp.entry.extension.as_ref()?.to_str()?.to_ascii_lowercase();
+                    let ext = tmp.entry.extension()?.to_str()?.to_ascii_lowercase();
                     let len = tmp.entry.size? as usize;
                     let kind = if thumb { "jpg" } else { &ext };
                     if let Some((pixels, source)) =
@@ -140,8 +140,7 @@ fn automatic(e: &Entry, p: DevicePreview) -> bool {
         return p.folders;
     }
     let ext = e
-        .extension
-        .as_ref()
+        .extension()
         .and_then(|x| x.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -150,7 +149,7 @@ fn automatic(e: &Entry, p: DevicePreview) -> bool {
             || (p.mode == NetworkMode::All
                 && (xfm_preview::supports_package(&ext)
                     || matches!(ext.as_str(), "7z" | "rar")
-                    || playback::mime(&e.name.to_string_lossy()).is_some()))
+                    || playback::mime(&e.name().to_string_lossy()).is_some()))
             || xfm_preview::document::supports(&ext)
             || matches!(ext.as_str(), "pdf" | "csv" | "tsv"))
 }
@@ -232,8 +231,7 @@ impl Preview {
         self.device.stop = Some(cancel.clone());
         let ext = self
             .entry
-            .extension
-            .as_ref()
+            .extension()
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
@@ -395,8 +393,7 @@ mod tests {
         .descriptor();
         assert!(automatic(&e, p));
         let mut unknown = e.clone();
-        unknown.extension = Some("bin".into());
-        unknown.name = "huge.bin".into();
+        unknown.label = xfm_core::EntryLabel::custom("huge.bin".into(), Some("bin".into()));
         assert!(!automatic(
             &unknown,
             DevicePreview {

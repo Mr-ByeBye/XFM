@@ -7,6 +7,7 @@ type Key = (usize, [bool; 2]);
 pub(in crate::preview::document) struct Photos {
     platform: Option<Arc<dyn xfm_platform::Platform>>,
     frames: RefCell<HashMap<Key, Option<Arc<RenderImage>>>>,
+    last_page: RefCell<HashMap<Key, usize>>,
     pending: RefCell<HashMap<Key, Arc<()>>>,
 }
 
@@ -22,6 +23,10 @@ impl Reader {
         };
         self.pictures.platform = Some(platform);
         if let Some(cover) = cover {
+            self.pictures
+                .last_page
+                .get_mut()
+                .insert((cover.index, cover.flip), self.page);
             self.pictures
                 .frames
                 .get_mut()
@@ -59,6 +64,21 @@ impl Reader {
             .flatten()
     }
 
+    pub(in crate::preview) fn trim_pictures(&mut self, win: &mut gpui::Window) {
+        let page = self.page;
+        let photos = &mut self.pictures;
+        photos.last_page.get_mut().retain(|key, used| {
+            if page.abs_diff(*used) <= 1 {
+                return true;
+            }
+            photos.pending.get_mut().remove(key);
+            if let Some(Some(frame)) = photos.frames.get_mut().remove(key) {
+                let _ = win.drop_image(frame);
+            }
+            false
+        });
+    }
+
     pub(super) fn picture(
         &self,
         index: usize,
@@ -66,6 +86,7 @@ impl Reader {
         cx: &mut Context<Preview>,
     ) -> gpui::Img {
         let key = (index, flip);
+        self.pictures.last_page.borrow_mut().insert(key, self.page);
         if let Some(Some(data)) = self.pictures.frames.borrow().get(&key) {
             return img(data.clone());
         }
@@ -79,6 +100,7 @@ impl Reader {
             && !pending.contains_key(&key)
             && !self.pictures.frames.borrow().contains_key(&key)
         {
+            self.pictures.last_page.borrow_mut().insert(key, self.page);
             let token = Arc::new(());
             let weak = Arc::downgrade(&token);
             let current = weak.clone();

@@ -14,13 +14,15 @@ pub fn mac_renderer(file: &Entry, engine: MacPreviewEngine, standalone: bool) ->
     use MacRenderer::{Builtin, Embedded, External};
     if (file.kind != Kind::File && !xfm_core::is_iwork_package(file))
         || file.symlink
-        || file.details.attributes.is_some_and(|a| a.link || a.offline)
+        || file
+            .details
+            .attributes()
+            .is_some_and(|a| a.link || a.offline)
     {
         return Builtin;
     }
     let extension = file
-        .extension
-        .as_deref()
+        .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     let lower;
@@ -103,13 +105,13 @@ mod tests {
     fn local_iwork_bundles_are_documents_even_without_a_list_extension() {
         let mut item = entry("PAGES");
         item.kind = Kind::Directory;
-        item.extension = None;
+        item.label = xfm_core::EntryLabel::custom(item.name().to_owned(), None);
         assert_eq!(mac_renderer(&item, Smart, true), External);
         assert_eq!(mac_renderer(&item, Smart, false), Embedded);
-        item.details.attributes = Some(xfm_core::Attributes {
+        item.details.set_attributes(Some(xfm_core::Attributes {
             offline: true,
             ..Default::default()
-        });
+        }));
         assert_eq!(mac_renderer(&item, Smart, true), Builtin);
     }
 

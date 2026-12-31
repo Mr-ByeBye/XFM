@@ -27,6 +27,7 @@ fn each_backup_group_survives_reopening_without_touching_other_groups() {
         ..Default::default()
     }];
     source.tab_groups.push(TabGroup {
+        position: xfm_core::GroupPosition::End,
         tabs: tabs.clone(),
         color: Default::default(),
         name: "group".into(),
@@ -540,6 +541,7 @@ fn older_sessions_get_default_preferences_and_new_choices_round_trip() {
     session.desktop.view.double_click_close = false;
     session.desktop.view.hidden_count = true;
     session.tab_groups.push(xfm_core::TabGroup {
+        position: xfm_core::GroupPosition::End,
         name: "开发".into(),
         color: xfm_core::TabColor::Teal,
         tabs: session.panes[0].tabs.clone(),

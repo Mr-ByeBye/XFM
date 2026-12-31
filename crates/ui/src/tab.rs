@@ -574,8 +574,7 @@ mod tests {
             .iter()
             .map(|name| Entry {
                 path: Path::new("next").join(name),
-                name: (*name).into(),
-                extension: None,
+                label: Default::default(),
                 kind: xfm_core::Kind::File,
                 hidden: false,
                 symlink: false,
@@ -835,9 +834,8 @@ mod tests {
     #[test]
     fn hidden_count_excludes_skipped_and_search_misses() {
         let entries = [("a", false), ("b", false), ("c", true)].map(|(name, hidden)| Entry {
-            name: name.into(),
             path: name.into(),
-            extension: None,
+            label: Default::default(),
             kind: xfm_core::Kind::File,
             hidden,
             symlink: false,

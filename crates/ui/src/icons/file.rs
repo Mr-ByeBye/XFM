@@ -85,7 +85,7 @@ pub(crate) fn entry(file: &Entry, p: Palette) -> Glyph {
     match file.kind {
         Kind::Directory => icon("folder").text_color(p.folder),
         Kind::Application => icon("application").text_color(p.accent),
-        Kind::File => named(Path::new(&file.name), p),
+        Kind::File => named(Path::new(file.name()), p),
         Kind::Unknown | Kind::Other => icon("file").text_color(p.muted),
     }
 }
@@ -299,8 +299,7 @@ mod tests {
     fn directories_and_links_override_suffix() {
         let mut item = Entry {
             path: "demo.iso".into(),
-            name: "demo.iso".into(),
-            extension: Some("iso".into()),
+            label: Default::default(),
             kind: Kind::Directory,
             symlink: false,
             hidden: false,

@@ -74,8 +74,7 @@ impl Workspace {
         tab.dashboard_exclusive = exclusive;
         tab.sort = pane.tab().sort;
         pane.next_id += 1;
-        pane.tabs.push(tab);
-        pane.current = pane.tabs.len() - 1;
+        pane.insert_new(tab, self.desktop.view.tab_opening.adjacent);
         self.follow_tab_pair(active, previous, w, cx);
         self.request_directory(active, Intent::Refresh, w, cx);
         self.pane(active).list_focus.focus(w);

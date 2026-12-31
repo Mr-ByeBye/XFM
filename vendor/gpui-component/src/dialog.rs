@@ -117,7 +117,7 @@ impl Dialog {
             style: StyleRefinement::default(),
             title: None,
             footer: None,
-            content: v_flex(),
+            content: v_flex().gap(px(8.)),
             margin_top: None,
             width: px(480.),
             max_width: None,
@@ -305,6 +305,7 @@ impl RenderOnce for Dialog {
             let ok_variant = self.button_props.ok_variant;
             move |_, _| {
                 Button::new("ok")
+                    .min_w(px(72.))
                     .label(ok_text)
                     .with_variant(ok_variant)
                     .on_click({
@@ -335,6 +336,7 @@ impl RenderOnce for Dialog {
             let cancel_variant = self.button_props.cancel_variant;
             move |_, _| {
                 Button::new("cancel")
+                    .min_w(px(72.))
                     .label(cancel_text)
                     .with_variant(cancel_variant)
                     .on_click({
@@ -429,7 +431,7 @@ impl RenderOnce for Dialog {
                             .min_h_24()
                             .pt(paddings.top)
                             .pb(paddings.bottom)
-                            .gap(paddings.top.min(px(16.)))
+                            .gap(paddings.top.min(px(12.)))
                             .refine_style(&self.style)
                             .px_0()
                             .key_context(CONTEXT)
@@ -517,7 +519,9 @@ impl RenderOnce for Dialog {
                             .when_some(self.footer, |this, footer| {
                                 this.child(
                                     h_flex()
-                                        .gap_2()
+                                        .gap(px(8.))
+                                        .flex_wrap()
+                                        .flex_none()
                                         .pl(paddings.left)
                                         .pr(paddings.right)
                                         .line_height(relative(1.))

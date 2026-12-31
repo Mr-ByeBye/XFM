@@ -18,6 +18,8 @@ pub enum PlaceKind {
     Documents,
     Downloads,
     Pictures,
+    Music,
+    Videos,
     Applications,
     Volume,
 }
@@ -709,6 +711,8 @@ pub enum FolderMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Integration {
     pub win_e: bool,
+    /// 旧版用 --this-pc 注册的 Win+E, 用户确认后原位升级
+    pub win_e_legacy: bool,
     pub folders: FolderMode,
     pub computer: bool,
     pub login: bool,
@@ -728,6 +732,8 @@ pub enum ExternalTarget {
     Folder(PathBuf),
     #[cfg(windows)]
     Computer,
+    #[cfg(windows)]
+    WinE,
     Navigate(PathBuf),
     Tab(PathBuf),
     Home,
@@ -796,6 +802,11 @@ pub struct MenuRecommendation {
 }
 
 pub trait Platform: Send + Sync {
+    /// 系统内存不足时暂停可选预读并释放空闲资源, 无压力信号的平台沿用正常策略
+    fn is_memory_low(&self) -> bool {
+        false
+    }
+
     #[cfg(windows)]
     fn recommended_menu_programs(&self, _extension: &str) -> io::Result<Vec<MenuRecommendation>> {
         Err(io::ErrorKind::Unsupported.into())

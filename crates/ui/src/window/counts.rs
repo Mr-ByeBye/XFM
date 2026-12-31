@@ -287,8 +287,7 @@ mod tests {
     fn entry(name: &str, kind: Kind, size: Option<u64>) -> Entry {
         Entry {
             path: name.into(),
-            name: name.into(),
-            extension: None,
+            label: Default::default(),
             kind,
             hidden: false,
             symlink: false,

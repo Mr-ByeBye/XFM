@@ -36,7 +36,8 @@ fn photo(path: &Path, w: u32, h: u32, noisy: bool) {
 fn request(path: &Path, pane: bool, edge: u32) -> (Arc<RgbaImage>, (u32, u32)) {
     let mut entry = tests::entry("JPG");
     entry.path = path.to_owned();
-    entry.name = path.file_name().unwrap().to_owned();
+    entry.label =
+        xfm_core::EntryLabel::custom(path.file_name().unwrap().to_owned(), Some("JPG".into()));
     entry.size = Some(fs::metadata(path).unwrap().len());
     let provider = Provider::start(Arc::new(Mac), Arc::new).unwrap();
     let out = if pane {

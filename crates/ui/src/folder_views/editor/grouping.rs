@@ -144,10 +144,11 @@ impl Form {
             for &i in list.order.iter().take(256) {
                 let e = &list.directory.entries[i];
                 if let Some(rank) = o.group_rank(e) {
-                    let (count, name) = groups.entry(rank).or_insert((0, &e.name));
+                    let candidate = e.name();
+                    let (count, name) = groups.entry(rank).or_insert((0, candidate));
                     *count += 1;
-                    if &e.name < *name {
-                        *name = &e.name
+                    if candidate < *name {
+                        *name = candidate
                     }
                 }
             }

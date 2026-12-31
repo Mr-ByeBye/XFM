@@ -145,6 +145,7 @@ impl Preview {
         if self.table_key(event, win, cx)
             || self.text_key(event, win, cx)
             || self.pdf_key(event, cx)
+            || self.folder_key(event, win, cx)
         {
             return;
         }
@@ -183,6 +184,7 @@ impl Preview {
     }
 
     pub(crate) fn cancel_pane(&mut self, window: &mut Window) {
+        self.opened_folder = None;
         self.gallery = Default::default();
         self.wheel = Default::default();
         self.resume = Bookmark::default();
@@ -198,7 +200,7 @@ impl Preview {
     }
 
     pub(crate) fn pane_file(&self) -> &Entry {
-        &self.entry
+        self.opened_folder.as_ref().map_or(&self.entry, |f| &f.root)
     }
 
     pub(crate) fn pane_preferences(
@@ -277,6 +279,7 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.opened_folder = None;
         self.clear_wall(window);
         if let Some(pane) = &mut self.pane {
             pane.show_hidden = show_hidden;
@@ -296,7 +299,7 @@ impl Preview {
             self.entry = entry;
             self.origin = origin;
             self.load(false, window, cx);
-            // 先等选择稳定 80ms, 再过 170ms 才显示加载提示, 小文件不闪占位画面.
+            // 仅在选择稳定后仍未完成加载时显示占位提示
             if self.task.is_some()
                 && let Some(pane) = &mut self.pane
             {

@@ -261,6 +261,7 @@ pub(super) fn run(
             base.check(ops).map_err(|e| at_line(e, line))?;
             if kind == CreateKind::File {
                 if existing_files.contains(&relative) {
+                    control.record_skip(&path, Path::new(""));
                     report.skipped += 1;
                 } else {
                     // 预检后若被其他程序抢先创建, 独占创建也不会截断已有内容
@@ -275,6 +276,9 @@ pub(super) fn run(
                 }
             } else if let Some(dir) = known.get(&relative) {
                 dir.check(ops).map_err(|e| at_line(e, line))?;
+                if plan.kind == CreateKind::Folder {
+                    control.record_skip(&path, Path::new(""));
+                }
                 report.skipped += 1;
             } else {
                 match std::fs::create_dir(&path) {
@@ -283,7 +287,12 @@ pub(super) fn run(
                         report.directories += 1
                     }
                     // 同一批不同大小写的名称在不区分大小写的卷上可能指向同一目录
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => report.skipped += 1,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if plan.kind == CreateKind::Folder {
+                            control.record_skip(&path, Path::new(""));
+                        }
+                        report.skipped += 1
+                    }
                     Err(e) => {
                         return Err(at_line(
                             OperationError::at(xfm_core::tr("无法创建文件夹"), &path, e),

@@ -71,7 +71,7 @@ pub fn summary(
     if cancel() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    if entry.symlink || entry.details.attributes.is_some_and(|a| a.link) {
+    if entry.symlink || entry.details.attributes().is_some_and(|a| a.link) {
         return Ok(Summary::Status(xfm_core::tr("链接, 未访问目标")));
     }
     // 在任何元数据查询之前排除设备名, 备用数据流和相对路径
@@ -158,8 +158,7 @@ fn folder(
             continue;
         }
         items.push(Entry {
-            name: item.file_name(),
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             kind: if meta.is_dir() {
                 Kind::Directory
             } else {
@@ -176,7 +175,7 @@ fn folder(
     items.sort_by(|a, b| {
         a.kind
             .cmp(&b.kind)
-            .then_with(|| compare_names_naturally(&a.name, &b.name))
+            .then_with(|| compare_names_naturally(a.name(), b.name()))
     });
     Ok(Summary::Folder {
         id,

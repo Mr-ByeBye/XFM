@@ -71,8 +71,7 @@ impl VirtualFile for DeviceFile {
         let ext = Path::new(&e.name).extension().map(ToOwned::to_owned);
         Entry {
             path: PathBuf::from(format!("wpd:{:016x}{:016x}", id.0, id.1)),
-            name: e.name.clone().into(),
-            extension: ext,
+            label: xfm_core::EntryLabel::custom(e.name.clone().into(), ext),
             kind: if e.folder {
                 Kind::Directory
             } else {
@@ -161,11 +160,7 @@ impl LocalCopy {
         prefix: Option<usize>,
     ) -> io::Result<Self> {
         let mut entry = source.descriptor();
-        let ext = entry
-            .extension
-            .as_ref()
-            .and_then(|x| x.to_str())
-            .unwrap_or("");
+        let ext = entry.extension().and_then(|x| x.to_str()).unwrap_or("");
         if ext.len() > 24
             || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
             || source.object.folder
@@ -213,10 +208,11 @@ impl LocalCopy {
         entry.size = Some(m.len());
         entry.modified = m.modified().ok();
         entry.details = crate::entry_details(&m, false);
-        entry.name = path
+        let name = path
             .file_name()
             .ok_or(io::ErrorKind::InvalidData)?
             .to_owned();
+        entry.label = xfm_core::EntryLabel::custom(name, entry.extension().map(ToOwned::to_owned));
         entry.path = path;
         Ok(Self {
             partial,

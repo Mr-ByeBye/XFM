@@ -61,8 +61,7 @@ fn dimensions(entry: &Entry) -> (f32, f32) {
         return (700., 540.);
     }
     let ext = entry
-        .extension
-        .as_deref()
+        .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -263,6 +262,9 @@ impl Preview {
     }
 
     pub(super) fn fit_first_picture(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.opened_folder.is_some() {
+            return;
+        }
         let screen = self.automatic_screen(win, cx);
         self.sizing.waiting = false;
         let (Some(source), Some(screen)) = (self.source, screen) else {

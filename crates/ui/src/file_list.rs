@@ -61,7 +61,34 @@ fn name_only(mode: Display, full_row: bool) -> bool {
     mode.spaced() || (!full_row && (mode.details() || mode.preset() == Display::List))
 }
 
+fn full_row_drag(mode: Display, full_row: bool, columns: bool) -> bool {
+    full_row && !columns && (mode.details() || mode.preset() == Display::List)
+}
+
+// 行高内都能抓住图标和名称, 水平范围只取实际排版, 不包含右侧空白
+fn record_drag_area(
+    areas: &NameBounds,
+    mut bounds: gpui::Bounds<gpui::Pixels>,
+    height: gpui::Pixels,
+) {
+    bounds.origin.y -= (height - bounds.size.height) / 2.;
+    bounds.size.height = height;
+    areas.borrow_mut().push(bounds);
+}
+
 impl Workspace {
+    pub(crate) fn row_drag_gap(&self, id: PaneId, point: gpui::Point<gpui::Pixels>) -> bool {
+        let tab = self.pane(id).tab();
+        full_row_drag(
+            tab.display,
+            self.desktop.view.full_row_selection,
+            tab.columns_active(),
+        ) && !self.name_bounds[id.index()]
+            .borrow()
+            .iter()
+            .any(|area| area.contains(&point))
+    }
+
     pub(crate) fn item_hit(&self, id: PaneId, point: gpui::Point<gpui::Pixels>) -> bool {
         self.pane(id).tab().columns_active()
             || !name_only(
@@ -737,14 +764,14 @@ fn preview_key(
     }
     if file
         .details
-        .attributes
+        .attributes()
         .is_some_and(|attrs| attrs.link || attrs.offline)
     {
         return None;
     }
     #[cfg(windows)]
     let individual = file.kind == Kind::File
-        && file.extension.as_deref().is_some_and(|ext| {
+        && file.extension().is_some_and(|ext| {
             if ext.eq_ignore_ascii_case(std::ffi::OsStr::new("lnk")) {
                 true
             } else if native {
@@ -753,8 +780,7 @@ fn preview_key(
                 exceptions.contains(ext)
             }
         });
-    // macOS 应用包按目录列出, 通常没有普通文件的 extension 字段.
-    // 只查看路径后缀, 图标由后台按完整路径获取, 不在绘制时探测磁盘.
+    // macOS 应用包按目录列出, 以实际路径后缀判定, 图标由后台获取
     #[cfg(target_os = "macos")]
     let individual = !native
         && file
@@ -772,13 +798,9 @@ fn preview_key(
             || mode.preset() == Display::Large
                 && (xfm_preview::is_image(file)
                     || xfm_preview::album::video(file)
-                    || file
-                        .extension
-                        .as_deref()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| {
-                            xfm_core::office_family(&s.to_ascii_lowercase()).is_some()
-                        })));
+                    || file.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                        xfm_core::office_family(&s.to_ascii_lowercase()).is_some()
+                    })));
     let image = cover
         .then_some(PreviewImage::ThumbnailOnly)
         .or_else(|| preview_image(mode, file.kind, native || individual))
@@ -832,10 +854,7 @@ impl Workspace {
             if file.kind == Kind::Directory {
                 FileIconKind::Folder
             } else {
-                FileIconKind::File(file.extension.clone().map(|mut extension| {
-                    extension.make_ascii_lowercase();
-                    extension
-                }))
+                FileIconKind::File(file.extension().map(std::ffi::OsStr::to_ascii_lowercase))
             }
         })
     }
@@ -1048,7 +1067,7 @@ pub(crate) fn fitting_label(
 }
 
 fn row(
-    (index, file, owner, _window, disclosure): (
+    (index, file, owner, window, disclosure): (
         usize,
         &Entry,
         gpui::WeakEntity<Workspace>,
@@ -1070,6 +1089,11 @@ fn row(
     };
     let size = || size_text(file, index, tab, workspace.size_slot(id));
     let spaced = mode.spaced() && !tab.columns_active();
+    let full = full_row_drag(
+        mode,
+        workspace.desktop.view.full_row_selection,
+        tab.columns_active(),
+    ) && edit.is_none();
     let compact = !spaced
         && !tab.columns_active()
         && name_only(mode, workspace.desktop.view.full_row_selection)
@@ -1144,7 +1168,9 @@ fn row(
     } else {
         label
     };
-    let mut text = div().when(!compact && !spaced, |d| d.w_full());
+    let mut text = div()
+        .when(!compact && !spaced && !full, |d| d.w_full())
+        .when(full, |d| d.max_w_full());
     #[cfg(target_os = "macos")]
     if compact {
         // 选中区域按实际排版收缩时, 不再用逐字符估算值判断整行能否放下.
@@ -1161,7 +1187,7 @@ fn row(
             extra += px(tree_indent(file, tab, layout.name_width) + 16.) + theme::GAP;
         }
         let available = (column - extra).max(px(0.));
-        text = if let Some(width) = fitting_label(_window, &label, available) {
+        text = if let Some(width) = fitting_label(window, &label, available) {
             text.w(width).whitespace_nowrap()
         } else {
             text.w(available).truncate()
@@ -1182,6 +1208,17 @@ fn row(
         .when(mode.details() && alignment == 2, |d| d.text_center())
         .when(mode.details() && alignment == 3, |d| d.text_right());
     let name = div()
+        .when(full, |cell| {
+            let areas = workspace.name_bounds[id.index()].clone();
+            let icon = usize::from(group.is_some())
+                + usize::from(disclosure.is_some())
+                + usize::from(mark.pinned);
+            cell.on_children_prepainted(move |bounds, _, _| {
+                if let Some(&b) = bounds.get(icon) {
+                    record_drag_area(&areas, b, grid.height);
+                }
+            })
+        })
         // 分别记录图标和文本的排版框, 图标两侧及短名称后的空白可直接起框
         .when(spaced, |cell| {
             let areas = workspace.name_bounds[id.index()].clone();
@@ -1248,6 +1285,19 @@ fn row(
                 .when(!mode.stacked() && !compact && !spaced && !badges, |name| {
                     name.flex_1()
                 })
+                .when(full, |name| {
+                    let areas = workspace.name_bounds[id.index()].clone();
+                    let name = match alignment {
+                        2 if mode.details() => name.items_center(),
+                        3 if mode.details() => name.items_end(),
+                        _ => name.items_start(),
+                    };
+                    name.on_children_prepainted(move |bounds, _, _| {
+                        if let Some(&b) = bounds.first() {
+                            record_drag_area(&areas, b, grid.height);
+                        }
+                    })
+                })
                 .child(
                     text.when_some(label_hit, |text, area| {
                         let name = display_name(file, &workspace.desktop.view);
@@ -1308,7 +1358,7 @@ fn row(
         .when(
             mode.details()
                 && edit.is_none()
-                && (cfg!(target_os = "macos") || file.details.attributes.is_some_and(|a| a.link)),
+                && (cfg!(target_os = "macos") || file.details.attributes().is_some_and(|a| a.link)),
             |cell| {
                 cell.when_some(
                     tab.visible()
@@ -1449,7 +1499,10 @@ fn row(
                         && ((key.digest() && file.kind == Kind::File)
                             || (key.count() && file.kind == Kind::Directory))
                         && !file.symlink
-                        && !file.details.attributes.is_some_and(|a| a.link || a.offline)
+                        && !file
+                            .details
+                            .attributes()
+                            .is_some_and(|a| a.link || a.offline)
                         && workspace.folder_eligible(id);
                     let git = if key == SortKey::GitStatus {
                         workspace.metadata.git_state(id, file)
@@ -1481,6 +1534,25 @@ fn row(
                             | SortKey::AllocatedBytes
                             | SortKey::AllocatedKib
                     ) || key.count();
+                    if matches!(
+                        key,
+                        SortKey::Size
+                            | SortKey::Kind
+                            | SortKey::Modified
+                            | SortKey::Created
+                            | SortKey::Accessed
+                    ) && !text.contains(['\r', '\n'])
+                    {
+                        row = row.child(columns::value_cell(
+                            text,
+                            px(*width),
+                            numeric,
+                            align,
+                            p.muted,
+                            window,
+                        ));
+                        continue;
+                    }
                     let fraction = match key {
                         SortKey::AllocatedBar | SortKey::SizeBar => {
                             let n = if key == SortKey::AllocatedBar {
@@ -1630,7 +1702,7 @@ impl Workspace {
 }
 
 pub(crate) fn display_name(file: &Entry, options: &xfm_core::ViewOptions) -> String {
-    let mut name = file.name.to_string_lossy().into_owned();
+    let mut name = file.name().to_string_lossy().into_owned();
     if cfg!(windows) && options.hide_lnk_extension && file.kind == Kind::File {
         trim_shortcut_suffix(&mut name);
     }
@@ -1700,7 +1772,7 @@ fn kind_text(file: &Entry) -> String {
         (_, true) => xfm_core::tr("符号链接").into(),
         (Kind::Unknown, false) => xfm_core::tr("未知").into(),
         (Kind::Other, false) => xfm_core::tr("特殊文件").into(),
-        (Kind::File, false) => file.extension.as_ref().map_or_else(
+        (Kind::File, false) => file.extension().map_or_else(
             || xfm_core::tr("文件").into(),
             |ext| {
                 xfm_core::i18n::render(
@@ -1772,8 +1844,7 @@ mod tests {
     fn pane_details_do_not_repeat_the_filename_or_path() {
         let mut entry = Entry {
             path: "parent123/sample456.epub".into(),
-            name: "sample456.epub".into(),
-            extension: Some("epub".into()),
+            label: Default::default(),
             kind: Kind::File,
             symlink: false,
             hidden: false,
@@ -1855,8 +1926,7 @@ mod tests {
     fn mac_app_packages_get_individual_icons_until_excluded_from_native_list() {
         let mut entry = Entry {
             path: "/Applications/Example.APP".into(),
-            name: "Example.APP".into(),
-            extension: None,
+            label: xfm_core::EntryLabel::custom("Example.APP".into(), None),
             kind: Kind::Directory,
             symlink: false,
             hidden: false,
@@ -1894,8 +1964,7 @@ mod tests {
     fn native_icon_exceptions_use_each_files_own_icon_in_all_views() {
         let mut file = Entry {
             path: r"C:\icons\a.EXE".into(),
-            name: "a.EXE".into(),
-            extension: Some("EXE".into()),
+            label: Default::default(),
             kind: Kind::File,
             symlink: false,
             hidden: false,
@@ -1928,19 +1997,18 @@ mod tests {
             let mut other = file.clone();
             other.path = r"C:\icons\b.exe".into();
             assert_ne!(native(&file), native(&other));
-            other.extension = Some("LNK".into());
             other.path = r"C:\icons\b.LNK".into();
             assert!(native(&other).is_some() && icon(&other).is_some());
-            other.extension = Some("txt".into());
+            other.label = xfm_core::EntryLabel::custom("a.EXE".into(), Some("txt".into()));
             assert!(native(&other).is_none());
-            other.extension = Some("exe".into());
+            other.label = xfm_core::EntryLabel::custom("a.EXE".into(), Some("exe".into()));
             other.symlink = true;
             assert!(native(&other).is_none());
             other.symlink = false;
-            other.details.attributes = Some(xfm_core::Attributes {
+            other.details.set_attributes(Some(xfm_core::Attributes {
                 offline: true,
                 ..Default::default()
-            });
+            }));
             assert!(native(&other).is_none());
         }
         assert!(preview_key(&file, Display::Details, false, &custom).is_none());
@@ -1990,6 +2058,41 @@ mod tests {
             assert_eq!(preview_image(mode, Kind::File, false), None);
             assert_eq!(preview_image(mode, Kind::Directory, false), None);
         }
+    }
+
+    #[test]
+    fn full_row_clicks_still_leave_room_for_box_selection() {
+        for mode in [Display::Details, Display::Preview, Display::List] {
+            assert!(full_row_drag(mode, true, false));
+            assert!(full_row_drag(mode.at_size(76), true, false));
+            assert!(!full_row_drag(mode, false, false));
+            assert!(!full_row_drag(mode, true, true));
+            assert!(!name_only(mode, true));
+        }
+        for mode in [
+            Display::Small,
+            Display::Tiles,
+            Display::Results,
+            Display::Photos,
+        ] {
+            assert!(!full_row_drag(mode, true, false));
+        }
+        let areas = NameBounds::default();
+        for (left, width) in [(12., 16.), (34., 68.)] {
+            let bounds = gpui::Bounds::new(
+                gpui::point(px(left), px(5.)),
+                gpui::size(px(width), px(16.)),
+            );
+            record_drag_area(&areas, bounds, px(26.));
+        }
+        let hit = |x, y| {
+            areas
+                .borrow()
+                .iter()
+                .any(|b| b.contains(&gpui::point(px(x), px(y))))
+        };
+        assert!(hit(20., 1.) && hit(92., 24.));
+        assert!(!hit(30., 13.) && !hit(108., 13.) && !hit(92., 27.));
     }
 
     #[test]

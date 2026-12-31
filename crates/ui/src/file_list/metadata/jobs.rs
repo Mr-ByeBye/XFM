@@ -199,7 +199,7 @@ impl Workspace {
                 }
                 if do_manual
                     && !e.symlink
-                    && !e.details.attributes.is_some_and(|a| a.link || a.offline)
+                    && !e.details.attributes().is_some_and(|a| a.link || a.offline)
                 {
                     let needed: Vec<_> = manual
                         .iter()
@@ -232,7 +232,7 @@ impl Workspace {
                             ModifiedDay | ModifiedClock | AccessDay | AccessClock | CreatedDay
                             | CreatedClock => columns::text(*k, e, String::new),
                             GitStatus => git
-                                .and_then(|state| state.get(&e.name))
+                                .and_then(|state| state.get(e.name()))
                                 .map(|s| s.label().to_owned())
                                 .unwrap_or_default(),
                             Allocated | AllocatedBar => {

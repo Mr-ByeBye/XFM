@@ -82,8 +82,7 @@ fn entry(path: &Path) -> Entry {
     Entry {
         kind: Kind::File,
         path: path.to_owned(),
-        name: path.file_name().unwrap().to_owned(),
-        extension: path.extension().map(ToOwned::to_owned),
+        label: Default::default(),
         size: Some(info.len()),
         modified: info.modified().ok(),
         symlink: false,

@@ -12,6 +12,7 @@ mod view;
 pub(crate) struct Drives {
     pub(crate) rows: Vec<(PathBuf, Option<DriveInfo>)>,
     loading: std::collections::HashSet<PathBuf>,
+    pub(crate) label_epoch: usize,
 }
 
 impl Drives {
@@ -50,13 +51,6 @@ pub(super) fn computer_mode(view: &xfm_core::ViewOptions) -> Display {
 }
 
 impl Workspace {
-    pub(super) fn show_computer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        // 默认仅唤起窗口, 保留当前编辑,选区和焦点.
-        if !self.desktop.view.external.computer_tab || self.privacy.active() {
-            return;
-        }
-        self.open_place(false, w, cx)
-    }
     pub(crate) fn open_place(&mut self, bin: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.privacy.active() {
             return;
@@ -92,6 +86,49 @@ impl Workspace {
             self.read_drive_info(path, cx);
         }
         cx.notify();
+    }
+
+    // 仅为正在显示的盘符按需补齐卷名, 不枚举其他磁盘或网络驱动器
+    pub(crate) fn ensure_drive_label(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        if self.desktop.view.drive_label == xfm_core::DriveLabel::Letter || self.privacy.active() {
+            return;
+        }
+        let path = self.pane(id).tab().path();
+        let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
+            return;
+        };
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            return;
+        };
+        if !path.is_absolute() {
+            return;
+        }
+        let root = PathBuf::from(format!("{}:\\", letter as char));
+        let drives = &mut self.browser.drives;
+        if let Some((_, info)) = drives.rows.iter().find(|(p, _)| p == &root) {
+            if info.is_some() {
+                return;
+            }
+        } else {
+            drives.rows.push((root.clone(), None))
+        }
+        self.read_drive_info(root, cx);
+    }
+
+    pub(crate) fn refresh_drive_labels(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.browser.platform.device_epoch();
+        if epoch != self.browser.drives.label_epoch {
+            self.browser.drives.label_epoch = epoch;
+            if self.panes.iter().any(|p| p.tab().computer()) {
+                self.refresh_drives(cx);
+                return;
+            }
+            self.browser.drives.rows.clear();
+        }
+        self.ensure_drive_label(self.active, cx);
+        if self.dual {
+            self.ensure_drive_label(self.active.other(), cx)
+        }
     }
 
     fn read_drive_info(&mut self, path: PathBuf, cx: &mut Context<Self>) {

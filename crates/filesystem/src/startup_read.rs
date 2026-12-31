@@ -191,7 +191,7 @@ mod tests {
         assert!(!task.matches(&tmp.path().join("child")));
         let dir = futures_lite::future::block_on(task.receive(|_| panic!())).unwrap();
         assert_eq!(dir.entries.len(), 1);
-        assert_eq!(dir.entries[0].name, "中文.txt");
+        assert_eq!(dir.entries[0].name(), "中文.txt");
     }
 
     #[test]

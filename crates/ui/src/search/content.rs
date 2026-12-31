@@ -9,7 +9,7 @@ pub(super) fn read(
     entry: &Entry,
     cancel: &AtomicBool,
 ) -> Option<String> {
-    let ext = entry.extension.as_ref()?.to_str()?.to_ascii_lowercase();
+    let ext = entry.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(
         ext.as_str(),
         "docx" | "pptx" | "xlsx" | "pdf" | "log" | "csv" | "tsv"

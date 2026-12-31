@@ -55,7 +55,7 @@ impl Selection {
                     if !local(path)
                         || e.symlink
                         || !matches!(e.kind, Kind::File | Kind::Directory)
-                        || e.details.attributes.is_some_and(|a| a.offline || a.link)
+                        || e.details.attributes().is_some_and(|a| a.offline || a.link)
                     {
                         return None;
                     }
@@ -273,7 +273,7 @@ impl Workspace {
         if e.path != path
             || e.symlink
             || e.kind != Kind::File
-            || e.details.attributes.is_some_and(|a| a.offline || a.link)
+            || e.details.attributes().is_some_and(|a| a.offline || a.link)
         {
             return None;
         }

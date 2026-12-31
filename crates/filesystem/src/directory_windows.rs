@@ -62,16 +62,6 @@ fn record(page: &[u64]) -> Option<(&FILE_FULL_DIR_INFO, &[u16], usize)> {
     Some((row, name, next / 8))
 }
 
-// record 已排除路径分隔符和冒号. 单个文件名只需找最后一个点,
-// 非 Unicode 名称交给 Path 保留原始编码
-fn extension(name: &OsStr) -> Option<OsString> {
-    let Some(text) = name.to_str() else {
-        return Path::new(name).extension().map(ToOwned::to_owned);
-    };
-    let (stem, suffix) = text.rsplit_once('.')?;
-    (!stem.is_empty() && text != "..").then(|| OsString::from(suffix))
-}
-
 fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry> {
     let attr = row.FileAttributes;
     if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -86,8 +76,7 @@ fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry
     full.push(&name);
     Some(Entry {
         path: PathBuf::from(full),
-        extension: extension(&name),
-        name,
+        label: Default::default(),
         hidden,
         symlink: false,
         kind: if directory {
@@ -101,10 +90,10 @@ fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry
             Some(u64::try_from(row.EndOfFile).ok()?)
         },
         modified: Some(timestamp(row.LastWriteTime)?),
-        details: EntryDetails {
-            created: Some(timestamp(row.CreationTime)?),
-            accessed: Some(timestamp(row.LastAccessTime)?),
-            attributes: Some(Attributes {
+        details: EntryDetails::new(
+            Some(timestamp(row.CreationTime)?),
+            Some(timestamp(row.LastAccessTime)?),
+            Attributes {
                 readonly: attr & FILE_ATTRIBUTE_READONLY.0 != 0,
                 hidden,
                 directory,
@@ -114,8 +103,8 @@ fn entry(prefix: &OsStr, row: &FILE_FULL_DIR_INFO, wide: &[u16]) -> Option<Entry
                 compressed: attr & FILE_ATTRIBUTE_COMPRESSED.0 != 0,
                 encrypted: attr & FILE_ATTRIBUTE_ENCRYPTED.0 != 0,
                 offline: attr & FILE_ATTRIBUTE_OFFLINE.0 != 0,
-            }),
-        },
+            },
+        ),
     })
 }
 
@@ -182,10 +171,15 @@ mod tests {
 
     #[test]
     fn suffix_matches_path_for_single_components() {
+        let check = |name: &OsStr| {
+            let row = FILE_FULL_DIR_INFO::default();
+            let wide: Vec<_> = std::os::windows::ffi::OsStrExt::encode_wide(name).collect();
+            let item = entry(OsStr::new(r"C:\test\"), &row, &wide).unwrap();
+            assert_eq!(item.name(), name);
+            assert_eq!(item.extension(), Path::new(name).extension());
+        };
         for name in [
             "plain",
-            ".",
-            "..",
             ".profile",
             "a.",
             "a..",
@@ -193,13 +187,9 @@ mod tests {
             "资料.备份.zip",
             "a.中文",
         ] {
-            assert_eq!(
-                extension(OsStr::new(name)).as_deref(),
-                Path::new(name).extension()
-            );
+            check(OsStr::new(name));
         }
-        let name = OsString::from_wide(&[97, 46, 0xd800]);
-        assert_eq!(extension(&name).as_deref(), Path::new(&name).extension());
+        check(&OsString::from_wide(&[97, 46, 0xd800]));
     }
 
     #[test]
@@ -224,8 +214,8 @@ mod tests {
             assert_eq!(result.entries.len(), standard.entries.len());
             for (x, y) in result.entries.iter().zip(standard.entries.iter()) {
                 assert_eq!(x.path.as_os_str(), y.path.as_os_str());
-                assert_eq!(x.name, y.name);
-                assert_eq!(x.extension, y.extension);
+                assert_eq!(x.name(), y.name());
+                assert_eq!(x.extension(), y.extension());
                 assert_eq!(x.kind, y.kind);
                 assert_eq!(x.size, y.size);
                 assert_eq!(x.modified, y.modified);

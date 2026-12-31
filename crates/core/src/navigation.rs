@@ -69,6 +69,7 @@ pub struct Navigation {
     next_id: u64,
     pending: Option<(ReadRequest, Option<usize>)>,
     restore_fallback: Option<PathBuf>,
+    ghost: Option<PathBuf>,
 }
 
 impl Navigation {
@@ -79,6 +80,7 @@ impl Navigation {
             next_id: 0,
             pending: None,
             restore_fallback: None,
+            ghost: None,
         }
     }
 
@@ -113,6 +115,7 @@ impl Navigation {
         let Some(fallback) = self.restore_fallback.take() else {
             return false;
         };
+        self.ghost = None;
         self.history = vec![fallback];
         self.cursor = 0;
         true
@@ -131,10 +134,49 @@ impl Navigation {
         {
             return false;
         }
+        self.ghost = None;
         self.history = history;
         self.cursor = cursor;
         self.restore_fallback = None;
         true
+    }
+
+    pub fn ghost(&self) -> Option<&Path> {
+        self.ghost.as_deref()
+    }
+
+    pub fn clear_ghost(&mut self) {
+        self.ghost = None;
+    }
+
+    // 每个标签只记一个最深的后代, 不探测目录. 迟到的结果不能覆盖后来访问的分支
+    fn track_branch(&mut self, dest: &Path, success: bool) {
+        if dest == self.path() {
+            return;
+        }
+        if !success {
+            if self
+                .ghost
+                .as_ref()
+                .is_some_and(|p| p.starts_with(dest) && dest.starts_with(self.path()))
+            {
+                self.ghost = None;
+            }
+            return;
+        }
+        if !dest.is_absolute() || !self.path().is_absolute() {
+            self.ghost = None;
+        } else if self.path().starts_with(dest) {
+            if self.ghost.is_none() {
+                self.ghost = Some(self.path().to_owned());
+            }
+        } else if self
+            .ghost
+            .as_ref()
+            .is_some_and(|p| p == dest || !p.starts_with(dest))
+        {
+            self.ghost = None;
+        }
     }
 
     pub fn can_back(&self) -> bool {
@@ -207,9 +249,11 @@ impl Navigation {
         if !self.is_current(id) {
             return false;
         }
-        if let Some((request, index)) = self.pending.take()
-            && success
-        {
+        if let Some((request, index)) = self.pending.take() {
+            self.track_branch(&request.path, success);
+            if !success {
+                return true;
+            }
             self.restore_fallback = None;
             if let Some(index) = index {
                 self.cursor = index;
@@ -338,4 +382,32 @@ mod tests {
         assert!(nav.complete(forward.id, true));
         assert_eq!(nav.path(), root);
     }
+}
+
+#[test]
+fn ghosts_keep_the_deepest_child_and_discard_failed_or_unrelated_targets() {
+    let root = std::env::temp_dir();
+    let child = root.join("Fonts");
+    let deep = child.join("Black");
+    let mut n = Navigation::new(deep.clone());
+    let open = |n: &mut Navigation, p: &Path, ok| {
+        let req = n.begin(Intent::Open(p.to_owned())).unwrap();
+        assert!(n.complete(req.id, ok));
+    };
+    open(&mut n, &child, true);
+    open(&mut n, &root, true);
+    assert_eq!(n.ghost(), Some(deep.as_path()));
+    let stale = n.begin(Intent::Open(deep.clone())).unwrap();
+    open(&mut n, &child, true);
+    assert!(!n.complete(stale.id, false));
+    assert_eq!(n.ghost(), Some(deep.as_path()));
+    open(&mut n, &deep, false);
+    assert_eq!(n.ghost(), None);
+    assert_eq!(n.path(), child);
+    open(&mut n, &root, true);
+    open(&mut n, &root.join("Fonts2"), true);
+    assert_eq!(n.ghost(), None);
+    open(&mut n, &root, true);
+    open(&mut n, Path::new(DASHBOARD), true);
+    assert_eq!(n.ghost(), None);
 }

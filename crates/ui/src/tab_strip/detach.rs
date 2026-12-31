@@ -16,7 +16,13 @@ impl Workspace {
         let drag = self.tab_drag.as_ref().filter(|d| d.moved)?;
         let source = self.pane(drag.source);
         let tab = source.tabs.iter().find(|t| t.id == drag.id)?;
-        let label = if drag.destination.is_some() {
+        let label = if drag.push.captured() && !drag.outside(w) {
+            if drag.push.ready() {
+                tr("松开收起标签组")
+            } else {
+                tr("向上轻推收起标签组")
+            }
+        } else if drag.destination.is_some() {
             tr("移动标签页")
         } else if drag.outside(w) {
             tr("移动到新窗口")
@@ -26,7 +32,9 @@ impl Workspace {
         let p = self.palette;
         let at = drag.cursor;
         let size = w.viewport_size();
-        let hint = if tab.locked || tab.locked_path.is_some() || source.tabs.len() == 1 {
+        let hint = if !drag.push.captured()
+            && (tab.locked || tab.locked_path.is_some() || source.tabs.len() == 1)
+        {
             tr("锁定页或最后一页会保留在原窗口")
         } else {
             label

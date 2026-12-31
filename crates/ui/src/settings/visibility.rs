@@ -19,6 +19,8 @@ pub(super) enum OptionKey {
     Lines,
     AddressNewTab,
     AddressCompletion,
+    SingleGroup,
+    GhostCrumbs,
     AddressNavigation,
     ColumnButton,
     TabDisplay,
@@ -111,6 +113,18 @@ impl OptionKey {
             Self::RememberFiles => opts.remember_files = checked,
             Self::Lines => opts.hide_lines = !checked,
             Self::AddressNewTab => opts.address_new_tab = checked,
+            Self::SingleGroup if opts.vertical_tabs => opts.single_tree_group = checked,
+            Self::SingleGroup => opts.single_tab_group = checked,
+            Self::GhostCrumbs => {
+                opts.ghost_crumbs = checked;
+                if !checked {
+                    for pane in &mut workspace.panes {
+                        for tab in &mut pane.tabs {
+                            tab.navigation.clear_ghost();
+                        }
+                    }
+                }
+            }
             Self::AddressNavigation => opts.address_navigation = checked,
             Self::AddressCompletion => {
                 opts.address_completion = checked;

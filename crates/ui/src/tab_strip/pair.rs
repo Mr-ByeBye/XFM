@@ -1,7 +1,7 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn pair_index(&self, id: PaneId, tab: &DirectoryTab) -> Option<usize> {
+    pub(crate) fn pair_index(&self, id: PaneId, tab: &DirectoryTab) -> Option<usize> {
         let (pair, origin) = tab.split_pair?;
         self.pane(id.other())
             .tabs

@@ -8,17 +8,7 @@ pub(super) fn prompt(
     w: &Window,
     title: &'static str,
 ) -> Dialog {
-    let header = div()
-        .id("terminal-dialog-title")
-        .h(px(21.))
-        .flex()
-        .items_center()
-        .child(title);
-    drag.place(dialog, w, header, px(450.), px(122.))
-        .px(px(16.))
-        .py(px(12.))
-        .gap(px(9.))
-        .confirm()
+    drag.standard(dialog, w, title, 450., 166.).confirm()
 }
 
 impl Workspace {

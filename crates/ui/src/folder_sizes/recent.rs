@@ -358,8 +358,7 @@ mod tests {
     fn entry(path: &str) -> Entry {
         Entry {
             path: path.into(),
-            name: path.into(),
-            extension: None,
+            label: xfm_core::EntryLabel::custom(path.into(), None),
             kind: Kind::Directory,
             symlink: false,
             hidden: false,

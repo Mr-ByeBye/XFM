@@ -39,6 +39,7 @@ type TagBounds = std::rc::Rc<std::cell::RefCell<Vec<(gpui::Bounds<gpui::Pixels>,
 pub(crate) struct Marks {
     pub recent: Arc<Vec<xfm_core::FileUse>>,
     items: BTreeMap<PathBuf, Mark>,
+    color_revision: u64,
     counts: BTreeMap<String, (String, usize)>,
     // 按直接父目录统计带标签的项目, 绘制表头时不扫描文件列表
     tagged_folders: BTreeMap<PathBuf, usize>,
@@ -193,6 +194,7 @@ impl Marks {
             .chain(self.recent.iter().map(|item| &item.path))
     }
     fn apply(&mut self, changes: &xfm_filesystem::PathChanges) {
+        self.color_revision = self.color_revision.wrapping_add(1);
         if !self.recent.is_empty() {
             let mut seen = HashSet::new();
             // 只应用已提交的路径映射, 先按原路径计算, 交换名称时不会串到另一个文件.
@@ -395,79 +397,246 @@ impl Workspace {
         }));
     }
 
-    pub(crate) fn file_color(&self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = paths.first() else {
+    fn apply_color(
+        &mut self,
+        paths: &[PathBuf],
+        value: TabColor,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut undo = Vec::new();
+        for path in paths {
+            let mut mark = self.marks.get(path);
+            if mark.color == value {
+                continue;
+            }
+            undo.push((path.clone(), mark.color));
+            mark.color = value;
+            self.marks.set(path.clone(), mark);
+        }
+        if undo.is_empty() {
             return;
-        };
+        }
+        self.marks.color_revision = self.marks.color_revision.wrapping_add(1);
+        let revision = self.marks.color_revision;
+        self.remember(w);
+        cx.notify();
+        let owner = cx.weak_entity();
+        w.push_notification(
+            gpui_component::notification::Notification::info(xfm_core::tr(
+                "名称颜色已更改, 点击撤销",
+            ))
+            .id::<Marks>()
+            .on_click(move |_, w, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    if this.marks.color_revision != revision || this.privacy.active() {
+                        return;
+                    }
+                    for (path, color) in &undo {
+                        let mut mark = this.marks.get(path);
+                        if mark.color == value {
+                            mark.color = *color;
+                            this.marks.set(path.clone(), mark);
+                        }
+                    }
+                    this.marks.color_revision = revision.wrapping_add(1);
+                    this.remember(w);
+                    cx.notify();
+                });
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn file_color(&self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        use std::{cell::Cell, rc::Rc};
+        use xfm_core::{TabLayout, tr};
+        let Some(first) = paths.first() else { return };
         let color = self.marks.get(first).color;
         let selected = paths
             .iter()
             .all(|path| self.marks.get(path).color == color)
             .then_some(color);
         let title = if paths.len() == 1 {
-            crate::tab::path_title(first)
+            first
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crate::tab::path_title(first))
         } else {
-            xfm_core::i18n::render("已选 {} 项", &[format!("{}", paths.len())])
+            xfm_core::i18n::render("已选 {} 项", &[paths.len().to_string()])
         };
-        let paths = Arc::new(paths);
+        let paths = Rc::new(paths);
         let p = self.palette;
         let owner = cx.weak_entity();
-        let drag = DialogDrag::named("mark", true, cx);
+        let mode = self.desktop.view.tab_layout();
+        let direct = mode == TabLayout::Line;
+        let drag = DialogDrag::layout("mark", "mark-side", mode, cx);
+        let mut colors = COLORS.to_vec();
+        colors.push((TabColor::Default, "默认"));
+        let picked = Rc::new(Cell::new(
+            colors.iter().position(|(v, _)| Some(*v) == selected),
+        ));
+        let hover = Rc::new(Cell::new(None::<usize>));
+        let focus = cx.focus_handle();
+        let keys = focus.clone();
+        let revision = self.marks.color_revision;
         w.open_dialog(cx, move |d, w, _| {
-            let header = div().id("mark-title").child(xfm_core::tr("设置名称颜色"));
-            let mut choices = div().mt(theme::INSET).flex().flex_wrap().gap(theme::GAP);
-            for (i, (value, label)) in COLORS
-                .map(|(c, s)| (c, xfm_core::tr(s)))
-                .into_iter()
-                .chain([(TabColor::Default, xfm_core::tr("默认"))])
-                .enumerate()
-            {
-                let weak = owner.clone();
-                let targets = paths.clone();
-                let tint = if value == TabColor::Default {
+            let width = if mode == TabLayout::Levels {
+                370.
+            } else {
+                408.
+            };
+            let count = if mode == TabLayout::Tree || w.viewport_size().width < px(390.) {
+                2
+            } else {
+                4
+            };
+            let height = if mode == TabLayout::Levels { 58. } else { 34. };
+            let paint = |value| {
+                if value == TabColor::Default {
                     p.text
                 } else {
                     p.tab_color(value)
-                };
-                let checked = Some(value) == selected;
-                choices = choices.child(
+                }
+            };
+            let current = picked.get();
+            let preview = hover.get().or(current);
+            let sample = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .bg(p.chrome)
+                .border_1()
+                .border_color(p.border)
+                .rounded(theme::RADIUS)
+                .px(px(10.))
+                .py(px(8.))
+                .child(
                     div()
-                        .id(("mark", i))
-                        .w(px(80.))
-                        .h(px(32.))
-                        .rounded(theme::RADIUS)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(theme::GAP)
-                        .cursor_pointer()
-                        .bg(if checked { p.selected } else { p.header })
-                        .hover(move |b| b.bg(p.hover))
-                        .text_color(tint)
-                        .when(checked, |b| b.child(icon("check").size(px(13.))))
-                        .child(label)
-                        .on_click(move |_, w, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                for path in targets.iter() {
-                                    this.marks.set(
-                                        path.clone(),
-                                        Mark {
-                                            color: value,
-                                            ..this.marks.get(path)
-                                        },
-                                    );
-                                }
-                                this.remember(w);
-                                cx.notify();
-                            });
-                            w.close_dialog(cx);
-                        }),
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(p.muted)
+                        .child(preview.map_or(tr("多种颜色"), |i| tr(colors[i].1))),
+                )
+                .child(
+                    div()
+                        .text_color(preview.map_or(p.text, |i| paint(colors[i].0)))
+                        .child(title.clone()),
                 );
+            let mut grid = div()
+                .id("color-grid")
+                .track_focus(&keys)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(sample);
+            for (r, row) in colors.chunks(count).enumerate() {
+                let mut line = div().flex().w_full().gap(px(6.));
+                for (j, &(value, label)) in row.iter().enumerate() {
+                    let i = r * count + j;
+                    let checked = current == Some(i);
+                    let pick = picked.clone();
+                    let over = hover.clone();
+                    let tint = paint(value);
+                    let view = owner.clone();
+                    let targets = paths.clone();
+                    line = line.child(
+                        div()
+                            .id(("mark", i))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(height))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(mode == TabLayout::Levels, |b| b.flex_col())
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .text_color(p.text)
+                            .rounded(theme::RADIUS)
+                            .border_1()
+                            .border_color(if checked { p.accent } else { p.border })
+                            .bg(if checked {
+                                p.selected
+                            } else if hover.get() == Some(i) {
+                                p.hover
+                            } else {
+                                p.header
+                            })
+                            .child(div().size(px(10.)).rounded_full().bg(tint))
+                            .child(div().truncate().child(tr(label)))
+                            .when(checked, |b| {
+                                b.child(icon("check").text_color(p.accent).size(px(12.)))
+                            })
+                            .on_hover(move |hit, w, _| {
+                                if *hit {
+                                    over.set(Some(i))
+                                } else if over.get() == Some(i) {
+                                    over.set(None)
+                                }
+                                w.refresh()
+                            })
+                            .on_click(move |_, w, cx| {
+                                if direct {
+                                    let _ = view.update(cx, |this, cx| {
+                                        if this.marks.color_revision == revision {
+                                            this.apply_color(&targets, value, w, cx)
+                                        }
+                                    });
+                                    w.close_dialog(cx);
+                                } else {
+                                    pick.set(Some(i));
+                                    w.refresh();
+                                }
+                            }),
+                    );
+                }
+                grid = grid.child(line);
             }
-            drag.place(d, w, header, px(408.), px(196.))
-                .child(div().truncate().text_color(p.muted).child(title.clone()))
-                .child(choices)
+            let cursor = picked.clone();
+            let over = hover.clone();
+            let grid = grid.on_key_down(move |e, w, cx| {
+                let step = match e.keystroke.key.as_str() {
+                    "left" => 7,
+                    "right" => 1,
+                    "up" => 8 - count,
+                    "down" => count,
+                    _ => return,
+                };
+                cursor.set(Some(cursor.get().map_or(0, |i| (i + step) % 8)));
+                over.set(None);
+                w.refresh();
+                cx.stop_propagation();
+            });
+            let owner = owner.clone();
+            let paths = paths.clone();
+            let pick = picked.clone();
+            let estimate =
+                142. + (8 / count) as f32 * (height + 6.) + if direct { 0. } else { 54. };
+            let dialog = drag.standard(d, w, tr("设置名称颜色"), width, estimate);
+            let dialog = if direct {
+                dialog
+            } else {
+                dialog.confirm().button_props(
+                    gpui_component::dialog::DialogButtonProps::default()
+                        .ok_text(tr("应用"))
+                        .cancel_text(tr("取消")),
+                )
+            };
+            let color = current.map(|i| colors[i].0);
+            dialog.child(grid).on_ok(move |_, w, cx| {
+                let Some(value) = color else { return false };
+                if pick.get() != current {
+                    return false;
+                }
+                let _ = owner.update(cx, |this, cx| {
+                    if this.marks.color_revision == revision {
+                        this.apply_color(&paths, value, w, cx)
+                    }
+                });
+                true
+            })
         });
+        w.on_next_frame(move |w, _| focus.focus(w));
     }
 }
 
@@ -500,9 +669,8 @@ mod tests {
     #[test]
     fn ranking_preserves_group_boundaries_and_manual_pins() {
         let entries = ["a.txt", "b.zip", "c.txt", "d.zip", "e.zip"].map(|name| Entry {
-            name: name.into(),
             path: name.into(),
-            extension: Path::new(name).extension().map(ToOwned::to_owned),
+            label: Default::default(),
             kind: Kind::File,
             hidden: false,
             symlink: false,
@@ -537,9 +705,8 @@ mod tests {
             .map(|i| {
                 let name = format!("{i:06}.txt");
                 Entry {
-                    name: name.clone().into(),
                     path: name.into(),
-                    extension: Some("txt".into()),
+                    label: Default::default(),
                     kind: Kind::File,
                     hidden: false,
                     symlink: false,
@@ -603,9 +770,8 @@ mod tests {
     fn sort_tag_column_and_update_nested_counts_after_a_rename() {
         let mut marks = Marks::default();
         let entries = ["a", "b", "c"].map(|name| Entry {
-            name: name.into(),
             path: PathBuf::from("root").join(name),
-            extension: None,
+            label: Default::default(),
             kind: Kind::File,
             hidden: false,
             symlink: false,
@@ -682,9 +848,8 @@ mod tests {
     #[test]
     fn pinning_preserves_sort_filters_and_restores_exact_order() {
         let entries = ["a", "y", "z", "h"].map(|name| Entry {
-            name: name.into(),
             path: PathBuf::from("a").join(name),
-            extension: None,
+            label: Default::default(),
             kind: if name == "y" {
                 Kind::Directory
             } else {

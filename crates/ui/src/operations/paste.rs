@@ -229,7 +229,12 @@ impl Workspace {
             let owner = owner.clone();
             drag.standard(d, win, xfm_core::tr("粘贴图片或文字为文件"), 480., 210.)
                 .confirm()
-                .child(div().child(data.parent.join(&data.name).display().to_string()))
+                .child(
+                    div().child(
+                        xfm_filesystem::operation_display_path(&data.parent.join(&data.name))
+                            .into_owned(),
+                    ),
+                )
                 .on_ok(move |_, _, cx| {
                     let _ = owner.update(cx, |v, cx| v.write_content(data.clone(), cx));
                     true
@@ -259,7 +264,10 @@ impl Workspace {
             let result = job.await;
             let _ = v.update(cx, |v, cx| match result {
                 Ok((path, undo)) => {
-                    let msg = xfm_core::i18n::render("已保存 {}", &[path.display().to_string()]);
+                    let msg = xfm_core::i18n::render(
+                        "已保存 {}",
+                        &[xfm_filesystem::operation_display_path(&path).into_owned()],
+                    );
                     v.pane_feedback(target, FileNotice::finished(msg), cx);
                     v.record_saved_files(
                         xfm_core::tr("粘贴图片或文字为文件"),

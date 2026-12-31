@@ -1,6 +1,101 @@
 //! 分隔线覆盖两栏的公共边. 命中范围只影响鼠标, 不从列表可用宽度里扣除
 use super::*;
 
+impl ResizeDrag {
+    pub(super) fn vertical(self) -> bool {
+        matches!(
+            self,
+            Self::Stacked { .. }
+                | Self::Station
+                | Self::Preview {
+                    side: xfm_core::ToolPosition::Bottom,
+                    ..
+                }
+                | Self::Tools {
+                    side: xfm_core::ToolPosition::Bottom,
+                    ..
+                }
+        )
+    }
+
+    fn coordinate(self, position: gpui::Point<Pixels>) -> Pixels {
+        if self.vertical() {
+            position.y
+        } else {
+            position.x
+        }
+    }
+}
+
+pub(super) struct Motion {
+    target: ResizeDrag,
+    start: Pixels,
+    last: Pixels,
+}
+
+impl Motion {
+    pub(super) fn new(target: ResizeDrag, position: gpui::Point<Pixels>) -> Self {
+        let start = target.coordinate(position);
+        Self {
+            target,
+            start,
+            last: start,
+        }
+    }
+
+    pub(super) fn advance(&mut self, position: gpui::Point<Pixels>) -> Option<(ResizeDrag, f32)> {
+        let at = self.target.coordinate(position);
+        if at == self.last {
+            return None;
+        }
+        self.last = at;
+        Some((self.target, f32::from(at - self.start)))
+    }
+}
+
+// 分隔线会挡住底下的列表, 也会挡住根视图的冒泡事件
+// 从按下后的第一次移动起就在捕获阶段跟踪, 不依赖鼠标是否已经离开手柄
+pub(super) fn capture(cx: &Context<Workspace>) -> impl IntoElement + use<> {
+    let owner = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let view = owner.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture()
+                    && let Some(view) = view.upgrade()
+                    && view.read(cx).drag.is_some()
+                {
+                    view.update(cx, |ws, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            ws.resize_to(event.position, window, cx);
+                            cx.stop_propagation();
+                        } else {
+                            ws.drag = None;
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase.capture()
+                    && event.button == MouseButton::Left
+                    && let Some(view) = owner.upgrade()
+                    && view.read(cx).drag.is_some()
+                {
+                    view.update(cx, |ws, cx| {
+                        ws.resize_to(event.position, window, cx);
+                        ws.drag = None;
+                        ws.remember(window);
+                        cx.stop_propagation();
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 pub(super) fn tab_widths(width: f32, preferred: u16, vertical: bool) -> (f32, f32, f32) {
     let max = (width - 210.).clamp(100., 320.);
     let extent = f32::from(preferred).clamp(100., max);
@@ -115,6 +210,41 @@ pub(super) fn dock(handle: Stateful<Div>, side: xfm_core::ToolPosition, extent: 
 mod tests {
     use super::*;
     use gpui::{Bounds, point, size};
+
+    #[test]
+    fn sidebar_tracks_small_steps_from_press_and_skips_unchanged_width() {
+        let mut drag = Motion::new(
+            ResizeDrag::Sidebar { width: 198. },
+            point(px(198.), px(315.)),
+        );
+        for dx in [0.5, 1., 2., 3., 4., 3., 0., -1., -2.] {
+            let x = px(198. + dx);
+            assert_eq!(drag.advance(point(x, px(315.))).map(|(_, d)| d), Some(dx));
+            assert!(drag.advance(point(x, px(280.))).is_none());
+        }
+    }
+
+    #[test]
+    fn stacked_resize_uses_release_height_even_without_a_move() {
+        let start = point(px(640.), px(462.));
+        for target in [
+            ResizeDrag::Stacked { split: 0.5 },
+            ResizeDrag::Station,
+            ResizeDrag::Preview {
+                side: xfm_core::ToolPosition::Bottom,
+                extent: 200.,
+                min: 80.,
+                max: 600.,
+            },
+        ] {
+            let mut drag = Motion::new(target, start);
+            assert!(drag.advance(start).is_none());
+            assert_eq!(
+                drag.advance(point(px(657.), px(461.))).map(|(_, d)| d),
+                Some(-1.)
+            );
+        }
+    }
 
     #[test]
     fn tab_rail_and_content_fill_the_pane_after_resize_and_layout_changes() {

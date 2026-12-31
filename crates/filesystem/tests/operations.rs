@@ -610,8 +610,8 @@ fn directory_merge_requests_a_separate_decision_for_existing_files() {
             observed.push(conflict.kind);
             match conflict.kind {
                 ConflictKind::Directories => Answer {
-                    decision: Decision::Merge,
                     repeat: true,
+                    ..Answer::once(Decision::Merge)
                 },
                 ConflictKind::Files => Answer::once(Decision::Skip),
                 _ => Answer::once(Decision::Cancel),
@@ -623,6 +623,188 @@ fn directory_merge_requests_a_separate_decision_for_existing_files() {
     assert_eq!(report.skipped, 1);
     assert_eq!(fs::read(target.join("project/shared")).unwrap(), b"old");
     assert_eq!(fs::read(target.join("project/fresh")).unwrap(), b"fresh");
+}
+
+#[test]
+fn repeated_merge_only_replaces_files_inside_merged_directories() {
+    use xfm_filesystem::ConflictKind;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    for base in [&source, &target] {
+        let text = if base == &source { "new" } else { "old" };
+        for dir in ["first", "second"] {
+            fs::create_dir_all(base.join(dir).join("nested")).unwrap();
+            fs::write(base.join(dir).join("nested/shared.txt"), text).unwrap();
+        }
+        fs::write(base.join("outside.txt"), text).unwrap();
+    }
+    fs::write(source.join("first/other"), "file").unwrap();
+    fs::create_dir(target.join("first/other")).unwrap();
+    let mut observed = Vec::new();
+    let sources = ["first", "second", "outside.txt"].map(|name| source.join(name));
+    execute(
+        &Host,
+        copy_to(sources, &target),
+        &TaskControl::default(),
+        |conflict| {
+            observed.push(conflict.kind);
+            match conflict.kind {
+                ConflictKind::Directories => Answer {
+                    decision: Decision::Merge,
+                    repeat: true,
+                    merge_files: Some(Decision::Replace),
+                },
+                _ => Answer::once(Decision::Skip),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        observed,
+        [
+            ConflictKind::Directories,
+            ConflictKind::Different,
+            ConflictKind::Files
+        ]
+    );
+    assert!(target.join("first/other").is_dir());
+    assert_eq!(fs::read(target.join("outside.txt")).unwrap(), b"old");
+    for dir in ["first", "second"] {
+        assert_eq!(
+            fs::read(target.join(dir).join("nested/shared.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(source.join(dir).join("nested/shared.txt")).unwrap(),
+            b"new"
+        );
+    }
+}
+
+#[test]
+fn nested_merge_prompt_never_inherits_an_unrepeated_overwrite() {
+    use xfm_filesystem::ConflictKind;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("folder");
+    let target = root.path().join("target");
+    let dest = target.join("folder");
+    for base in [&source, &dest] {
+        fs::create_dir_all(base.join("nested")).unwrap();
+        for relative in ["direct", "nested/shared"] {
+            fs::write(
+                base.join(relative),
+                if base == &source { "new" } else { "old" },
+            )
+            .unwrap();
+        }
+    }
+
+    let mut observed = Vec::new();
+    execute(
+        &Host,
+        copy_to([&source], &target),
+        &TaskControl::default(),
+        |conflict| {
+            observed.push(conflict.kind);
+            match conflict.kind {
+                ConflictKind::Directories
+                    if conflict.source.path.file_name() == source.file_name() =>
+                {
+                    Answer {
+                        merge_files: Some(Decision::Replace),
+                        ..Answer::once(Decision::Merge)
+                    }
+                }
+                ConflictKind::Directories => Answer::once(Decision::Merge),
+                ConflictKind::Files => Answer::once(Decision::Skip),
+                _ => Answer::once(Decision::Cancel),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        observed,
+        [
+            ConflictKind::Directories,
+            ConflictKind::Directories,
+            ConflictKind::Files
+        ]
+    );
+    assert_eq!(fs::read(dest.join("direct")).unwrap(), b"new");
+    assert_eq!(fs::read(dest.join("nested/shared")).unwrap(), b"old");
+    assert_eq!(fs::read(source.join("nested/shared")).unwrap(), b"new");
+}
+
+#[test]
+fn one_merge_can_override_the_task_file_rule_without_changing_it() {
+    use xfm_filesystem::ConflictKind;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    for base in [&source, &target] {
+        fs::create_dir_all(base.join("folder")).unwrap();
+        for name in ["before", "folder/shared.txt", "after"] {
+            fs::write(base.join(name), if base == &source { "new" } else { "old" }).unwrap();
+        }
+    }
+    let mut observed = Vec::new();
+    let sources = ["before", "folder", "after"].map(|name| source.join(name));
+    execute(
+        &Host,
+        copy_to(sources, &target),
+        &TaskControl::default(),
+        |conflict| {
+            observed.push(conflict.kind);
+            match conflict.kind {
+                ConflictKind::Files => Answer {
+                    repeat: true,
+                    ..Answer::once(Decision::Skip)
+                },
+                ConflictKind::Directories => Answer {
+                    merge_files: Some(Decision::KeepBoth),
+                    ..Answer::once(Decision::Merge)
+                },
+                _ => Answer::once(Decision::Cancel),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(observed, [ConflictKind::Files, ConflictKind::Directories]);
+    for name in ["before", "folder/shared.txt", "after"] {
+        assert_eq!(fs::read(target.join(name)).unwrap(), b"old");
+    }
+    let mut copies: Vec<_> = fs::read_dir(target.join("folder"))
+        .unwrap()
+        .map(|e| fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    copies.sort();
+    assert_eq!(copies, [b"new".to_vec(), b"old".to_vec()]);
+}
+
+#[test]
+fn reject_invalid_merge_policy_before_touching_target() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("folder");
+    let target = root.path().join("target");
+    fs::create_dir_all(target.join("folder")).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("shared"), "new").unwrap();
+    fs::write(target.join("folder/shared"), "old").unwrap();
+    let result = execute(
+        &Host,
+        copy_to([&source], &target),
+        &TaskControl::default(),
+        |_| Answer {
+            merge_files: Some(Decision::Merge),
+            ..Answer::once(Decision::Merge)
+        },
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(target.join("folder/shared")).unwrap(), b"old");
 }
 
 #[test]

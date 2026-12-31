@@ -49,7 +49,7 @@ impl Cache {
             .states
             .as_ref()
             .ok()?
-            .get(&entry.name)
+            .get(entry.name())
             .copied()
     }
     pub(super) fn git_report(&self, id: PaneId, path: &std::path::Path) -> Option<Arc<Report>> {

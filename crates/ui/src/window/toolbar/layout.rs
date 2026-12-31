@@ -195,6 +195,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_group_button_does_not_displace_other_tools() {
+        let opts = ToolbarSettings {
+            order: ["up", "tab-groups", "back", "gap", "settings"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let items = ordered(&opts);
+        assert_eq!(items[0].id, "up");
+        assert_eq!(items[1].id, "back");
+        assert!(!items.iter().any(|it| it.id == "tab-groups"));
+        for editing in [false, true] {
+            let layout = Layout::new(&opts, true, editing, false, 1600., |_| 56.);
+            assert!(
+                !layout
+                    .slots
+                    .iter()
+                    .any(|s| s.item.id == "tab-groups" || s.label)
+            );
+        }
+    }
+
+    #[test]
     fn dual_actions_are_contextual_and_reserve_the_menu_target() {
         let opts = ToolbarSettings::default();
         for editing in [false, true] {

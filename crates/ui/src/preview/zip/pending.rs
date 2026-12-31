@@ -7,6 +7,7 @@ type OwnerAction = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Work
 pub(crate) enum Leave {
     Close,
     Browse(isize, bool),
+    FolderBack(bool),
     Dock,
     Follow,
     Owner(OwnerAction),
@@ -55,6 +56,7 @@ impl Preview {
     pub(super) fn resume_zip(&mut self, next: Leave, w: &mut Window, cx: &mut Context<Self>) {
         match next {
             Leave::Close => w.remove_window(),
+            Leave::FolderBack(root) => self.folder_back(root, w, cx),
             Leave::Browse(delta, images) => self.browse(delta, images, w, cx),
             Leave::Dock => self.dock(w, cx),
             Leave::Follow => w.refresh(),
@@ -244,7 +246,7 @@ impl Preview {
             summary.push_str(", ");
             summary.push_str(&render("将移除 {} 项", &[z.removed.to_string()]));
         }
-        let file = self.entry.name.to_string_lossy().into_owned();
+        let file = self.entry.name().to_string_lossy().into_owned();
         let list = uniform_list(
             "zip-pending-list",
             z.changes.len(),

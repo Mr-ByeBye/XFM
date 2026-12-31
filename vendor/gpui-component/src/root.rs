@@ -126,10 +126,12 @@ impl WindowExt for Window {
                 root.previous_focus_handle = window.focused(cx);
             }
 
+            let return_focus = window.focused(cx);
             let focus_handle = cx.focus_handle();
             focus_handle.focus(window);
 
             root.active_dialogs.push(ActiveDialog {
+                return_focus,
                 focus_handle,
                 builder: Rc::new(build),
             });
@@ -144,11 +146,15 @@ impl WindowExt for Window {
     fn close_dialog(&mut self, cx: &mut App) {
         Root::update(self, cx, move |root, window, cx| {
             root.focused_input = None;
-            root.active_dialogs.pop();
+            let previous = root.active_dialogs.pop().and_then(|d| d.return_focus);
 
             if let Some(top_dialog) = root.active_dialogs.last() {
-                // Focus the next dialog.
-                top_dialog.focus_handle.focus(window);
+                // 仅恢复仍属于父弹窗的输入焦点, 控件已移除时退回父弹窗
+                previous
+                    .as_ref()
+                    .filter(|h| top_dialog.focus_handle.contains(h, window))
+                    .unwrap_or(&top_dialog.focus_handle)
+                    .focus(window);
             } else {
                 // Restore focus if there are no more dialogs.
                 root.focus_back(window, cx);
@@ -231,6 +237,7 @@ struct ActiveSheet {
 
 #[derive(Clone)]
 pub(crate) struct ActiveDialog {
+    return_focus: Option<FocusHandle>,
     focus_handle: FocusHandle,
     builder: Rc<dyn Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static>,
 }

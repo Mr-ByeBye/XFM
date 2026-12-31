@@ -428,11 +428,13 @@ impl Workspace {
                             Operation::Move(plan) => (plan.source(0), plan.paths().len()),
                             _ => (None, 0),
                         };
-                        let source = first.map(|p| p.display().to_string()).unwrap_or_default();
+                        let source = first
+                            .map(|p| xfm_filesystem::operation_display_path(p).into_owned())
+                            .unwrap_or_default();
                         let dest = job
                             .operation
                             .affected_directory()
-                            .map(|p| p.display().to_string())
+                            .map(|p| xfm_filesystem::operation_display_path(p).into_owned())
                             .unwrap_or_default();
                         div()
                             .flex()

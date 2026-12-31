@@ -338,6 +338,10 @@ impl Preview {
             self.key(e, w, cx);
             return;
         }
+        if !input && self.folder_key(e, w, cx) {
+            return;
+        }
+        let Some(s) = &self.inspector else { return };
         if !input && s.mode == Mode::Font {
             if self.wall_key(e, w, cx) {
                 return;

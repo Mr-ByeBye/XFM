@@ -50,8 +50,7 @@ impl ExportFiles for Selected {
             return Err(InvalidData.into());
         }
         let ext = e
-            .extension
-            .as_deref()
+            .extension()
             .and_then(|s| s.to_str())
             .ok_or(InvalidData)?
             .to_ascii_lowercase();

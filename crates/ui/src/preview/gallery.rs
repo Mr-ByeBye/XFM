@@ -101,6 +101,7 @@ impl Preview {
             return false;
         }
         self.pane.is_none()
+            || self.opened_folder.is_some()
             || self.album_single()
             || self
                 .owner
@@ -109,6 +110,9 @@ impl Preview {
     }
 
     fn photo_list(&self, cx: &gpui::App) -> Option<Listing> {
+        if self.opened_folder.is_some() {
+            return None;
+        }
         let Origin::List(pane, id) = self.origin else {
             return None;
         };
@@ -202,6 +206,10 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inside_folder() {
+            self.folder_step(delta, window, cx);
+            return;
+        }
         if self.pane.is_none()
             && delta != 0
             && self.guard_leave(super::zip::Leave::Browse(delta, images), window, cx)
@@ -326,8 +334,7 @@ mod tests {
     fn entry(name: &str) -> Entry {
         let path = std::path::PathBuf::from(name);
         Entry {
-            name: name.into(),
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             path,
             kind: Kind::File,
             symlink: false,

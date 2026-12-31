@@ -64,7 +64,7 @@ fn select_prefix(
         text.push(ch);
     }
     let Some(row) = (start..list.order.len()).chain(0..start).find(|&row| {
-        let name = &list.by_index(list.order[row]).name;
+        let name = list.by_index(list.order[row]).name();
         name.as_encoded_bytes()
             .get(..text.len())
             .is_some_and(|bytes| bytes.eq_ignore_ascii_case(text.as_bytes()))
@@ -129,9 +129,8 @@ mod tests {
     fn sample() -> DirectoryTab {
         let mut tab = DirectoryTab::new(0, "sample".into());
         let entries = ["A", "D", "E", "Echo", "editor", "E项目", "9.txt"].map(|name| Entry {
-            name: name.into(),
             path: name.into(),
-            extension: None,
+            label: Default::default(),
             kind: if name.ends_with(".txt") {
                 Kind::File
             } else {

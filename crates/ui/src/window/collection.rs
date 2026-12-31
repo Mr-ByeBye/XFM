@@ -139,11 +139,11 @@ impl Item {
             };
             (kind, StationSource::Path(stamp.id))
         };
+        self.path.file_name()?;
         Some((
             xfm_core::Entry {
                 path: self.path.clone(),
-                name: self.path.file_name()?.to_owned(),
-                extension: self.path.extension().map(ToOwned::to_owned),
+                label: Default::default(),
                 kind,
                 symlink: false,
                 hidden: false,

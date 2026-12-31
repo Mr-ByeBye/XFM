@@ -167,8 +167,10 @@ impl Record {
             _lease: self.lease.clone(),
             file: xfm_core::Entry {
                 path: self.file.clone(),
-                name: self.file.file_name().ok_or_else(invalid)?.to_owned(),
-                extension: self.file.extension().map(ToOwned::to_owned),
+                label: xfm_core::EntryLabel::custom(
+                    self.file.file_name().ok_or_else(invalid)?.to_owned(),
+                    self.file.extension().map(ToOwned::to_owned),
+                ),
                 kind: xfm_core::Kind::File,
                 symlink: false,
                 hidden: false,

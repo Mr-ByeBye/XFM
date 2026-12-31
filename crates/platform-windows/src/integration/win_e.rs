@@ -15,15 +15,25 @@ fn paths() -> [String; 4] {
     .map(|suffix| format!("{CLASS}{suffix}"))
 }
 
-pub(super) fn active(reg: &Registry<'_>, plan: &Plan) -> io::Result<bool> {
+pub(super) fn active(reg: &Registry<'_>, plan: &Plan) -> io::Result<(bool, bool)> {
     let Some(key) = optional(reg.open(&paths()[3], false))? else {
-        return Ok(false);
+        return Ok((false, false));
     };
-    Ok(
-        value(Some(&key), "")? == Some(Value::from(plan.computer.as_str()))
-            && value(Some(&key), DELEGATE)? == Some(Value::from(""))
-            && matches!(key.get_u32(CREATED), Ok(1..=4)),
-    )
+    let cmd = value(Some(&key), "")?;
+    let legacy = cmd == Some(Value::from(plan.computer.as_str()));
+    let ours = (legacy || cmd == Some(Value::from(plan.win_e.as_str())))
+        && value(Some(&key), DELEGATE)? == Some(Value::from(""))
+        && matches!(key.get_u32(CREATED), Ok(1..=4));
+    Ok((ours, ours && legacy))
+}
+
+// 只在确认应用的事务内替换自有旧命令, 保留撤销时需要的建键计数和其他值
+pub(super) fn upgrade(reg: &Registry<'_>, plan: &Plan) -> io::Result<()> {
+    if active(reg, plan)? != (true, true) {
+        return Err(io::Error::other("Win+E 设置已变化, 请重新读取"));
+    }
+    reg.open(&paths()[3], true)?.set_string("", &plan.win_e)?;
+    Ok(())
 }
 
 pub(super) fn set(reg: &Registry<'_>, plan: &Plan, enabled: bool) -> io::Result<()> {
@@ -41,7 +51,7 @@ pub(super) fn set(reg: &Registry<'_>, plan: &Plan, enabled: bool) -> io::Result<
             return Err(io::Error::other("Win+E 已有自定义命令, 未覆盖"));
         }
         let key = reg.open(command, true)?;
-        key.set_string("", &plan.computer)?;
+        key.set_string("", &plan.win_e)?;
         key.set_string(DELEGATE, "")?;
         key.set_u32(CREATED, created)?;
     } else {
@@ -71,6 +81,22 @@ pub(super) fn test_restore(root: &Key, plan: &Plan) -> io::Result<()> {
     let on = Integration { win_e: true, ..off };
     apply(Some((off, on)))?;
     assert_eq!(apply(None)?, on);
+    let legacy = Integration {
+        win_e_legacy: true,
+        ..on
+    };
+    {
+        let key = root.options().read().write().open(&paths()[3])?;
+        assert_eq!(key.get_string("")?, plan.win_e);
+        key.set_string("", &plan.computer)?;
+        assert_eq!(apply(None)?, legacy);
+        key.set_string("", "other-app")?;
+        assert!(apply(Some((legacy, on))).is_err());
+        assert_eq!(key.get_string("")?, "other-app");
+        key.set_string("", &plan.computer)?;
+        apply(Some((legacy, on)))?;
+        assert_eq!(key.get_string("")?, plan.win_e);
+    }
     apply(Some((on, off)))?;
     assert!(optional(root.open(CLASS))?.is_none());
     let key = root.create(&paths()[3])?;

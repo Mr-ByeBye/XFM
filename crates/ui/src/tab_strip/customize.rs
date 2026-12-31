@@ -2,6 +2,7 @@ use super::*;
 mod manager;
 mod picker;
 mod quick;
+mod references;
 use crate::operations::dialog_drag::DialogDrag;
 use gpui::{Focusable, WeakEntity};
 use gpui_component::{
@@ -20,6 +21,7 @@ enum Edit {
     Rename(String),
     Replace(String),
     Remove(String),
+    Dissolve(String),
 }
 
 fn action(
@@ -160,6 +162,32 @@ pub(super) fn new_group_action(
     )
 }
 
+// 组记录可独立于打开的标签长期保存. 快捷入口只列实际成员, 同名时优先本栏
+fn count_open_groups(
+    panes: [(PaneId, &[DirectoryTab]); 2],
+) -> std::collections::HashMap<&str, (PaneId, usize)> {
+    let mut open = std::collections::HashMap::new();
+    for (pane, tabs) in panes {
+        for tab in tabs.iter().filter(|t| !t.group.is_empty()) {
+            open.entry(tab.group.as_str()).or_insert((pane, 0)).1 += 1;
+        }
+    }
+    open
+}
+
+impl Workspace {
+    fn open_groups(&self, id: PaneId) -> std::collections::HashMap<&str, (PaneId, usize)> {
+        count_open_groups([
+            (id, &self.pane(id).tabs),
+            (id.other(), &self.pane(id.other()).tabs),
+        ])
+    }
+
+    fn has_group_in(&self, id: PaneId, name: &str) -> bool {
+        self.pane(id).tabs.iter().any(|t| t.group == name)
+    }
+}
+
 pub(super) fn groups(
     menu: PopupMenu,
     id: PaneId,
@@ -173,28 +201,38 @@ pub(super) fn groups(
         let Some(entity) = owner.upgrade() else {
             return menu;
         };
-        let groups = entity
-            .read(cx)
-            .tab_groups
-            .iter()
-            .map(|g| (g.name.clone(), g.tabs.len()))
-            .collect::<Vec<_>>();
+        let main = entity.read(cx);
+        let open = main.open_groups(id);
         let mut menu = menu
             .scrollable(true)
             .item(new_group_action(id, single, &owner));
-        if !groups.is_empty() {
-            menu = menu.item(manager_action(id, &owner)).separator();
+        if !main.tab_groups.is_empty() {
+            menu = menu.item(manager_action(id, &owner));
         }
-        for (name, count) in groups {
-            let open = owner.clone();
+        if open.is_empty() {
+            return menu;
+        }
+        if open.values().any(|(pane, _)| *pane == id) {
+            menu = line::commands(menu, id, None, main, &owner);
+        }
+        menu = menu.separator();
+        for g in &main.tab_groups {
+            let Some(&(pane, count)) = open.get(g.name.as_str()) else {
+                continue;
+            };
+            let name = g.name.clone();
+            let owner = owner.clone();
             menu = menu.item(
                 PopupMenuItem::new(xfm_core::i18n::render(
                     "{name} ({count} 页)",
-                    &[name.to_string(), format!("{}", count)],
+                    &[name.clone(), count.to_string()],
                 ))
-                .disabled(count == 0)
                 .on_click(move |_, w, cx| {
-                    let _ = open.update(cx, |this, cx| this.open_tab_group(id, &name, w, cx));
+                    let _ = owner.update(cx, |this, cx| {
+                        if this.has_group_in(pane, &name) {
+                            this.open_tab_group(pane, &name, w, cx);
+                        }
+                    });
                 }),
             );
         }
@@ -229,15 +267,24 @@ pub(super) fn membership(
                 &owner,
                 Edit::New(Some(key)),
             ));
-            if !main.tab_groups.is_empty() {
+            let open = main.open_groups(id);
+            if !open.is_empty() {
                 menu = menu.separator();
             }
             for g in &main.tab_groups {
+                let Some(&(pane, _)) = open.get(g.name.as_str()) else {
+                    continue;
+                };
                 let weak = owner.clone();
                 let name = g.name.clone();
                 let tint = super::groups::color(main.palette, g.color);
+                let label = if pane == id {
+                    name.clone()
+                } else {
+                    format!("{name} ({})", pane.label(main.stacked))
+                };
                 menu = menu.item(
-                    PopupMenuItem::new(name.clone())
+                    PopupMenuItem::new(label)
                         .icon(
                             crate::icons::line_icon(if name == tab.group {
                                 "check"
@@ -249,7 +296,30 @@ pub(super) fn membership(
                         .disabled(name == tab.group)
                         .on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.restore_group_if_closed(id, &name);
+                                if !this.pane(id).tabs.iter().any(|t| t.id == key)
+                                    || !this.has_group_in(pane, &name)
+                                {
+                                    return;
+                                }
+                                if pane != id {
+                                    // 目标只在另一栏打开时沿用拖放, 避免把整组恢复到本栏
+                                    if let Some(group) =
+                                        this.tab_groups.iter().position(|g| g.name == name)
+                                    {
+                                        this.move_directory_tab(
+                                            id,
+                                            key,
+                                            Insertion {
+                                                pane,
+                                                group: Some(group),
+                                                before: None,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                    return;
+                                }
                                 this.assign_group(id, key, &name);
                                 this.remember(w);
                                 cx.notify();
@@ -296,6 +366,9 @@ fn validate_name(
 
 impl Workspace {
     pub(super) fn assign_group(&mut self, id: PaneId, key: usize, name: &str) {
+        if !name.is_empty() && !self.tab_groups.iter().any(|g| g.name == name) {
+            return;
+        }
         let pane = &mut self.panes[id.index()];
         let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == key) else {
             return;
@@ -304,23 +377,19 @@ impl Workspace {
         groups::transfer(tab, &mut self.tab_groups, name);
         pane.collapsed_groups.remove(name);
         pane.forget_empty_group(&old);
+        pane.line.invalidate();
     }
 
-    fn rename_group_members(&mut self, old: &str, new: &str) {
-        for pane in &mut self.panes {
-            if pane.collapsed_groups.remove(old) && !new.is_empty() {
-                pane.collapsed_groups.insert(new.to_owned());
-            }
-            for tab in &mut pane.tabs {
-                if tab.group == old {
-                    tab.group = new.to_owned();
-                    if new.is_empty() {
-                        tab.group_member = None;
-                    }
-                }
-            }
-        }
+    pub(crate) fn prompt_dissolve_group(
+        &self,
+        id: PaneId,
+        name: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_tab(id, Edit::Dissolve(name.to_owned()), None, w, cx);
     }
+
     pub(super) fn open_tab_group(
         &mut self,
         id: PaneId,
@@ -339,14 +408,19 @@ impl Workspace {
         }
         let home = self.home().to_path_buf();
         let pane = &mut self.panes[id.index()];
-        pane.collapsed_groups.remove(name);
-        if let Some(first) = pane.tabs.iter().position(|t| t.group == name) {
-            return Some(if pane.tab().group == name {
-                pane.current
-            } else {
-                first
-            });
+        if self.desktop.view.vertical_tabs {
+            pane.collapsed_groups.remove(name);
         }
+        if pane.tab().group == name {
+            return Some(pane.current);
+        }
+        if let Some(last) = pane
+            .line
+            .preferred(&pane.tabs, name, self.desktop.view.tab_layout())
+        {
+            return Some(last);
+        }
+        pane.collapsed_groups.remove(name);
         let index = pane.tabs.len() + group.current.min(group.tabs.len() - 1);
         // 仅激活的标签读取目录, 其余标签切换时按需加载
         for mut state in group.tabs.iter().cloned() {
@@ -396,6 +470,7 @@ impl Workspace {
                     text,
                     selected.ok_or(xfm_core::tr("请至少选择一个标签页"))?,
                 )?;
+                pane.line.invalidate();
                 self.tab_targets[id.index()].borrow_mut().active_tab = None;
             }
             Edit::Replace(old) => {
@@ -419,6 +494,7 @@ impl Workspace {
                             state.group_member = None;
                         }
                         state.group = old.clone();
+                        state.split_pair = None;
                         state
                     })
                     .collect();
@@ -441,9 +517,23 @@ impl Workspace {
                     .find(|g| g.name == *old)
                     .ok_or(xfm_core::tr("标签页组已不存在"))?;
                 group.name = text.to_owned();
+                for tab in &mut group.tabs {
+                    tab.group = text.to_owned();
+                }
                 self.rename_group_members(old, text);
             }
-            Edit::Remove(old) => {
+            Edit::Dissolve(old) if self.group_shared(id, old) => {
+                self.group_peek = None;
+                let pane = &mut self.panes[id.index()];
+                for t in &mut pane.tabs {
+                    if t.group == *old {
+                        t.group.clear();
+                        t.group_member = None;
+                    }
+                }
+                pane.forget_empty_group(old);
+            }
+            Edit::Remove(old) | Edit::Dissolve(old) => {
                 self.tab_groups.retain(|g| g.name != *old);
                 self.rename_group_members(old, "");
             }
@@ -459,6 +549,18 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let protected = match &edit {
+            Edit::Rename(name)
+            | Edit::Remove(name)
+            | Edit::Replace(name)
+            | Edit::Dissolve(name) => {
+                let Some(group) = self.tab_groups.iter().find(|g| g.name == *name) else {
+                    return;
+                };
+                Some(Rc::new((group.clone(), self.group_shared(id, name))))
+            }
+            _ => None,
+        };
         let (title, initial, hint) = match &edit {
             Edit::Alias(key) => {
                 let Some(tab) = self.pane(id).tabs.iter().find(|t| t.id == *key) else {
@@ -488,11 +590,27 @@ impl Workspace {
                     std::slice::from_ref(old),
                 ),
             ),
+            Edit::Dissolve(old) if protected.as_ref().is_some_and(|v| v.1) => (
+                xfm_core::tr("解散本栏分组"),
+                None,
+                xfm_core::i18n::render(
+                    "解除本栏的组 \"{old}\"? 其他栏或工作区仍在使用, 将保留已保存的组和全部标签页",
+                    std::slice::from_ref(old),
+                ),
+            ),
+            Edit::Dissolve(old) => (
+                xfm_core::tr("删除标签页组"),
+                None,
+                xfm_core::i18n::render(
+                    "删除组 \"{old}\"? 标签页保持打开, 组不会保留在未打开列表中",
+                    std::slice::from_ref(old),
+                ),
+            ),
             Edit::Remove(old) => (
                 xfm_core::tr("删除标签页组"),
                 None,
                 xfm_core::i18n::render(
-                    "删除组 \"{old}\"? 已打开的标签页和磁盘文件不受影响",
+                    "删除组 \"{old}\" 并解除所有栏和工作区中的分组? 标签页和磁盘文件不受影响",
                     std::slice::from_ref(old),
                 ),
             ),
@@ -524,6 +642,7 @@ impl Workspace {
             let error = error.clone();
             let edit = edit.clone();
             let manager = manager.clone();
+            let protected = protected.clone();
             let input = input.clone();
             let header = div().id("tab-dialog-title").child(title);
             let picker = picker.clone();
@@ -560,21 +679,40 @@ impl Workspace {
                         .as_ref()
                         .map(|i| i.read(cx).value().to_string())
                         .unwrap_or_default();
-                    let result = weak.update(cx, |this, cx| {
+                    let save = |this: &mut Self, main: &mut Window, cx: &mut Context<Self>| {
+                        if let Some(version) = protected.as_deref() {
+                            let (expected, shared) = version;
+                            if this.tab_groups.iter().find(|g| g.name == expected.name)
+                                != Some(expected)
+                                || (matches!(edit, Edit::Dissolve(_))
+                                    && this.group_shared(id, &expected.name) != *shared)
+                            {
+                                return Err(xfm_core::tr("标签页组已变化, 请重新选择"));
+                            }
+                        }
                         let keys = picker.as_ref().map(|p| p.selected.borrow());
                         this.apply_tab_edit(id, &edit, &text, keys.as_deref())?;
                         if let Some(state) = &manager {
                             state.update(cx, |s, cx| {
-                                s.groups = this.tab_groups.clone();
-                                s.index = s.index.min(s.groups.len().saturating_sub(1));
+                                if matches!(edit, Edit::Rename(_)) {
+                                    s.name = text.trim().to_owned();
+                                }
                                 cx.notify();
                             });
                         }
-                        this.remember(w);
+                        this.remember(main);
                         cx.notify();
                         Ok::<_, &'static str>(())
-                    });
-                    if let Ok(Err(e)) = result {
+                    };
+                    // 独立管理窗口不应覆盖主窗口的位置和大小
+                    let result = if let Some(state) = &manager {
+                        crate::tool_window::with_main(state.read(cx).parent, &weak, cx, save)
+                    } else {
+                        weak.update(cx, |this, cx| save(this, w, cx)).ok()
+                    };
+                    if let Err(e) =
+                        result.unwrap_or_else(|| Err(xfm_core::tr("标签页组已变化, 请重新选择")))
+                    {
                         error.update(cx, |a, _| *a = Some(e));
                         w.refresh();
                         return false;
@@ -598,6 +736,26 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_group_counts_follow_live_members_and_prefer_the_invoking_pane() {
+        let tab = |id, group: &str| {
+            let mut t = DirectoryTab::new(id, "test".into());
+            t.group = group.into();
+            t
+        };
+        let mut left = [tab(1, "A"), tab(2, "A"), tab(3, "")];
+        let right = [tab(1, "A"), tab(2, "B")];
+        let groups = count_open_groups([(PaneId::Left, &left), (PaneId::Right, &right)]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups["A"], (PaneId::Left, 3));
+        assert_eq!(groups["B"], (PaneId::Right, 1));
+        left[0].group.clear();
+        left[1].group.clear();
+        let groups = count_open_groups([(PaneId::Left, &left), (PaneId::Right, &right)]);
+        assert_eq!(groups["A"], (PaneId::Right, 1));
+        assert!(count_open_groups([(PaneId::Left, &left), (PaneId::Right, &[])]).is_empty());
+    }
+
     #[test]
     fn group_names_are_unique_except_for_own_case_changes() {
         let groups = [TabGroup {

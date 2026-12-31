@@ -106,7 +106,7 @@ pub(super) fn text(key: SortKey, file: &Entry, size: impl FnOnce() -> String) ->
                 )
                 .to_string()
         }
-        Name => file.name.to_string_lossy().into_owned(),
+        Name => file.name().to_string_lossy().into_owned(),
         Size => size(),
         Kind => kind_text(file),
         Modified => file.modified.and_then(modified_text).unwrap_or_default(),
@@ -121,8 +121,7 @@ pub(super) fn text(key: SortKey, file: &Entry, size: impl FnOnce() -> String) ->
             .and_then(modified_text)
             .unwrap_or_default(),
         Extension => file
-            .extension
-            .as_ref()
+            .extension()
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_default(),
         Parent => file
@@ -132,11 +131,70 @@ pub(super) fn text(key: SortKey, file: &Entry, size: impl FnOnce() -> String) ->
             .unwrap_or_default(),
         Attributes => file
             .details
-            .attributes
+            .attributes()
             .map(attribute_text)
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+// 这些只读列的宽度由表头确定, 不需要为每个值再用内容反推布局
+// 保留 GPUI 的字体, 截断规则和内容裁剪, 不保存跨目录的字形或文件数据
+pub(super) fn value_cell(
+    text: String,
+    width: Pixels,
+    numeric: bool,
+    align: u8,
+    color: gpui::Hsla,
+    window: &Window,
+) -> impl IntoElement + use<> {
+    use gpui::{ContentMask, TextAlign};
+    let size = theme::SMALL_TEXT;
+    let height = window
+        .text_style()
+        .line_height
+        .to_pixels(size.into(), window.rem_size());
+    let alignment = match align {
+        2 => TextAlign::Center,
+        3 => TextAlign::Right,
+        0 if numeric => TextAlign::Right,
+        _ => TextAlign::Left,
+    };
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            if text.is_empty() || !bounds.intersects(&window.content_mask().bounds) {
+                return;
+            }
+            let mut run = window.text_style().to_run(text.len());
+            run.color = color;
+            if numeric {
+                run.font = theme::numeric_font();
+            }
+            let available = (bounds.size.width - theme::INSET * 2.).max(px(0.));
+            let mut runs = vec![run];
+            let text = cx
+                .text_system()
+                .line_wrapper(runs[0].font.clone(), size)
+                .truncate_line(text.into(), available, "\u{2026}", &mut runs);
+            let line = window.text_system().shape_line(text, size, &runs, None);
+            let mut origin = bounds.origin;
+            origin.x += theme::INSET;
+            origin.x = match alignment {
+                TextAlign::Left => origin.x,
+                TextAlign::Right => origin.x + available - line.width,
+                TextAlign::Center => (origin.x * 2. + available - line.width) / 2.,
+            };
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if let Err(err) = line.paint(origin, height, window, cx) {
+                    eprintln!("文件列表文字绘制失败 {err}");
+                }
+            });
+        },
+    )
+    .flex_none()
+    .w(width)
+    .h(height)
 }
 
 fn defaults(search: bool) -> Vec<DetailColumn> {

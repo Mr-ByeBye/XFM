@@ -26,8 +26,7 @@ fn item() -> Entry {
     Entry {
         kind: Kind::File,
         path: "slow.txt".into(),
-        name: "slow.txt".into(),
-        extension: Some("txt".into()),
+        label: Default::default(),
         symlink: false,
         hidden: false,
         size: None,
@@ -102,8 +101,7 @@ fn failed_read_is_reported_before_optional_shell_icon_returns() {
     let provider = Provider::start(Arc::new(StalledIcon(started, wait)), Arc::new).unwrap();
     let entry = Entry {
         path: "未标题-4.png".into(),
-        name: "未标题-4.png".into(),
-        extension: Some("png".into()),
+        label: Default::default(),
         ..item()
     };
     // 没有 FileOps 的测试平台模拟文件无法读取, 不接触真实文件

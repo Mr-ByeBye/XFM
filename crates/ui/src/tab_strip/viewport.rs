@@ -7,6 +7,8 @@ const TOLERANCE: Pixels = px(0.5);
 #[derive(Clone, Copy)]
 pub(super) enum Key {
     Group(usize),
+    Tree(usize, usize, bool, bool),
+    Stack(usize, usize),
     Tab(usize),
 }
 
@@ -21,12 +23,19 @@ pub(super) struct Overflow {
 pub(super) struct State {
     pub overflow: Overflow,
     focus: Option<(Pixels, Pixels, Pixels)>,
-    slots: usize,
+    pub(super) slots: usize,
+    preview: Option<(usize, usize)>,
 }
 
 impl Overflow {
     // 比较的是去掉箭头,预留加号之后的宽度. 临界点处不能因箭头出现而反复改变判定.
-    fn measure(self, width: Pixels, content: Pixels, offset: Pixels, follow: bool) -> Self {
+    pub(super) fn measure(
+        self,
+        width: Pixels,
+        content: Pixels,
+        offset: Pixels,
+        follow: bool,
+    ) -> Self {
         let available = if self.show {
             width + ARROW * 2.
         } else if follow {
@@ -46,7 +55,7 @@ impl Overflow {
 }
 
 // 标签比视口更宽时优先显示开头. 手动滚动后保留当前位置, 只在切换页或布局变化时定位.
-fn reveal(left: Pixels, right: Pixels, width: Pixels, offset: Pixels) -> Pixels {
+pub(super) fn reveal(left: Pixels, right: Pixels, width: Pixels, offset: Pixels) -> Pixels {
     if left + offset < px(0.) || right - left > width {
         -left
     } else if right + offset > width {
@@ -54,6 +63,18 @@ fn reveal(left: Pixels, right: Pixels, width: Pixels, offset: Pixels) -> Pixels 
     } else {
         offset
     }
+}
+
+// 竖向所有组头与标签等高. 保留每行的布局位置和命中范围, 仅在可见区域附近构造完整控件
+pub(super) fn tree_rows(count: usize, height: Pixels, offset: Pixels) -> std::ops::Range<usize> {
+    if height <= px(0.) {
+        return 0..count;
+    }
+    let max_scroll = (theme::TAB_HEIGHT * count as f32 - height).max(px(0.));
+    let start = (-offset).clamp(px(0.), max_scroll);
+    let first = (start / theme::TAB_HEIGHT).floor() as usize;
+    let end = ((start + height) / theme::TAB_HEIGHT).ceil() as usize;
+    first.saturating_sub(2)..(end + 2).min(count)
 }
 
 impl HitAreas {
@@ -71,13 +92,21 @@ impl HitAreas {
             point.x += delta
         }
     }
-    pub(super) fn measure(&mut self, keys: &[Key], current: usize, follow: bool) -> bool {
+    pub(super) fn measure(
+        &mut self,
+        keys: &[Key],
+        current: usize,
+        follow: bool,
+        preview: Option<(usize, usize)>,
+    ) -> bool {
         let bounds = self.scroll.bounds();
         let start = self.axis(bounds.origin);
         let width = self.axis(bounds.bottom_right()) - start;
         let offset = self.offset();
         self.tabs.clear();
         self.groups.clear();
+        self.sticky = None;
+        let mut members_end = 0;
         self.viewport.slots = keys.len();
         let mut content = px(0.);
         let mut focus = None;
@@ -87,12 +116,44 @@ impl HitAreas {
                 continue;
             };
             content = self.axis(area.bottom_right()) - start;
-            if matches!(key, Key::Tab(id) if *id == current) {
-                focus = Some((self.axis(area.origin) - start, content, width));
+            if matches!(key, Key::Tab(id) | Key::Stack(_,id) if *id == current) {
+                let pad = if index < members_end && width >= theme::TAB_HEIGHT * 2. {
+                    theme::TAB_HEIGHT
+                } else {
+                    px(0.)
+                };
+                focus = Some((
+                    (self.axis(area.origin) - start - pad).max(px(0.)),
+                    content,
+                    width,
+                ));
             }
             self.shift(&mut area.origin, offset);
             match *key {
-                Key::Group(index) => self.groups.push((index, area)),
+                Key::Tree(group, n, folded, active) => {
+                    if folded {
+                        if active {
+                            focus = Some((area.top() - offset - start, content, width));
+                        }
+                    } else {
+                        members_end = index + 1 + n;
+                    }
+                    let hit = GroupHit {
+                        index: group,
+                        area,
+                        expanded_members: if folded { 0 } else { n },
+                    };
+                    let visible = hit.bounds(bounds.top());
+                    if visible.origin.y != area.origin.y {
+                        self.sticky = Some((group, n, visible));
+                    }
+                    self.groups.push(hit);
+                }
+                Key::Group(index) | Key::Stack(index, _) => self.groups.push(GroupHit {
+                    index,
+                    area,
+                    expanded_members: 0,
+                }),
                 Key::Tab(id) => self.tabs.push(TabEdges {
                     id,
                     left: self.axis(area.origin),
@@ -110,9 +171,25 @@ impl HitAreas {
         } else {
             previous.measure(width, content, offset, follow)
         };
-        let changed = self.active_tab != Some(current) || self.viewport.focus != focus;
+        let moved = self.viewport.preview != preview;
+        self.viewport.preview = preview;
+        let changed = moved || self.active_tab != Some(current) || self.viewport.focus != focus;
         self.active_tab = Some(current);
         self.viewport.focus = focus;
+        if let Some((first, last)) = preview {
+            // 只有刚展开的一帧主动调整, 避免指针选择期间滚回原来的活动标签
+            let adjusted = moved
+                && self
+                    .scroll
+                    .bounds_for_item(first)
+                    .zip(self.scroll.bounds_for_item(last))
+                    .is_some_and(|(a, b)| {
+                        let l = self.axis(a.origin) - start;
+                        let r = self.axis(b.bottom_right()) - start;
+                        self.scroll_by(reveal(l, r, width, offset) - offset)
+                    });
+            return adjusted || previous != self.viewport.overflow;
+        }
         let reposition = changed
             && focus.is_some_and(|(left, right, _)| {
                 self.scroll_by(reveal(left, right, width, offset) - offset)
@@ -159,6 +236,9 @@ impl HitAreas {
     }
 
     pub(super) fn edge_delta(&self, cursor: Point<Pixels>) -> Option<Pixels> {
+        if let Some(delta) = self.levels.as_ref().and_then(|row| row.edge_delta(cursor)) {
+            return Some(delta);
+        }
         let area = self.scroll.bounds();
         let arrows = self.viewport.overflow;
         if !area.contains(&cursor) {
@@ -176,7 +256,13 @@ impl HitAreas {
         }
     }
 
-    fn drag_scroll(&mut self, cursor: Point<Pixels>) -> bool {
+    pub(super) fn drag_scroll(&mut self, cursor: Point<Pixels>) -> bool {
+        if let Some(row) = &self.levels
+            && let Some(delta) = row.edge_delta(cursor)
+        {
+            row.shift(delta);
+            return true;
+        }
         let before = self.offset();
         if !self
             .edge_delta(cursor)
@@ -190,11 +276,11 @@ impl HitAreas {
             tab.left += delta;
             tab.right += delta;
         }
-        for (_, group) in &mut self.groups {
+        for group in &mut self.groups {
             if self.vertical {
-                group.origin.y += delta
+                group.area.origin.y += delta
             } else {
-                group.origin.x += delta;
+                group.area.origin.x += delta;
             }
         }
         true
@@ -264,6 +350,16 @@ pub(super) fn arrow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_render_window_preserves_partial_rows_and_clamps_after_folding() {
+        let h = theme::TAB_HEIGHT;
+        assert_eq!(tree_rows(100, px(0.), px(0.)), 0..100);
+        assert_eq!(tree_rows(100, h * 10., -h * 20. - px(1.)), 18..33);
+        assert_eq!(tree_rows(5, h * 8., -h * 50.), 0..5);
+        assert_eq!(tree_rows(20, h * 10., -h * 50.), 8..20);
+        assert_eq!(tree_rows(100, h * 10., px(8.)), 0..12);
+    }
 
     #[test]
     fn overflow_threshold_is_stable_in_both_plus_modes() {

@@ -153,8 +153,10 @@ impl Workspace {
         flag!(NewWorkspace, self.can_save_workspace());
         flag!(ManageWorkspaces, !self.privacy.active());
         flag!(ToggleDual, true, self.dual);
-        flag!(HorizontalTabs, true, !self.desktop.view.vertical_tabs);
-        flag!(VerticalTabs, true, self.desktop.view.vertical_tabs);
+        let layout = self.desktop.view.tab_layout();
+        flag!(HorizontalTabs, true, layout == xfm_core::TabLayout::Line);
+        flag!(VerticalTabs, true, layout == xfm_core::TabLayout::Tree);
+        flag!(LevelTabs, true, layout == xfm_core::TabLayout::Levels);
         flag!(
             LinkBrowse,
             self.linked_browsing() || self.pair_ready(),

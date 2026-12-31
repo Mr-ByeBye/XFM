@@ -30,7 +30,8 @@ use windows::{
         UI::{
             Shell::{
                 FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
-                FOLDERID_Pictures, FOLDERID_Profile, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+                FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos,
+                KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
             },
             WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync},
         },
@@ -151,7 +152,31 @@ fn drive_kind(root: &Path) -> xfm_platform::DriveKind {
     }
 }
 
+fn low_memory_headroom(physical: u64, commit: u64) -> bool {
+    physical.min(commit) < (512 << 20)
+}
+
+#[test]
+fn low_memory_checks_both_limits_and_allows_exact_threshold() {
+    let limit = 512 << 20;
+    assert!(!low_memory_headroom(limit, limit));
+    assert!(low_memory_headroom(limit - 1, u64::MAX));
+    assert!(low_memory_headroom(u64::MAX, limit - 1));
+}
+
 impl Platform for Windows {
+    fn is_memory_low(&self) -> bool {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: 已填写结构大小, 同步调用期间独占本地缓冲区, 无线程亲和性
+        // 查询失败时保守处理, 避免继续预读或保留空闲菜单进程
+        unsafe { GlobalMemoryStatusEx(&mut status) }.is_err()
+            || low_memory_headroom(status.ullAvailPhys, status.ullAvailPageFile)
+    }
+
     fn recommended_menu_programs(
         &self,
         extension: &str,
@@ -862,10 +887,20 @@ impl Platform for Windows {
             (PlaceKind::Documents, FOLDERID_Documents),
             (PlaceKind::Downloads, FOLDERID_Downloads),
             (PlaceKind::Pictures, FOLDERID_Pictures),
+            (PlaceKind::Music, FOLDERID_Music),
+            (PlaceKind::Videos, FOLDERID_Videos),
         ]
         .into_iter()
         .filter_map(|(kind, id)| {
-            known_folder(&id).map(|path| Place {
+            let path = known_folder(&id)?;
+            // 可选媒体目录可能只注册了路径, 不创建缺失目录, 不为重定向的网络目录探活
+            if matches!(kind, PlaceKind::Music | PlaceKind::Videos)
+                && preview::local_candidate(&path)
+                && !path.is_dir()
+            {
+                return None;
+            }
+            Some(Place {
                 drive_kind: None,
                 kind,
                 path,

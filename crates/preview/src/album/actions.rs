@@ -26,8 +26,7 @@ impl Source {
     ) -> Result<Option<Bitmap>, &'static str> {
         let ext = self
             .entry
-            .extension
-            .as_ref()
+            .extension()
             .and_then(|e| e.to_str())
             .ok_or(CHANGED)?
             .to_ascii_lowercase();
@@ -111,12 +110,15 @@ fn eligible(item: &Entry) -> bool {
     let path = &item.path;
     crate::is_image(item)
         && !item.symlink
-        && !item.details.attributes.is_some_and(|a| a.link || a.offline)
+        && !item
+            .details
+            .attributes()
+            .is_some_and(|a| a.link || a.offline)
         && path.is_absolute()
-        && path.file_name() == Some(&item.name)
+        && path.file_name() == Some(item.name())
         && path
             .extension()
-            .zip(item.extension.as_deref())
+            .zip(item.extension())
             .is_some_and(|(path, ext)| path.eq_ignore_ascii_case(ext))
         && path.components().all(|part| match part {
             Component::Normal(name) => xfm_filesystem::validate_component(name).is_ok(),
@@ -132,9 +134,8 @@ mod tests {
     fn photo_operations_reject_mismatched_extensions_and_unsafe_names() {
         let root = std::env::temp_dir().join("Sample");
         let mut entry = Entry {
-            name: "Image.png".into(),
+            label: xfm_core::EntryLabel::custom("Image.png".into(), Some("png".into())),
             path: root.join("Image.png"),
-            extension: Some("png".into()),
             kind: xfm_core::Kind::File,
             symlink: false,
             hidden: false,
@@ -158,7 +159,7 @@ mod tests {
         ] {
             entry.path = root.join(name);
             if name != "another.png" {
-                entry.name = name.into();
+                entry.label = xfm_core::EntryLabel::custom(name.into(), Some("png".into()));
             }
             assert!(!eligible(&entry));
         }

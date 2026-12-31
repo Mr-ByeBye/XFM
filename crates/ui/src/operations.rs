@@ -1,4 +1,5 @@
 mod batch;
+mod conflict;
 mod creation;
 mod delete_dialog;
 pub(crate) mod dialog_drag;
@@ -120,7 +121,7 @@ pub(crate) fn transfer_directory<'a>(
             if entry.symlink
                 || (tree
                     && (!entry.path.starts_with(root)
-                        || entry.details.attributes.is_some_and(|attrs| attrs.link))) =>
+                        || entry.details.attributes().is_some_and(|attrs| attrs.link))) =>
         {
             None
         }
@@ -603,7 +604,7 @@ impl Workspace {
                         .entries
                         .iter()
                         .filter(|e| e.path.parent() == Some(parent.as_path()))
-                        .map(|e| e.name.as_os_str()),
+                        .map(Entry::name),
                 );
                 let target = (pane, tab.id, parent.join(&name));
                 self.start_file_task(
@@ -945,7 +946,7 @@ impl Workspace {
             .label(self.stacked)
         );
         let count = sources.len();
-        let destination = parent.display().to_string();
+        let destination = xfm_filesystem::operation_display_path(&parent).into_owned();
         let names = sources
             .iter()
             .take(4)
@@ -1036,10 +1037,11 @@ impl Workspace {
             .then(|| entry.path.extension())
             .flatten();
         let base = if ext.is_some() {
-            entry.path.file_stem().unwrap_or(&entry.name).to_owned()
+            entry.path.file_stem().unwrap_or_else(|| entry.name())
         } else {
-            entry.name
-        };
+            entry.name()
+        }
+        .to_owned();
         let name = make_input(&base, xfm_core::tr("名称"), window, cx);
         let extension = ext.map(|value| make_input(value, xfm_core::tr("扩展名"), window, cx));
         let original_extension = ext.map(ToOwned::to_owned);
@@ -1461,6 +1463,7 @@ impl Workspace {
             && self.operations.queue.expected_sources().is_none();
         self.operations.new_folder = None;
         let (task, job) = FileTask::new(operation);
+        task.enable_review();
         if self
             .operations
             .queue
@@ -1584,147 +1587,6 @@ impl Workspace {
         {
             self.show_conflict(conflict, window, cx);
         }
-    }
-
-    fn show_conflict(&mut self, conflict: Conflict, window: &mut Window, cx: &mut Context<Self>) {
-        let moving = self.operations.queue.moving();
-
-        let cloud = self.cloud_path(&conflict.target.path)
-            || (moving && self.cloud_path(&conflict.source.path));
-
-        let Some(running) = &mut self.operations.running else {
-            return;
-        };
-        if running.cancelling {
-            return;
-        }
-        // 锁定期间不在密码页上方展示源文件和目标路径
-        if self.privacy.active() {
-            running.deferred_conflict = Some(conflict);
-            return;
-        }
-        running.waiting = true;
-        #[cfg(target_os = "macos")]
-        {
-            let title = xfm_core::tr(if moving {
-                "移动冲突"
-            } else {
-                "复制冲突"
-            });
-            let name = conflict
-                .target
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            self.browser
-                .platform
-                .mac_announce(&format!("{title}, {name}"), true);
-        }
-        let repeat = cx.new(|_| false);
-        let view = cx.weak_entity();
-        let placement = crate::operations::dialog_drag::DialogDrag::named("conflict", true, cx);
-        window.open_dialog(cx, move |dialog, popup, cx| {
-            let p = theme::Palette::new(gpui_component::Theme::global(cx).is_dark());
-            let dismiss = view.clone();
-            let check = repeat.clone();
-            let buttons = [
-                (xfm_core::tr("覆盖文件"), Decision::Replace),
-                (xfm_core::tr("合并目录"), Decision::Merge),
-                (xfm_core::tr("跳过"), Decision::Skip),
-                (xfm_core::tr("保留两者"), Decision::KeepBoth),
-                (xfm_core::tr("取消任务"), Decision::Cancel),
-            ]
-            .into_iter()
-            .enumerate()
-            .filter(|(_, (_, decision))| {
-                conflict.kind.allows(*decision)
-                    && !(moving && matches!(decision, Decision::Replace | Decision::Merge))
-            })
-            .map(|(id, (label, decision))| {
-                let view = view.clone();
-                let repeat = repeat.clone();
-                Button::new(("conflict-choice", id))
-                    .label(label)
-                    .small()
-                    .on_click(move |_, window, cx| {
-                        let repeat = *repeat.read(cx);
-                        let answered = view
-                            .update(cx, |this, cx| {
-                                this.answer_conflict(Answer { decision, repeat }, cx)
-                            })
-                            .unwrap_or(false);
-                        if answered {
-                            window.close_dialog(cx);
-                        }
-                    })
-            });
-            placement
-                .place(
-                    dialog,
-                    popup,
-                    div().id("conflict-title").child(if moving {
-                        xfm_core::tr("移动冲突")
-                    } else {
-                        xfm_core::tr("复制冲突")
-                    }),
-                    px(620.),
-                    px(if cloud { 379. } else { 345. }),
-                )
-                .overlay_closable(false)
-                .close_button(false)
-                .on_cancel(move |_, _, cx| {
-                    let _ = dismiss.update(cx, |this, cx| {
-                        this.answer_conflict(Answer::once(Decision::Cancel), cx)
-                    });
-                    true
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::INSET)
-                        .child(conflict_item(xfm_core::tr("源项目"), &conflict.source, p))
-                        .child(div().h(px(1.)).bg(p.border))
-                        .child(conflict_item(xfm_core::tr("目标项目"), &conflict.target, p))
-                        .when(cloud, |body| {
-                            body.child(
-                                div()
-                                    .text_color(p.error)
-                                    .child(xfm_core::tr("文件更改可能同步到其他设备")),
-                            )
-                        })
-                        .when(!moving && conflict.kind.allows(Decision::Merge), |body| {
-                            body.child(xfm_core::tr("合并目录时, 内部同名文件会按文件冲突规则处理"))
-                        })
-                        .child(
-                            Checkbox::new("repeat-conflict")
-                                .label(xfm_core::tr("应用于后续同类冲突"))
-                                .checked(*repeat.read(cx))
-                                .on_click(move |checked, _, cx| {
-                                    check.update(cx, |value, cx| {
-                                        *value = *checked;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(div().flex().gap(theme::GAP).children(buttons)),
-                )
-        });
-        cx.notify();
-    }
-
-    fn answer_conflict(&mut self, answer: Answer, cx: &mut Context<Self>) -> bool {
-        let Some(running) = &mut self.operations.running else {
-            return false;
-        };
-        if !running.waiting || !running.task.answer(answer) {
-            return false;
-        }
-        running.waiting = false;
-        running.cancelling = answer.decision == Decision::Cancel;
-        cx.notify();
-        true
     }
 
     fn cancel_file_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1917,7 +1779,7 @@ impl Workspace {
                     for backup in &report.retained_backups {
                         text.push_str(&xfm_core::i18n::render(
                             " | 原文件保留于 {}",
-                            &[format!("{}", backup.display())],
+                            &[xfm_filesystem::operation_display_path(backup).into_owned()],
                         ));
                     }
                     FileNotice::error(summary, text)
@@ -1985,7 +1847,13 @@ impl Workspace {
         } else {
             notice
         };
-        let notice = notice.with_history_warning(warning);
+        let history_warning = warning.is_some();
+        let notice = notice.with_history_warning(warning).with_task_details(
+            &running,
+            &result,
+            excluded,
+            history_warning,
+        );
         let pane = running.pane;
         let tab = self.pane(pane).tab();
         if result.is_ok()
@@ -2013,6 +1881,7 @@ impl Workspace {
             self.inline_rename_failed(editor, error, window, cx);
         }
         if let Some(affected) = &running.affected {
+            self.refresh_preview_folder(affected, window, cx);
             for id in [PaneId::Left, PaneId::Right, PaneId::Results] {
                 let tab = self.panes[id.index()].tab_mut();
                 if id == PaneId::Results && !tab.search.active() {
@@ -2111,59 +1980,12 @@ fn delete_fields(p: theme::Palette, directory: &Path, summary: &str, count: usiz
             .border_1()
             .border_color(p.border)
             .child(operation_field(p, "项目", format!("{summary}{suffix}")))
-            .child(operation_field(p, "位置", directory.display().to_string())),
+            .child(operation_field(
+                p,
+                "位置",
+                xfm_filesystem::operation_display_path(directory).into_owned(),
+            )),
     )
-}
-
-fn conflict_item(label: &'static str, item: &ConflictItem, p: theme::Palette) -> Div {
-    let size = item
-        .bytes
-        .map_or_else(|| xfm_core::tr("不适用").into(), format_size);
-    let modified = item
-        .modified
-        .and_then(modified_text)
-        .unwrap_or_else(|| xfm_core::tr("未知").into());
-    let kind = match item.kind {
-        ObjectKind::Directory => xfm_core::tr("目录"),
-        ObjectKind::File => xfm_core::tr("文件"),
-        ObjectKind::Link(_) => xfm_core::tr("符号链接"),
-        ObjectKind::Unsupported => xfm_core::tr("特殊项目"),
-    };
-    let name = item
-        .path
-        .file_name()
-        .unwrap_or(item.path.as_os_str())
-        .to_string_lossy();
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(div().text_color(p.accent).child(label))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(name.into_owned()),
-                ),
-        )
-        .child(
-            div()
-                .text_color(p.muted)
-                .child(item.path.display().to_string()),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .child(kind)
-                .child(size)
-                .child(format!("{}  {modified}", xfm_core::tr("修改时间"))),
-        )
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -2436,8 +2258,7 @@ mod tests {
             entries: ["A", "B", "C"]
                 .map(|name| Entry {
                     path: Path::new("folder").join(name),
-                    name: name.into(),
-                    extension: None,
+                    label: Default::default(),
                     kind: Kind::File,
                     hidden: false,
                     symlink: false,

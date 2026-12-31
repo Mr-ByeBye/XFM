@@ -205,6 +205,28 @@ pub fn render(
     let clouds = &workspace.browser.clouds;
     let (cloud, ancestors) = clouds.path_parts(path);
     let title = |p: &Path| {
+        #[cfg(windows)]
+        if cloud.is_none()
+            && p.parent().is_none()
+            && p.has_root()
+            && let Some(std::path::Component::Prefix(prefix)) = p.components().next()
+            && let std::path::Prefix::Disk(drive) = prefix.kind()
+        {
+            // 复用侧栏和此电脑的异步缓存, 绘制时不访问磁盘或离线共享
+            let label = workspace
+                .browser
+                .drives
+                .rows
+                .iter()
+                .find(|(root, _)| root == p)
+                .and_then(|(_, info)| info.as_ref())
+                .map_or("", |info| info.label.as_str());
+            return workspace
+                .desktop
+                .view
+                .drive_label
+                .display(drive as char, label);
+        }
         cloud
             .filter(|root| crate::window::cloud::same(p, &root.path))
             .map_or_else(|| path_title(p), |root| root.label.clone())
@@ -220,6 +242,27 @@ pub fn render(
             .sum::<f32>()
     };
     budget -= cost(path);
+    if start > 0 {
+        budget -= cost(ancestors[0]) - 48.;
+    }
+    // 为刚退出的子目录预留空间. 路径显示由完成导航时的状态决定, 不请求子目录元数据
+    let ghost = pane
+        .tab()
+        .navigation
+        .ghost()
+        .filter(|_| expandable && workspace.desktop.view.ghost_crumbs);
+    let suffix = ghost.and_then(|end| end.strip_prefix(path).ok());
+    let mut reserved = 0.;
+    if let Some(rel) = suffix {
+        for name in rel.iter() {
+            let item = cost(Path::new(name)) - 22.;
+            if reserved + item > budget.min((width * 0.33).max(120.)) {
+                break;
+            }
+            reserved += item;
+        }
+    }
+    budget -= reserved;
     while start > 1 && budget >= cost(ancestors[start - 1]) {
         start -= 1;
         budget -= cost(ancestors[start]);
@@ -303,7 +346,11 @@ pub fn render(
             });
         row = row.child(
             crumb
-                .tooltip(label)
+                .tooltip(if i == 0 && cloud.is_none() && expandable {
+                    dest.to_string_lossy().into_owned()
+                } else {
+                    label
+                })
                 .xsmall()
                 .when(current, |button| button.text_color(p.accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -322,6 +369,39 @@ pub fn render(
                 i + 1,
                 cx,
             ));
+        }
+    }
+    if let Some(suffix) = suffix {
+        use gpui_component::button::{Button, ButtonVariants};
+        let mut dest = path.to_owned();
+        budget += reserved;
+        let mut need_arrow = !pane.tab().show_child_arrow();
+        for (i, part) in suffix.iter().enumerate() {
+            dest.push(part);
+            let width = cost(&dest) - 22.;
+            if width > budget {
+                break;
+            }
+            budget -= width;
+            if need_arrow {
+                row = row.child(icon("chevron").size(px(11.)).text_color(p.muted));
+            }
+            need_arrow = true;
+            let target = dest.clone();
+            let tab_id = pane.tab().id;
+            row = row.child(
+                Button::new(("ghost-crumb", i))
+                    .ghost()
+                    .compact()
+                    .xsmall()
+                    .child(div().italic().text_color(p.muted).child(path_title(&dest)))
+                    .tooltip(dest.to_string_lossy().into_owned())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if this.pane(id).tab().id == tab_id {
+                            this.navigate(id, target.clone(), w, cx)
+                        }
+                    })),
+            );
         }
     }
     bar.child(row).child(

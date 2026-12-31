@@ -27,7 +27,7 @@ impl Store {
             if cancelled() {
                 return None;
             }
-            let ext = e.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+            let ext = e.extension()?.to_str()?.to_ascii_lowercase();
             let source = items.read_child(
                 p,
                 i,

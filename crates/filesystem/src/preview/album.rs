@@ -96,7 +96,7 @@ pub fn scan(
         (show_hidden, allow_network),
         cancel,
         accept,
-        false,
+        Scan::All,
     )
 }
 
@@ -108,8 +108,7 @@ pub fn covers(
 ) -> Option<Album> {
     let entry = Entry {
         path: path.into(),
-        name: path.file_name()?.to_owned(),
-        extension: None,
+        label: xfm_core::EntryLabel::custom(path.file_name()?.to_owned(), None),
         kind: Kind::Directory,
         symlink: false,
         hidden: false,
@@ -124,10 +123,36 @@ pub fn covers(
         (false, false),
         || false,
         accept,
-        true,
+        Scan::Covers,
     )
     .ok()
 }
+enum Scan<'a> {
+    All,
+    Covers,
+    First(&'a dyn Fn(&Path) -> bool),
+}
+
+/// 仅探测本地目录的一个媒体项, 隐藏, 链接和目录身份检查仍然生效
+pub fn first_media(
+    platform: &dyn Platform,
+    folder: &Entry,
+    expected: FileId,
+    show_hidden: bool,
+    cancel: impl Fn() -> bool,
+    candidate: impl Fn(&Path) -> bool,
+) -> Result<Album, &'static str> {
+    scan_inner(
+        platform,
+        folder,
+        Some(expected),
+        (show_hidden, false),
+        cancel,
+        |_| true,
+        Scan::First(&candidate),
+    )
+}
+
 fn scan_inner(
     platform: &dyn Platform,
     folder: &Entry,
@@ -135,16 +160,17 @@ fn scan_inner(
     (show_hidden, allow_network): (bool, bool),
     cancel: impl Fn() -> bool,
     accept: impl Fn(&Entry) -> bool,
-    covers: bool,
+    mode: Scan<'_>,
 ) -> Result<Album, &'static str> {
+    let covers = matches!(mode, Scan::Covers);
     let path = &folder.path;
     if folder.kind != Kind::Directory || !valid_directory(path) {
         return Err(INVALID);
     }
-    if folder.symlink || folder.details.attributes.is_some_and(|a| a.link) {
+    if folder.symlink || folder.details.attributes().is_some_and(|a| a.link) {
         return Err("链接, 未访问目标");
     }
-    if folder.details.attributes.is_some_and(|a| a.offline) {
+    if folder.details.attributes().is_some_and(|a| a.offline) {
         return Err("离线项目, 未下载内容");
     }
     let remote = check_root(platform, path, allow_network, &cancel)? == PreviewAccess::Network;
@@ -180,6 +206,11 @@ fn scan_inner(
         if crate::validate_component(&name).is_err() {
             continue;
         }
+        if let Scan::First(candidate) = mode
+            && !candidate(Path::new(&name))
+        {
+            continue;
+        }
         let path = item.path();
         // Windows 的 DirEntry 自带枚举时的元数据, 不为每张照片查询文件句柄.
         let Ok(meta) = item.metadata() else {
@@ -206,9 +237,8 @@ fn scan_inner(
             continue;
         }
         let entry = Entry {
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             path,
-            name,
             kind: Kind::File,
             symlink: false,
             hidden,
@@ -219,14 +249,16 @@ fn scan_inner(
         if !accept(&entry) {
             continue;
         }
-        retained += entry.path.capacity()
-            + entry.name.capacity()
-            + entry.extension.as_ref().map_or(0, |s| s.capacity());
+        retained += entry.path.capacity();
         if retained > MAX_NAMES || images.len() == MAX_IMAGES {
             truncated = true;
             break;
         }
         images.push(entry);
+        if matches!(mode, Scan::First(_)) {
+            truncated = true;
+            break;
+        }
     }
     if cancel() {
         return Err(CANCELLED);
@@ -236,7 +268,7 @@ fn scan_inner(
     }
     drop(guard);
     images.sort_unstable_by(|a, b| {
-        compare_names_naturally(&a.name, &b.name).then_with(|| a.name.cmp(&b.name))
+        compare_names_naturally(a.name(), b.name()).then_with(|| a.name().cmp(b.name()))
     });
     if cancel() {
         return Err(CANCELLED);
@@ -244,7 +276,9 @@ fn scan_inner(
     Ok(Album {
         id: stamp.id,
         remote,
-        solid_state: !covers && !remote && platform.search_storage(path).rotational == Some(false),
+        solid_state: matches!(mode, Scan::All)
+            && !remote
+            && platform.search_storage(path).rotational == Some(false),
         images: images.into(),
         truncated,
         directory: path.clone(),
@@ -314,8 +348,8 @@ impl Album {
         if item.kind != Kind::File
             || item.symlink
             || item.path.parent() != Some(&self.directory)
-            || item.path.file_name() != Some(&item.name)
-            || crate::validate_component(&item.name).is_err()
+            || item.path.file_name() != Some(item.name())
+            || crate::validate_component(item.name()).is_err()
             || item.size? > limit
         {
             return None;

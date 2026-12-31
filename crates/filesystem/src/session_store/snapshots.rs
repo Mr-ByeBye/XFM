@@ -58,7 +58,9 @@ fn merge(current: &Session, source: &Session, mask: u16, sharing: bool) -> Sessi
         };
     }
     group!(group::TOOLBAR;toolbar,desktop.shortcuts,desktop.view_keys,desktop.quick_tools.footer,desktop.view.tab_display,desktop.view.hide_column_button,desktop.view.hide_tree_button);
-    group!(group::LAYOUT;window,preview_window,popup_windows,dialog_offsets,media_windows,dual,sidebar_visible,sidebar_width,split,stacked,stacked_split,file_scrollbar,desktop.view.vertical_tabs,desktop.view.tab_sides,desktop.view.tab_widths);
+    group!(group::LAYOUT;window,preview_window,popup_windows,dialog_offsets,media_windows,dual,sidebar_visible,sidebar_width,split,stacked,stacked_split,file_scrollbar,desktop.view.vertical_tabs,desktop.view.level_tabs,desktop.view.tab_opening,desktop.view.ghost_crumbs,desktop.view.tab_sides,desktop.view.tab_widths);
+    #[cfg(windows)]
+    group!(group::LAYOUT;desktop.view.drive_label);
     group!(group::FOLDERS;desktop.view.detail_columns,desktop.view.directory_views,desktop.view.folders,desktop.header_menu);
     group!(group::HOME;favorites,home_directory,desktop.dashboard,hidden_common_places);
     group!(group::WORKSPACES;workspaces,tab_groups);

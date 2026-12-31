@@ -4,6 +4,7 @@ use xfm_core::tr;
 
 #[derive(Default, Clone)]
 pub(crate) struct Bookmark {
+    pub(crate) waited: u32,
     #[cfg(windows)]
     pub(crate) device: Option<xfm_filesystem::virtual_file::DeviceFile>,
 

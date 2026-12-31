@@ -23,6 +23,46 @@ use crate::{
 
 const PARALLEL_READS: usize = 2;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeStep {
+    Start,
+    Wait,
+    Cancel,
+}
+
+fn refresh_probe(tab: &DirectoryTab, id: usize, path: &std::path::Path) -> ProbeStep {
+    if tab.id != id
+        || tab.path().as_os_str() != path.as_os_str()
+        || tab.listing.is_none()
+        || tab.error.is_some()
+        || tab.search.active()
+    {
+        return ProbeStep::Cancel;
+    }
+    match tab.navigation.pending() {
+        Some(read) if read.path.as_os_str() == path.as_os_str() => ProbeStep::Wait,
+        Some(_) => ProbeStep::Cancel,
+        None => ProbeStep::Start,
+    }
+}
+
+#[test]
+fn refresh_probe_waits_for_same_path_only() {
+    let path = std::path::Path::new("fixture");
+    let mut tab = DirectoryTab::new(9, path.to_owned());
+    assert_eq!(refresh_probe(&tab, 9, path), ProbeStep::Cancel);
+    tab.listing = Some(Listing::new(Directory::default(), tab.sort));
+    let request = tab.navigation.begin(Intent::Refresh).unwrap();
+    assert_eq!(refresh_probe(&tab, 9, path), ProbeStep::Wait);
+    assert_eq!(refresh_probe(&tab, 8, path), ProbeStep::Cancel);
+    assert!(tab.navigation.complete(request.id, true));
+    assert_eq!(refresh_probe(&tab, 9, path), ProbeStep::Start);
+    let other = tab.navigation.begin(Intent::Open("other".into())).unwrap();
+    assert_eq!(refresh_probe(&tab, 9, path), ProbeStep::Cancel);
+    assert!(tab.navigation.complete(other.id, true));
+    assert_eq!(refresh_probe(&tab, 9, path), ProbeStep::Cancel);
+}
+
 #[derive(Default)]
 struct PendingOpen(Vec<PathBuf>);
 
@@ -478,7 +518,46 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.panes[pane.index()].tab_mut();
+        self.enqueue_at(
+            pane,
+            self.panes[pane.index()].current,
+            request,
+            cached,
+            window,
+            cx,
+        );
+    }
+
+    // 跨栏后旧任务仍然指向原面板和原标签 ID. 只重排被中断的读取, 未打开的后台页保持懒加载
+    pub(crate) fn resume_moved_background(
+        &mut self,
+        pane: PaneId,
+        start: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.panes[pane.index()].current;
+        for index in start..self.panes[pane.index()].tabs.len() {
+            if index != current
+                && let Some(request) = self.panes[pane.index()].tabs[index]
+                    .navigation
+                    .restart_pending()
+            {
+                self.enqueue_at(pane, index, request, None, window, cx);
+            }
+        }
+    }
+
+    fn enqueue_at(
+        &mut self,
+        pane: PaneId,
+        index: usize,
+        request: ReadRequest,
+        cached: Option<Directory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.panes[pane.index()].tabs[index];
         let key = TabKey(pane, tab.id);
         if let Some(cancelled) = tab.cancellation.take() {
             cancelled.store(true, Ordering::Relaxed);
@@ -545,6 +624,25 @@ impl Workspace {
         });
         self.pump(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn cancel_batch_reads(
+        &mut self,
+        pane: PaneId,
+        keys: &std::collections::BTreeSet<usize>,
+    ) {
+        let discard = |key: TabKey| key.0 == pane && keys.contains(&key.1);
+        if self.browser.deferred_pane.is_some_and(discard) {
+            self.browser.deferred_pane = None
+        }
+        self.browser.queue.retain(|job| !discard(job.key));
+        for tab in &self.panes[pane.index()].tabs {
+            if keys.contains(&tab.id)
+                && let Some(cancelled) = tab.cancellation.as_ref()
+            {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn cancel_tab(&mut self, pane: PaneId, tab_id: usize) {
@@ -723,26 +821,49 @@ impl Workspace {
                             {
                                 let count = tab.visible().map_or(0, |listing| listing.order.len());
                                 if repeat {
+                                    let path = tab.path().to_owned();
                                     cx.spawn_in(window, async move |weak, cx| {
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(500))
-                                            .await;
-                                        let _ = weak.update_in(cx, |this, win, cx| {
-                                            let tab = this.pane(key.0).tab();
-                                            if tab.id == key.1
-                                                && tab.navigation.pending().is_none()
-                                                && tab.listing.is_some()
-                                            {
-                                                eprintln!("XFM_BROWSE refresh");
-                                                this.browser.measure_initial = true;
-                                                this.request_directory(
-                                                    key.0,
-                                                    Intent::Refresh,
-                                                    win,
-                                                    cx,
+                                        let timer = cx.background_executor().clone();
+                                        timer.timer(Duration::from_millis(500)).await;
+                                        // 监听注册后的补读可能仍在执行. 仅诊断模式等它交接,
+                                        // 不取消正常读取, 也不把等待时间算进刷新耗时
+                                        let deadline = Instant::now() + Duration::from_secs(5);
+                                        loop {
+                                            let state = weak.update_in(cx, |this, win, cx| {
+                                                let step = refresh_probe(
+                                                    this.pane(key.0).tab(),
+                                                    key.1,
+                                                    &path,
                                                 );
+                                                if step == ProbeStep::Start {
+                                                    eprintln!("XFM_BROWSE refresh");
+                                                    this.browser.measure_initial = true;
+                                                    this.request_directory(
+                                                        key.0,
+                                                        Intent::Refresh,
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }
+                                                step
+                                            });
+                                            match state {
+                                                Ok(ProbeStep::Start) => break,
+                                                Ok(ProbeStep::Wait)
+                                                    if Instant::now() < deadline =>
+                                                {
+                                                    timer.timer(Duration::from_millis(50)).await;
+                                                }
+                                                Ok(ProbeStep::Wait) => {
+                                                    eprintln!("XFM_BROWSE refresh_timeout");
+                                                    break;
+                                                }
+                                                _ => {
+                                                    eprintln!("XFM_BROWSE refresh_cancelled");
+                                                    break;
+                                                }
                                             }
-                                        });
+                                        }
                                     })
                                     .detach();
                                 }

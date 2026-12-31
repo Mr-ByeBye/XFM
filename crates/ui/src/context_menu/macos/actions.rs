@@ -39,7 +39,7 @@ pub(super) fn action(
                 && entry.is_some_and(|e| {
                     !e.symlink
                         && matches!(e.kind, Kind::Directory | Kind::File | Kind::Application)
-                        && e.details.attributes.is_none_or(|a| !a.offline && !a.link)
+                        && e.details.attributes().is_none_or(|a| !a.offline && !a.link)
                 }) =>
         {
             Some(Command::System(SystemCommand::Alias))
@@ -239,8 +239,7 @@ mod tests {
         let base = Path::new("/listing");
         let mut e = Entry {
             path: "/results/folder/item.txt".into(),
-            name: "item.txt".into(),
-            extension: Some("txt".into()),
+            label: Default::default(),
             kind: Kind::File,
             symlink: false,
             hidden: false,

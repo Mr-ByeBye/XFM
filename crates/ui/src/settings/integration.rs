@@ -46,7 +46,13 @@ impl Settings {
             let Some(old) = self.integration.current else {
                 return;
             };
-            Some((old, self.integration.draft))
+            Some((
+                old,
+                Integration {
+                    win_e_legacy: false,
+                    ..self.integration.draft
+                },
+            ))
         } else {
             None
         };
@@ -149,7 +155,7 @@ impl Settings {
         let protected = main.privacy.enabled();
         let edit = &self.integration;
         let disabled = edit.busy || edit.current.is_none();
-        let changed = edit.dirty();
+        let changed = edit.dirty() || edit.draft.win_e_legacy;
         let selected = edit.current.and_then(|_| {
             MODES
                 .iter()
@@ -234,7 +240,7 @@ impl Settings {
                 .child(setting_row(
                     xfm_core::tr("用 Win+E 打开 XFM"),
                     xfm_core::tr(
-                        "沿用下方此电脑的打开方式, 也可能影响任务栏的资源管理器入口, 移动或删除 XFM 前请关闭",
+                        "可在下方单独设置打开位置, 也可能影响任务栏的资源管理器入口, 移动或删除 XFM 前请关闭",
                     ),
                     p,
                     Switch::new("win-e")
@@ -273,6 +279,8 @@ impl Settings {
                     xfm_core::tr("应用到 Windows"),
                     if edit.busy {
                         xfm_core::tr("正在读取或更新系统设置...")
+                    } else if edit.draft.win_e_legacy && edit.draft.win_e {
+                        xfm_core::tr("确认应用后升级旧版 Win+E 入口并应用上方更改, 升级前仍跟随此电脑")
                     } else if changed {
                         xfm_core::tr("确认后应用上方更改, 可能影响其他文件管理器的默认操作")
                     } else {
@@ -322,27 +330,10 @@ impl Settings {
             .child(self.startup_controls(main, p, cx))
             .child(self.section(Group::External, p, cx, || {
                 let rows = div()
-                    .child(setting_row(
-                        xfm_core::tr("双击此电脑时"),
-                        if opts.computer_tab {
-                            xfm_core::tr("在当前面板新建, 已有此电脑标签时直接切换")
-                        } else {
-                            xfm_core::tr("只唤起主窗口, 保留当前标签和选区")
-                        },
-                        p,
-                        RadioGroup::horizontal("this-pc-action")
-                            .children(
-                                [
-                                    xfm_core::tr("显示 XFM 主界面"),
-                                    xfm_core::tr("新建此电脑标签页"),
-                                ]
-                                .map(|label| Radio::new(label).label(label).small()),
-                            )
-                            .selected_index(Some(usize::from(opts.computer_tab)))
-                            .on_click(cx.listener(|this, index, w, cx| {
-                                this.edit_external(w, cx, |o| o.computer_tab = *index == 1)
-                            })),
-                    ))
+                    .child(opening::Entry::Computer.row(&main.desktop.view, p, self, cx))
+                    .child(divider(p))
+                    .child(opening::Entry::WinE.row(&main.desktop.view, p, self, cx))
+                    .child(divider(p))
                     .child(self.summon_controls(&opts.summon, p, cx))
                     .child(divider(p))
                     .child(setting_group(xfm_core::tr("外部文件夹打开方式")));

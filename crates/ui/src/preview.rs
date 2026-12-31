@@ -38,6 +38,7 @@ pub(crate) use xfm_preview::StationSource;
 pub(crate) mod quick_look;
 
 mod summary;
+pub(crate) use summary::FolderTarget;
 
 use crate::{
     file_list::{format_size, modified_text},
@@ -70,7 +71,7 @@ pub(crate) fn same_file(a: &Entry, b: &Entry) -> bool {
         && a.modified == b.modified
         && a.symlink == b.symlink
         && a.details.created == b.details.created
-        && a.details.attributes == b.details.attributes
+        && a.details.attributes() == b.details.attributes()
 }
 
 fn picture_edge(area: gpui::Size<Pixels>, scale: f32) -> u32 {
@@ -155,8 +156,7 @@ impl Layout {
             return Self::Standard;
         }
         let ext = file
-            .extension
-            .as_deref()
+            .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -691,6 +691,7 @@ pub(crate) struct Preview {
     summary: Option<xfm_filesystem::preview::Summary>,
 
     folders: summary::Tree,
+    opened_folder: Option<Box<summary::Parent>>,
 
     wall: Option<waterfall::Wall>,
 
@@ -711,6 +712,7 @@ pub(crate) struct Preview {
     #[cfg(target_os = "macos")]
     native_failed: bool,
     provider: Option<Provider<Arc<RenderImage>>>,
+    idle_cleanup: Option<Task<()>>,
     task: Option<Task<()>>,
     image: Option<Arc<RenderImage>>,
     // 内嵌缩略图仅供显示, 不能参与复制, 交接或替代高清帧
@@ -795,6 +797,7 @@ impl Preview {
             summary: None,
 
             folders: Default::default(),
+            opened_folder: None,
 
             wall: None,
 
@@ -817,6 +820,7 @@ impl Preview {
             #[cfg(windows)]
             device: device::State::new(platform.clone()),
             provider: Provider::start(platform, render).ok(),
+            idle_cleanup: None,
             task: None,
             image: None,
             draft: None,
@@ -868,6 +872,7 @@ impl Preview {
             return;
         }
         self.clear_wall(window);
+        self.opened_folder = None;
         self.origin = origin;
         #[cfg(target_os = "macos")]
         if matches!(self.origin, Origin::List(..))
@@ -930,9 +935,7 @@ impl Preview {
         if let Some(doc) = self.pdf.take() {
             doc.release(window);
         }
-        if let Some(player) = self.media.take() {
-            player.release(window);
-        }
+        self.release_media(window);
         if let Some(old) = self.image.take() {
             let _ = window.drop_image(old);
         }
@@ -976,7 +979,9 @@ impl Preview {
         {
             self.clear_wall(window);
             self.summary = None;
-            self.folders = Default::default();
+            if self.opened_folder.is_none() {
+                self.folders = Default::default();
+            }
         }
         self.reset_content(window);
     }
@@ -1055,7 +1060,44 @@ impl Preview {
             .child(icon("sidebar-right").size(px(16.)))
             .on_click(cx.listener(|this, _, win, cx| this.dock(win, cx)))
     }
+    // 每次换文件替换一次性任务, 不在动画播放或绘制每一帧时重新计时
+    fn schedule_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.idle_cleanup = Some(cx.spawn_in(window, async move |weak, cx| {
+            // 保留原有翻图预读窗口, 共享缩略图按实际访问时间独立回收
+            for (seconds, deep) in [(15, false), (45, true)] {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(seconds))
+                    .await;
+                if weak
+                    .update_in(cx, |this, win, cx| {
+                        let low = this.platform.is_memory_low();
+                        if let Some(provider) = &this.provider {
+                            provider.trim_idle(deep || low);
+                        }
+                        if let Some(reader) = &mut this.reader {
+                            reader.trim_pictures(win);
+                        }
+                        if let Some(wall) = &mut this.wall
+                            && (wall.single.is_some() || low)
+                        {
+                            wall.trim_idle(win, low);
+                        }
+                        if low {
+                            let _ = this
+                                .owner
+                                .read_with(cx, |ws, _| ws.thumbnails.release_pressure());
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn load(&mut self, high: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_trim(window, cx);
         let trial = self.font_trial(cx);
         if !high {
             if self.album_single() {
@@ -1134,6 +1176,7 @@ impl Preview {
                     .unwrap_or(false)
         };
         let station = match &self.origin {
+            _ if self.opened_folder.is_some() => None,
             Origin::Station(source) => Some(source.clone()),
             Origin::List(..) => None,
         };
@@ -1159,6 +1202,8 @@ impl Preview {
         };
         #[cfg(not(windows))]
         let active_rx = None;
+        // 只扣掉当前选择已经等待的时间, 网络目录和文件共用原延迟预算
+        let waited = std::mem::take(&mut self.resume.waited);
         let folder_rx = if active_rx.is_some() {
             active_rx
         } else if let Some(wall) = &self.wall
@@ -1174,7 +1219,7 @@ impl Preview {
         } else if self.entry.kind == xfm_core::Kind::Directory && !native_view {
             let mut network = self.prefs.network;
             if self.pane.is_some() && station.is_none() {
-                network.delay_ms = network.delay_ms.saturating_sub(80);
+                network.delay_ms = network.delay_ms.saturating_sub(waited);
             }
             Some(provider.request_folder(
                 self.entry.clone(),
@@ -1183,6 +1228,7 @@ impl Preview {
                     show_hidden,
                     network,
                     manual: self.folder_manual(),
+                    restore_album: self.resume.wall.is_some(),
                     ..Default::default()
                 },
                 self.prefs.network_folders,
@@ -1193,18 +1239,31 @@ impl Preview {
         let rx = if let Some(rx) = folder_rx {
             rx
         } else if self.pane.is_some()
+            || self.opened_folder.is_some()
             || checked_window
             || matches!(self.layout, Layout::Video | Layout::Audio)
         {
             let mut network = self.prefs.network;
             if station.is_none() {
-                // 列表已经为连续选择等待了 80ms.
-                network.delay_ms = network.delay_ms.saturating_sub(80);
+                network.delay_ms = network.delay_ms.saturating_sub(waited);
             }
             provider.request_pane_with(
                 self.entry.clone(),
                 self.edge,
                 xfm_preview::PaneOptions {
+                    restore_album: false,
+                    viewport: (!high
+                        && self.pane.is_some()
+                        && self.resume.zoom.is_none()
+                        && area.width > px(0.)
+                        && area.height > px(0.))
+                    .then(|| {
+                        let dpi = window.scale_factor();
+                        (
+                            (f32::from(area.width) * dpi).ceil() as u32,
+                            (f32::from(area.height) * dpi).ceil() as u32,
+                        )
+                    }),
                     station,
                     icon_size: self.icon_size,
                     show_hidden,
@@ -1226,8 +1285,7 @@ impl Preview {
             && station.is_none()
             && self
                 .entry
-                .extension
-                .as_deref()
+                .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| {
                     ["jpg", "jpeg", "jpe", "png", "bmp"]
@@ -1279,14 +1337,19 @@ impl Preview {
                             return Some(std::time::Duration::ZERO);
                         }
                         Output::Album(album, tree) => {
-                            this.summary = tree.map(|value| this.folders.reset(value, show_hidden));
+                            let deferred = tree.is_none() && !album.remote;
+                            if !deferred {
+                                this.summary =
+                                    tree.map(|value| this.folders.reset(value, show_hidden));
+                            }
                             this.network.remote = album.remote;
                             let manual = this.folder_manual();
                             let store = this
                                 .owner
                                 .read_with(cx, |owner, _| owner.thumbnails.clone())
                                 .ok()?;
-                            let wall = waterfall::Wall::new(
+                            let prefer_tree = this.resume.wall.is_none() && this.folders.mixed();
+                            let mut wall = waterfall::Wall::new(
                                 album,
                                 store,
                                 this.prefs.thumbnails,
@@ -1294,6 +1357,10 @@ impl Preview {
                                 this.pane.is_some(),
                                 manual,
                             );
+                            wall.deferred = deferred;
+                            if deferred || (prefer_tree && !wall.album.remote) {
+                                wall.tree = true;
+                            }
                             if wall.single.is_some() {
                                 let view = cx.weak_entity();
                                 win.on_next_frame(move |win, cx| {
@@ -1360,6 +1427,8 @@ impl Preview {
                             std::time::Duration::ZERO
                         }
                         Output::MediaFailed => {
+                            // Open 在首帧前到达, 失败后退出播放器视图才能显示原因
+                            this.release_media(win);
                             this.media_info.allowed = true;
                             this.reason =
                                 xfm_core::tr("系统无法播放此文件, 请检查文件或媒体解码器");
@@ -1628,6 +1697,7 @@ impl Preview {
         if self.table_key(event, window, cx)
             || self.text_key(event, window, cx)
             || self.pdf_key(event, cx)
+            || self.folder_key(event, window, cx)
         {
             return;
         }
@@ -1681,7 +1751,7 @@ impl Preview {
 fn preview_title(entry: &Entry) -> String {
     xfm_core::i18n::render(
         "{} - XFM 快速预览",
-        &[entry.name.to_string_lossy().into_owned()],
+        &[entry.name().to_string_lossy().into_owned()],
     )
 }
 
@@ -1758,28 +1828,20 @@ impl Render for Preview {
             stage = stage.child(view);
             info = status;
         } else if let Some(player) = &self.media {
-            stage = stage.child(
-                player.view(
-                    &self.entry.name.to_string_lossy(),
-                    &self
-                        .entry
-                        .extension
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                    &info,
-                    self.media_info.shows_report(self.prefs.auto_media_info),
-                    p,
-                ),
-            );
+            stage = stage.child(player.view(
+                &self.entry.name().to_string_lossy(),
+                &self.entry.extension().unwrap_or_default().to_string_lossy(),
+                &info,
+                self.media_info.shows_report(self.prefs.auto_media_info),
+                p,
+            ));
         } else if matches!(self.layout, Layout::Audio | Layout::Video) {
             let video = self.layout == Layout::Video;
             let show_reason =
                 !self.reason.is_empty() && (!video || self.reason != xfm_core::tr("正在加载"));
             let ext = self
                 .entry
-                .extension
-                .as_deref()
+                .extension()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_uppercase();
@@ -1832,7 +1894,9 @@ impl Render for Preview {
                                 .line_clamp(if video && !show_reason { 3 } else { 2 })
                                 .text_ellipsis()
                                 .overflow_hidden()
-                                .child(self.displayed_entry().name.to_string_lossy().into_owned()),
+                                .child(
+                                    self.displayed_entry().name().to_string_lossy().into_owned(),
+                                ),
                         )
                         .child(div().text_color(p.muted).child(detail))
                         .when(show_reason, |d| {
@@ -1910,11 +1974,7 @@ impl Render for Preview {
                 } else {
                     format!("{pos}{w} × {h}    {info}    {scale:.0}%")
                 };
-                if let Some(ext) = self
-                    .displayed_entry()
-                    .extension
-                    .as_deref()
-                    .and_then(|v| v.to_str())
+                if let Some(ext) = self.displayed_entry().extension().and_then(|v| v.to_str())
                     && xfm_preview::embedded::supports(ext)
                 {
                     info = format!("{}    {info}", xfm_core::tr("内嵌预览"));
@@ -1956,7 +2016,7 @@ impl Render for Preview {
                         .text_center()
                         .truncate()
                         .text_color(p.text)
-                        .child(self.displayed_entry().name.to_string_lossy().into_owned()),
+                        .child(self.displayed_entry().name().to_string_lossy().into_owned()),
                 )
                 .child(self.reason)
                 .when(self.network.offer, |d| d.child(self.network_controls(cx)))
@@ -2050,7 +2110,8 @@ impl Render for Preview {
             labels[1] = "下一张";
         }
 
-        let album_bar = self.wall_bar(p, window, cx);
+        let album_bar = self.wall_bar(p, window, &info, cx);
+
         if self.album_single() {
             labels.clear();
         }
@@ -2104,7 +2165,11 @@ impl Render for Preview {
                 labels
                     .into_iter()
                     .enumerate()
-                    .skip(if embedded { 2 } else { 0 })
+                    .skip(if embedded || self.inside_folder() {
+                        2
+                    } else {
+                        0
+                    })
                     .map(|(i, label)| {
                         div()
                             .id(("preview-action", i))
@@ -2179,7 +2244,8 @@ impl Render for Preview {
             })
             .when(
                 embedded
-                    && (self.table.is_some()
+                    && (self.inside_folder()
+                        || self.table.is_some()
                         || self.reader.is_some()
                         || self.pdf.is_some()
                         || self.archive.is_some()
@@ -2196,6 +2262,7 @@ impl Render for Preview {
                 d.track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key))
             })
+            .children(self.folder_bar(p, cx))
             .child(stage)
             .when(self.icon_sizes.len() > 1, |d| {
                 d.child(self.icon_strip(p, cx))

@@ -167,7 +167,21 @@ pub(in crate::tab_strip) fn group_menu(
     let name = group.name.clone();
     let tint = group.color;
     let p = main.palette;
-    let folded = main.pane(id).collapsed_groups.contains(&name);
+    let levels = main.desktop.view.level_tabs;
+    let line = main.desktop.view.tab_layout() == xfm_core::TabLayout::Line;
+    let folded = if line {
+        main.pane(id).line.folded(&name)
+    } else {
+        main.pane(id).collapsed_groups.contains(&name)
+    };
+    let menu = if !levels {
+        line::commands(menu, id, Some(&name), main, view)
+    } else {
+        menu
+    };
+    let global_delete =
+        main.group_shared(id, &name) || !main.pane(id).tabs.iter().any(|t| t.group == name);
+    let menu = crate::window::batch::actions(menu, id, Some(&name), main, view);
     let input = cx.new(|cx| InputState::new(w, cx).default_value(name.clone()));
     let editor = Rc::new(Editor {
         id,
@@ -204,7 +218,9 @@ pub(in crate::tab_strip) fn group_menu(
         }))
         .separator()
         .item(
-            PopupMenuItem::new(if folded {
+            PopupMenuItem::new(if levels {
+                xfm_core::tr("切换到此组")
+            } else if folded {
                 xfm_core::tr("展开组")
             } else {
                 xfm_core::tr("折叠组")
@@ -222,11 +238,12 @@ pub(in crate::tab_strip) fn group_menu(
                 });
             }),
         )
-        .separator()
-        .item(action(
-            xfm_core::tr("删除组..."),
-            id,
-            view,
-            Edit::Remove(name),
-        ))
+        .when(global_delete, |m| {
+            m.separator().item(action(
+                xfm_core::tr("删除组..."),
+                id,
+                view,
+                Edit::Remove(name),
+            ))
+        })
 }

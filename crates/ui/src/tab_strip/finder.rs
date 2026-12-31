@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Entity, Render, Subscription, WeakEntity, anchored, point};
+use gpui::{ScrollStrategy, UniformListScrollHandle};
 use gpui_component::{
     WindowExt,
     input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
@@ -7,13 +8,20 @@ use gpui_component::{
 };
 use std::collections::HashMap;
 use xfm_core::tr;
+mod sections;
+use sections::Sections;
+mod result;
+use result::result_row;
 
 pub(crate) struct Finder {
     owner: WeakEntity<Workspace>,
     pane: PaneId,
     field: Entity<InputState>,
     cursor: usize,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
+    preview: Option<(PaneId, String)>,
+    delay: Option<gpui::Task<()>>,
+    rail: ScrollHandle,
     _watch: Subscription,
     terms: HashMap<(usize, usize), TabTerms>,
 }
@@ -47,6 +55,20 @@ impl TabTerms {
     }
 }
 impl Workspace {
+    fn finder_panes(&self, first: PaneId) -> impl Iterator<Item = PaneId> + use<> {
+        [first, first.other()]
+            .into_iter()
+            .take(if self.dual { 2 } else { 1 })
+    }
+
+    // 查找仅统计可见分栏内已打开的组, 不依赖横排折叠状态或保存的快照
+    fn finder_has_groups(&self, first: PaneId) -> bool {
+        !self.tab_groups.is_empty()
+            && self
+                .finder_panes(first)
+                .any(|id| self.pane(id).tabs.iter().any(|tab| !tab.group.is_empty()))
+    }
+
     pub(crate) fn find_tab(&mut self, id: PaneId, w: &mut Window, cx: &mut Context<Self>) {
         if self.privacy.active() || w.has_active_dialog(cx) {
             return;
@@ -56,23 +78,36 @@ impl Workspace {
         } else {
             id
         };
-        let field = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索标签页, 路径或拼音")));
+        let hint = if self.finder_has_groups(id) {
+            tr("查找标签页, 组名, 路径或拼音")
+        } else {
+            tr("搜索标签页, 路径或拼音")
+        };
+        let field = cx.new(|cx| InputState::new(w, cx).placeholder(hint));
         let owner = cx.weak_entity();
         let cursor = self.pane(id).current;
         self.tab_finder = Some(cx.new(|cx| {
             let watch = cx.subscribe(&field, |this: &mut Finder, _, ev, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.cursor = 0;
-                    this.scroll.scroll_to_item(0);
+                    this.preview = None;
+                    this.delay = None;
+                    this.rail.set_offset(Default::default());
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             });
+            let scroll = UniformListScrollHandle::new();
+            scroll.scroll_to_item(cursor, ScrollStrategy::Center);
             Finder {
                 owner,
+                preview: None,
+                delay: None,
+                rail: Default::default(),
                 pane: id,
                 field: field.clone(),
                 cursor,
-                scroll: Default::default(),
+                scroll,
                 _watch: watch,
                 terms: Default::default(),
             }
@@ -88,6 +123,8 @@ impl Finder {
                 main.tab_finder = None;
             }
             if let Some((pane, id)) = target
+                && !main.privacy.active()
+                && (main.dual || pane == main.active)
                 && let Some(index) = main.pane(pane).tabs.iter().position(|t| t.id == id)
             {
                 if close {
@@ -112,21 +149,29 @@ impl Render for Finder {
         };
         let ws = main.read(cx);
         let p = ws.palette;
-        let q = self.field.read(cx).value().trim().to_lowercase();
-        let mut counts = HashMap::<String, usize>::new();
-        let panes = [self.pane, self.pane.other()]
-            .into_iter()
-            .take(if ws.dual { 2 } else { 1 });
+        let q = self
+            .field
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase()
+            .replace('\\', "/");
+        let grouped = ws.finder_has_groups(self.pane);
+        let mut titles = std::collections::HashSet::new();
+        let mut duplicate = false;
+        let panes = ws.finder_panes(self.pane);
         let mut found = Vec::new();
         let mut best = [u8::MAX; 3];
         for pane in panes {
             for (index, tab) in ws.pane(pane).tabs.iter().enumerate() {
-                let title = ws.tab_title(tab);
-                *counts.entry(title.to_lowercase()).or_default() += 1;
-                let path = tab.address();
                 let rank = if q.is_empty() {
+                    if !grouped && !duplicate {
+                        duplicate = !titles.insert(ws.tab_title(tab).to_lowercase());
+                    }
                     0
                 } else {
+                    let title = ws.tab_title(tab);
+                    let path = tab.address();
                     let raw = format!(
                         "{} {} {} {}",
                         title,
@@ -134,7 +179,8 @@ impl Render for Finder {
                         tab.group,
                         tab.path().to_string_lossy()
                     )
-                    .to_lowercase();
+                    .to_lowercase()
+                    .replace('\\', "/");
                     let cache = self.terms.entry((pane.index(), tab.id)).or_default();
                     let Some(rank) = cache.rank(&title, raw, &q) else {
                         continue;
@@ -142,140 +188,85 @@ impl Render for Finder {
                     rank
                 };
                 best[pane.index()] = best[pane.index()].min(rank);
-                found.push((pane, index, tab, title, path, rank));
+                found.push((pane, index, tab.id, rank));
             }
         }
         // 优先显示标题命中的面板, 保留面板分组和同分标签的原有顺序
         if !q.is_empty() {
-            found.sort_by_key(|(pane, _, _, _, _, rank)| {
-                (best[pane.index()], *pane != self.pane, *rank)
-            });
+            found.sort_by_key(|(pane, _, _, rank)| (best[pane.index()], *pane != self.pane, *rank));
+        }
+
+        let max_h = (w.viewport_size().height - px(142.)).clamp(px(64.), px(402.));
+        let width = px(if grouped { 570. } else { 370. }).min(w.viewport_size().width - px(14.));
+        let sidebar = grouped && width >= px(364.);
+        let mut sections = Sections::default();
+        if sidebar {
+            for &(pane, index, _, _) in &found {
+                sections.add(ws, pane, index);
+            }
+        }
+        let total = found.len();
+        if let Some(key) = &self.preview {
+            if sidebar && sections.contains(key) {
+                found.retain(|(pane, index, _, _)| {
+                    *pane == key.0 && ws.pane(*pane).tabs[*index].group == key.1
+                });
+            } else {
+                self.preview = None;
+            }
         }
         let n = found.len();
         self.cursor = self.cursor.min(n.saturating_sub(1));
-        let selected = found
-            .get(self.cursor)
-            .map(|(pane, _, tab, _, _, _)| (*pane, tab.id));
-        let mut rows = div()
-            .id("found-tabs")
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .max_h((w.viewport_size().height - px(204.)).clamp(px(84.), px(402.)));
-        let mut last = None;
-        for (i, (pane, index, tab, title, path, _)) in found.into_iter().enumerate() {
-            let target = (pane, tab.id);
-            let current = index == ws.pane(pane).current;
-            let duplicate = counts[&title.to_lowercase()] > 1;
-            let group = last != Some(pane);
-            last = Some(pane);
-            let symbol = tab_symbol(tab);
-            let glyph = if matches!(symbol, "folder" | "disk")
-                && tab.analysis.is_none()
-                && !tab.locked
-                && let Some(row) = ws.browser.clouds.root(tab.path())
-            {
-                ws.browser.clouds.glyph(row, 16.)
-            } else {
-                icon(symbol)
-                    .size(px(16.))
-                    .monochrome(tab.color != TabColor::Default)
-                    .text_color(p.tab_color(tab.color))
-                    .into_any_element()
-            };
-            let tip = path.clone();
-            let path = if path.chars().count() > 40 {
-                format!(
-                    "...{}",
-                    path.chars()
-                        .skip(path.chars().count() - 38)
-                        .collect::<String>()
-                )
-            } else {
-                path
-            };
-            rows = rows.child(
-                div()
-                    .flex_none()
-                    .when(group && ws.dual, |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_color(p.muted)
-                                .text_size(px(11.))
-                                .child(pane.label(ws.stacked)),
-                        )
+        let selected = found.get(self.cursor).map(|(pane, _, id, _)| (*pane, *id));
+        let details = grouped || !q.is_empty() || duplicate;
+        let height = px(if details { 41. } else { 28. });
+        let size = if sidebar {
+            max_h.min(px(186.).max(height * total as f32))
+        } else {
+            max_h.min(height * n.max(1) as f32)
+        };
+        let entity = cx.entity();
+        let rows = gpui::uniform_list("found-tabs", n, move |range, _, cx| {
+            entity.update(cx, |this, cx| {
+                let Some(owner) = this.owner.upgrade() else {
+                    return Vec::new();
+                };
+                let ws = owner.read(cx);
+                range
+                    .filter_map(|i| {
+                        let &(pane, index, id, _) = found.get(i)?;
+                        let tab = ws.pane(pane).tabs.get(index).filter(|t| t.id == id)?;
+                        Some(result_row(
+                            ws,
+                            pane,
+                            tab,
+                            i == this.cursor,
+                            height,
+                            details,
+                            cx,
+                        ))
                     })
-                    .child(
-                        div()
-                            .id(("found", i))
-                            .group("found-row")
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded(theme::RADIUS)
-                            .cursor_pointer()
-                            .when(self.cursor == i, |d| d.bg(p.selected))
-                            .hover(move |s| s.bg(p.hover))
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            .child(glyph)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(div().truncate().child(title))
-                                    .when(duplicate || !q.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(11.))
-                                                .text_color(p.muted)
-                                                .child(path),
-                                        )
-                                    }),
-                            )
-                            .when(!tab.group.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .max_w(px(80.))
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(p.muted)
-                                        .child(tab.group.clone()),
-                                )
-                            })
-                            .when(current, |d| {
-                                d.child(icon("check").size(px(13.)).text_color(p.accent))
-                            })
-                            .when(tab.locked && symbol != "lock", |d| {
-                                d.child(icon("lock").size(px(13.)))
-                            })
-                            .when(!tab.locked && ws.pane(pane).tabs.len() > 1, |d| {
-                                d.child(
-                                    div()
-                                        .id(("close-found", i))
-                                        .p_1()
-                                        .opacity(0.)
-                                        .group_hover("found-row", |s| s.opacity(1.))
-                                        .child(icon("close").size(px(13.)))
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            cx.stop_propagation();
-                                            this.choose(Some(target), true, w, cx)
-                                        })),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.choose(Some(target), false, w, cx)
-                            })),
-                    ),
+                    .collect()
+            })
+        })
+        .track_scroll(self.scroll.clone())
+        .h(size)
+        .w_full();
+        let results = div()
+            .flex()
+            .h(size)
+            .when(sidebar, |d| {
+                d.child(self.group_list(ws, sections, width, cx))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(n == 0, |d| {
+                        d.child(div().p_2().text_color(p.muted).child(tr("没有匹配项")))
+                    })
+                    .when(n > 0, |d| d.child(rows)),
             );
-        }
         let owner = self.owner.clone();
         let pane = self.pane;
         let menu = Button::new("found-groups")
@@ -292,7 +283,7 @@ impl Render for Finder {
             .flex_col()
             .gap_1()
             .p_1()
-            .w(px(370.).min(w.viewport_size().width - px(14.)))
+            .w(width)
             .bg(p.canvas)
             .text_color(p.text)
             .rounded(px(6.))
@@ -301,10 +292,7 @@ impl Render for Finder {
             .shadow_lg()
             .occlude()
             .child(Input::new(&self.field).small())
-            .when(n == 0, |d| {
-                d.child(div().p_2().text_color(p.muted).child(tr("没有匹配项")))
-            })
-            .child(rows)
+            .child(results)
             .child(
                 div()
                     .flex()
@@ -325,7 +313,8 @@ impl Render for Finder {
                 cx.stop_propagation();
                 if n > 0 {
                     this.cursor = (this.cursor + 1) % n;
-                    this.scroll.scroll_to_item(this.cursor);
+                    this.scroll
+                        .scroll_to_item(this.cursor, ScrollStrategy::Center);
                     cx.notify();
                 }
             }))
@@ -333,7 +322,8 @@ impl Render for Finder {
                 cx.stop_propagation();
                 if n > 0 {
                     this.cursor = (this.cursor + n - 1) % n;
-                    this.scroll.scroll_to_item(this.cursor);
+                    this.scroll
+                        .scroll_to_item(this.cursor, ScrollStrategy::Center);
                     cx.notify();
                 }
             }))
@@ -350,7 +340,19 @@ impl Render for Finder {
         let anchor = ws.tab_targets[pane.index()]
             .borrow()
             .strip
-            .map(|b| point(b.right() + px(20.), b.bottom()))
+            .map(|b| {
+                // 竖向标签栏占满整栏高度, 查找按钮固定在顶端, 面板向文件列表一侧展开
+                if ws.desktop.view.vertical_tabs {
+                    let right = if ws.tabs_on_right(pane) {
+                        b.right()
+                    } else {
+                        b.left() + width
+                    };
+                    point(right, b.top() + theme::TAB_HEIGHT)
+                } else {
+                    point(b.right(), b.bottom())
+                }
+            })
             .unwrap_or(point(w.viewport_size().width - px(12.), px(96.)));
         div()
             .absolute()

@@ -344,6 +344,8 @@ pub(crate) fn place_label(place: &xfm_platform::Place) -> (&'static str, String)
         ),
         PlaceKind::Downloads => ("download", xfm_core::tr("下载").into()),
         PlaceKind::Pictures => ("image", xfm_core::tr("图片").into()),
+        PlaceKind::Music => ("preview-music", xfm_core::tr("音乐").into()),
+        PlaceKind::Videos => ("preview-video", xfm_core::tr("视频").into()),
         PlaceKind::Applications => ("application", xfm_core::tr("应用程序").into()),
         PlaceKind::Volume => (
             "disk",
@@ -999,6 +1001,8 @@ pub(crate) fn preference_key(kind: PlaceKind) -> Option<&'static str> {
         PlaceKind::Documents => Some("documents"),
         PlaceKind::Downloads => Some("downloads"),
         PlaceKind::Pictures => Some("pictures"),
+        PlaceKind::Music => Some("music"),
+        PlaceKind::Videos => Some("videos"),
         PlaceKind::Applications => Some("applications"),
         PlaceKind::Volume => None,
     }
@@ -1072,6 +1076,23 @@ mod tests {
         assert_eq!(volumes.next_root(), Some(PathBuf::from("e")));
         assert!(volumes.running.contains(&PathBuf::from("slow")));
         assert!(volumes.next_root().is_none());
+    }
+
+    #[test]
+    fn media_locations_have_independent_visibility_and_file_icons() {
+        for (kind, key, icon) in [
+            (PlaceKind::Music, "music", "preview-music"),
+            (PlaceKind::Videos, "videos", "preview-video"),
+        ] {
+            let place = xfm_platform::Place {
+                drive_kind: None,
+                kind,
+                path: "redirected".into(),
+                volume_name: None,
+            };
+            assert_eq!(preference_key(kind), Some(key));
+            assert_eq!(place_label(&place).0, icon);
+        }
     }
 
     #[test]

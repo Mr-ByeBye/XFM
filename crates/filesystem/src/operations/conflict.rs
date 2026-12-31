@@ -15,6 +15,8 @@ pub enum Decision {
 pub struct Answer {
     pub decision: Decision,
     pub repeat: bool,
+    /// 仅对合并目录内的同名普通文件生效, 不修改任务中独立文件的处理方式
+    pub merge_files: Option<Decision>,
 }
 
 impl Answer {
@@ -22,6 +24,7 @@ impl Answer {
         Self {
             decision,
             repeat: false,
+            merge_files: None,
         }
     }
 }

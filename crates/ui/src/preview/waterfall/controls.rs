@@ -18,7 +18,7 @@ enum Action {
 impl Preview {
     pub(crate) fn album_switch(&self) -> Option<(&'static str, &'static str)> {
         let wall = self.wall.as_ref()?;
-        if wall.album.remote || wall.single.is_some() {
+        if wall.album.remote || wall.single.is_some() || self.inside_folder() {
             return None;
         }
         Some(if wall.tree {
@@ -49,8 +49,15 @@ impl Preview {
         match action {
             Action::Tree => {
                 wall.tree = !wall.tree;
-                wall.pending.clear();
-                wall.settling = None;
+                if wall.deferred {
+                    let pos = wall.bookmark();
+                    self.resume.wall = Some(pos);
+                    self.load(false, win, cx);
+                    return;
+                }
+                if wall.tree {
+                    wall.pause_tree(win);
+                }
             }
             Action::Reset | Action::Smaller | Action::Larger => {
                 let dir = match action {
@@ -82,6 +89,7 @@ impl Preview {
         &self,
         p: theme::Palette,
         win: &Window,
+        folder_status: &str,
         cx: &Context<Self>,
     ) -> Option<Div> {
         use Action::*;
@@ -151,7 +159,7 @@ impl Preview {
             }
             if room > 274. {
                 info.push_str("   ");
-                info.push_str(&wall.album.images[i].name.to_string_lossy());
+                info.push_str(&wall.album.images[i].name().to_string_lossy());
             }
             row = row
                 .child(button(
@@ -200,6 +208,8 @@ impl Preview {
             }
             let message = if let Some((notice, _)) = &self.notice {
                 (*notice).to_owned()
+            } else if wall.tree {
+                folder_status.to_owned()
             } else if wall.stopped {
                 tr("缩略图加载超时, 请重新加载").to_string()
             } else if wall.album.truncated {

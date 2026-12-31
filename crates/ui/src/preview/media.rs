@@ -18,12 +18,16 @@ fn time(seconds: f64) -> String {
 }
 
 impl Preview {
+    pub(super) fn release_media(&mut self, w: &mut Window) {
+        if let Some(player) = self.media.take() {
+            player.release(w);
+        }
+    }
+
     pub(super) fn receive_media(&mut self, event: Event, w: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Open(track, command) => {
-                if let Some(old) = self.media.take() {
-                    old.release(w)
-                }
+                self.release_media(w);
                 self.media = Some(Media::new(*track, command, cx));
                 self.reason = "";
             }

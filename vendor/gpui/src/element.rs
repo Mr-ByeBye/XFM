@@ -271,9 +271,12 @@ impl<C: RenderOnce> IntoElement for Component<C> {
     }
 }
 
+// 每个元素的布局和绘制状态都内联保存此路径, 深层嵌套仍可按需扩容
+pub(crate) type ElementIdStack = SmallVec<[ElementId; 16]>;
+
 /// A globally unique identifier for an element, used to track state across frames.
 #[derive(Deref, DerefMut, Default, Debug, Eq, PartialEq, Hash)]
-pub struct GlobalElementId(pub(crate) SmallVec<[ElementId; 32]>);
+pub struct GlobalElementId(pub(crate) ElementIdStack);
 
 impl Display for GlobalElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

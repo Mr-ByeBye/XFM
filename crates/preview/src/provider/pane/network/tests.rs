@@ -123,9 +123,8 @@ fn preparing_media_never_opens_a_share_without_a_click() {
     let provider = Provider::start(share.clone(), Arc::new).unwrap();
     for ext in ["mp3", "mp4"] {
         let mut entry = image_item();
-        entry.extension = Some(ext.into());
         entry.path.set_extension(ext);
-        entry.name = entry.path.file_name().unwrap().to_owned();
+        entry.label = Default::default();
         let opts = PaneOptions {
             prepare_media: true,
             network: common(),
@@ -154,8 +153,7 @@ fn loading_one_network_media_file_does_not_authorize_the_next_preview() {
     {
         let mut file = image_item();
         file.path = path.into();
-        file.name = file.path.file_name().unwrap().to_owned();
-        file.extension = file.path.extension().map(ToOwned::to_owned);
+        file.label = Default::default();
         let request = |manual| {
             provider.request_pane_with(
                 file.clone(),

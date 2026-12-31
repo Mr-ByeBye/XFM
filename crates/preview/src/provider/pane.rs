@@ -61,7 +61,7 @@ pub(super) fn check(
 pub(super) fn scope(platform: &dyn Platform, entry: &Entry) -> Result<PreviewAccess, &'static str> {
     use std::path::Component;
 
-    let attrs = entry.details.attributes.unwrap_or_default();
+    let attrs = entry.details.attributes().unwrap_or_default();
     if entry.symlink || attrs.link {
         return Err(tr("链接, 未访问目标"));
     }
@@ -137,8 +137,7 @@ mod tests {
         let path = Path::new(r"Z:\test").join(name);
         Entry {
             kind: Kind::File,
-            name: name.into(),
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             path,
             symlink: false,
             hidden: false,
@@ -264,15 +263,15 @@ mod tests {
         assert_eq!(scope(&probe, &item), Err(tr("链接, 未访问目标")));
         item.symlink = false;
         let attrs = xfm_core::Attributes::default();
-        item.details.attributes = Some(xfm_core::Attributes {
+        item.details.set_attributes(Some(xfm_core::Attributes {
             link: true,
             ..attrs
-        });
+        }));
         assert_eq!(scope(&probe, &item), Err(tr("链接, 未访问目标")));
-        item.details.attributes = Some(xfm_core::Attributes {
+        item.details.set_attributes(Some(xfm_core::Attributes {
             offline: true,
             ..attrs
-        });
+        }));
         assert_eq!(scope(&probe, &item), Err(tr("离线项目, 未下载内容")));
     }
 

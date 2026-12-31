@@ -648,6 +648,16 @@ impl Platform for Mac {
                     Domain::UserDomainMask,
                 ),
                 (
+                    PlaceKind::Music,
+                    Directory::MusicDirectory,
+                    Domain::UserDomainMask,
+                ),
+                (
+                    PlaceKind::Videos,
+                    Directory::MoviesDirectory,
+                    Domain::UserDomainMask,
+                ),
+                (
                     PlaceKind::Applications,
                     Directory::ApplicationDirectory,
                     Domain::LocalDomainMask,
@@ -657,11 +667,15 @@ impl Platform for Mac {
                     .URLsForDirectory_inDomains(folder, domain)
                     .firstObject()
                 {
+                    let path = url_path(&url);
+                    if matches!(kind, PlaceKind::Music | PlaceKind::Videos) && !path.is_dir() {
+                        continue;
+                    }
                     places.push(Place {
                         drive_kind: None,
                         volume_name: None,
                         kind,
-                        path: url_path(&url),
+                        path,
                     });
                 }
             }

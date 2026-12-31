@@ -18,8 +18,7 @@ pub(super) struct Rule {
     text: String,
 }
 fn extension(e: &Entry) -> String {
-    e.extension
-        .as_ref()
+    e.extension()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default()
 }
@@ -349,8 +348,7 @@ fn instant_filter_combines_kind_extensions_and_name_without_mutating_snapshot() 
     .map(|name| {
         let path = std::path::PathBuf::from(name);
         Entry {
-            name: name.into(),
-            extension: path.extension().map(|s| s.to_owned()),
+            label: Default::default(),
             path,
             kind: if name == "Docs" {
                 Kind::Directory

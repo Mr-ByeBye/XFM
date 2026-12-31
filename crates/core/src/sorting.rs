@@ -275,15 +275,14 @@ impl Entry {
         }
         match key {
             SortKey::Name => self
-                .name
+                .name()
                 .to_string_lossy()
                 .chars()
                 .next()
                 .map(|c| Initial(c.to_ascii_uppercase()))
                 .unwrap_or(Other),
             SortKey::Kind => self
-                .extension
-                .as_ref()
+                .extension()
                 .map(|s| Type(s.to_string_lossy().to_uppercase()))
                 .unwrap_or(Other),
             SortKey::Size => self
@@ -323,13 +322,10 @@ impl Directory {
         filter: &NameFilter,
         mut visible: impl FnMut(&Entry),
     ) -> Vec<usize> {
-        let mut indices = Vec::with_capacity(if filter.is_empty() {
-            self.entries.len()
-        } else {
-            0
-        });
+        let unfiltered = filter.is_empty();
+        let mut indices = Vec::with_capacity(if unfiltered { self.entries.len() } else { 0 });
         for (i, entry) in self.entries.iter().enumerate() {
-            if (sort.show_hidden || !entry.hidden) && filter.matches(&entry.name) {
+            if (sort.show_hidden || !entry.hidden) && (unfiltered || filter.matches(entry.name())) {
                 visible(entry);
                 indices.push(i);
             }
@@ -344,7 +340,34 @@ impl Directory {
         sort: Sort,
         folder_size: impl Fn(usize) -> Option<u64>,
     ) {
+        // APFS 的枚举次序往往与名称差异较大. 大目录排序时只借用名称,
+        // 避免在每次比较中重复拆解两条路径. 稀疏筛选沿用按需读取
+        #[cfg(target_os = "macos")]
+        let names = (sort.key == SortKey::Name
+            && !sort.extra.folder_names
+            && indices.len() >= 512
+            && indices.len() >= self.entries.len() / 2)
+            .then(|| self.entries.iter().map(Entry::name).collect::<Vec<_>>());
         indices.sort_unstable_by(|&a, &b| {
+            #[cfg(target_os = "macos")]
+            if let Some(names) = &names {
+                let order = sort
+                    .extra
+                    .folders
+                    .compare(&self.entries[a], &self.entries[b]);
+                if !order.is_eq() {
+                    return order;
+                }
+                let order = sort.extra.names(names[a], names[b]);
+                if !order.is_eq() {
+                    return if sort.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    };
+                }
+                // 同名或忽略大小写后相等时, 仍按次级列, 原始名称和路径决胜
+            }
             compare_fields(
                 &self.entries[a],
                 &self.entries[b],
@@ -368,7 +391,7 @@ pub fn compare_fields(
     fields: impl Fn(SortKey) -> Ordering,
 ) -> Ordering {
     let dir_order = sort.extra.folders.compare(a, b);
-    let by_name = || sort.extra.names(&a.name, &b.name);
+    let by_name = || sort.extra.names(a.name(), b.name());
     if sort.extra.folder_names
         && sort.extra.folders != FolderOrder::Mixed
         && a.kind == Kind::Directory
@@ -406,8 +429,8 @@ pub fn compare_fields(
             }
             SortKey::Accessed => optional_time(a.details.accessed, b.details.accessed),
             SortKey::Attributes => optional(
-                a.details.attributes,
-                b.details.attributes,
+                a.details.attributes(),
+                b.details.attributes(),
                 direction,
                 sort.extra.empty_first,
             ),
@@ -426,7 +449,7 @@ pub fn compare_fields(
             ),
             SortKey::Stem => direction(a.path.file_stem().cmp(&b.path.file_stem())),
             SortKey::ExtAll => direction(a.path.extension().cmp(&b.path.extension())),
-            SortKey::Extension => direction(match (&a.extension, &b.extension) {
+            SortKey::Extension => direction(match (a.extension(), b.extension()) {
                 (Some(a), Some(b)) => compare_names_naturally(a, b),
                 (a, b) => a.is_some().cmp(&b.is_some()),
             }),
@@ -434,7 +457,7 @@ pub fn compare_fields(
                 a.kind
                     .cmp(&b.kind)
                     .then_with(|| a.symlink.cmp(&b.symlink))
-                    .then_with(|| match (&a.extension, &b.extension) {
+                    .then_with(|| match (a.extension(), b.extension()) {
                         (Some(a), Some(b)) => compare_names_naturally(a, b),
                         (a, b) => a.is_some().cmp(&b.is_some()),
                     }),
@@ -454,7 +477,7 @@ pub fn compare_fields(
                 .unwrap_or(Ordering::Equal)
         })
         .then_with(by_name)
-        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.name().cmp(b.name()))
         .then_with(|| a.path.cmp(&b.path))
 }
 
@@ -557,6 +580,61 @@ fn compare_bytes(mut a: &[u8], mut b: &[u8], lexical: bool, case_sensitive: bool
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn borrowed_names_keep_multi_column_and_alias_order() {
+    let entries = (0..1100)
+        .map(|i| Entry {
+            path: format!("dir-{i}/item{}.txt", i * 67 % 137).into(),
+            label: if i % 17 == 0 {
+                crate::EntryLabel::custom("ITEM1.txt".into(), Some("txt".into()))
+            } else {
+                Default::default()
+            },
+            details: Default::default(),
+            kind: if i % 11 == 0 {
+                Kind::Directory
+            } else {
+                Kind::File
+            },
+            size: Some(i % 13),
+            modified: None,
+            symlink: false,
+            hidden: false,
+        })
+        .collect();
+    let directory = Directory {
+        entries,
+        skipped: 0,
+    };
+    for folders in [FolderOrder::First, FolderOrder::Last, FolderOrder::Mixed] {
+        for descending in [true, false] {
+            let sort = Sort {
+                descending,
+                extra: SortOptions {
+                    folders,
+                    then: [Some((SortKey::Size, true)), None],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut order: Vec<_> = (0..1100).filter(|i| i % 4 != 0).collect();
+            let mut expected = order.clone();
+            expected.sort_unstable_by(|&a: &usize, &b: &usize| {
+                compare_fields(
+                    &directory.entries[a],
+                    &directory.entries[b],
+                    sort,
+                    || (None, None),
+                    |_| Ordering::Equal,
+                )
+            });
+            directory.sort_indices(&mut order, sort, |_| None);
+            assert_eq!(order, expected);
+        }
+    }
 }
 
 #[test]

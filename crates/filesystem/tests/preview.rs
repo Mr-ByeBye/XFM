@@ -16,8 +16,7 @@ mod summary {
     fn entry(path: &Path, kind: Kind) -> Entry {
         Entry {
             path: path.to_owned(),
-            name: path.file_name().unwrap().to_owned(),
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             kind,
             symlink: false,
             hidden: false,
@@ -44,7 +43,7 @@ mod summary {
         assert!(!more);
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].kind, Kind::Directory);
-        assert_eq!(items[1].name, "item2");
+        assert_eq!(items[1].name(), "item2");
         assert_eq!(items[2].size, Some(3));
         for index in 0..40 {
             fs::write(root.join(format!("more-{index}")), []).unwrap();
@@ -84,7 +83,7 @@ mod summary {
             .unwrap()
         };
         assert!(
-            matches!(read(id),Summary::Folder{items,..} if items.len()==1 && items[0].name=="grandchild")
+            matches!(read(id),Summary::Folder{items,..} if items.len()==1 && items[0].name()=="grandchild")
         );
         assert!(matches!(read(FileId(id.0, !id.1)), Summary::Status(_)));
         fs::rename(root.join("child"), root.join("old")).unwrap();

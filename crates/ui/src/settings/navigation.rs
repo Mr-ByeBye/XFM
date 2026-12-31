@@ -49,16 +49,16 @@ sections! {
     HomeLayout, Dashboard, "首页布局", ["首页", "常用目录组合", "工作区", "最近访问的目录", "最近文件", "常用位置", "显示数量", "显示", "折叠", "上移", "下移", "分区顺序", "恢复默认布局"];
     HomeHistory, Dashboard, "访问记录", ["启用最近访问的目录列表", "启用最近使用的文件列表", "后缀排除模式", "排除后缀", "扩展名"];
     Layout, Panels, "布局与主目录", ["面板布局", "默认启用树形列表", "主目录", "单栏", "左右双栏", "上下双栏", "恢复系统主目录"] windows ["此电脑独占显示"];
-    Tabs, Panels, "标签页", ["标签页布局", "左栏标签位置", "右栏标签位置", "标签页轮廓", "新建标签页按钮位置", "标签页关闭按钮", "双击关闭标签页", "横向", "竖向", "竖向标签页", "全部标签页", "仅选中标签页", "跟随最后一个标签页", "始终固定在最右侧", "始终显示", "悬停时显示", "始终隐藏"];
-    Address, Panels, "地址栏", ["地址栏回车在新标签页打开", "地址栏路径补全", "在地址栏显示导航按钮"];
+    Tabs, Panels, "标签页", ["标签页布局", "新标签页默认目录", "新标签页插入位置", "活动标签之后", "本栏末尾", "双击标签栏空白处", "横排连线", "单组展开", "竖向树形", "双层分组", "左栏标签位置", "右栏标签位置", "标签页轮廓", "新建标签页按钮位置", "标签页关闭按钮", "双击关闭标签页", "横向", "竖向", "竖向标签页", "全部标签页", "仅选中标签页", "跟随最后一个标签页", "始终固定在最右侧", "始终显示", "悬停时显示", "始终隐藏"];
+    Address, Panels, "地址栏", ["保留子目录虚影", "地址栏回车在新标签页打开", "地址栏路径补全", "在地址栏显示导航按钮"] windows ["驱动器显示格式", "盘符", "卷名"];
     List, Panels, "文件列表", ["显示隐藏项数量", "显示文件夹大小", "整行选择", "双击空白处返回上一级目录", "显示行分割线", "交替行颜色", "显示文件列表滚动条", "框选"];
     Photos, Panels, "照片流", ["照片流显示文件夹","照片流显示其他文件","拍摄时间","时间轴","瀑布流"];
-    View, Panels, "视图与缩放", ["Ctrl+滚轮缩放图标", "显示方式快捷键", "照片流", "Ctrl+Shift", "Ctrl+Alt", "自定义"];
+    View, Headers, "视图与缩放", ["Ctrl+滚轮缩放图标", "显示方式快捷键", "照片流", "自定义"] windows ["Ctrl+Shift", "Ctrl+Alt"] macos ["Ctrl+Option", "Ctrl+Command"];
     Sidebar, Visibility, "侧边栏与驿站", ["显示侧边栏", "侧边栏位置", "启用文件驿站", "保存驿站文本时询问格式", "文件驿站位置", "紧凑显示文件驿站", "工具面板"];
     SidebarLayout, Visibility, "侧边栏布局", ["单列","双列","自适应","标签云","最小列宽 (px)","显示标签数量","彩色标签背景","悬停显示完整名称和路径","紧凑磁盘布局"];
     FileTags, Visibility, "文件标签", ["启用文件标签", "文件标签显示方式", "名称列末尾色点", "标签图标", "名称后标签", "独立列", "隐藏"];
     Capacity, Visibility, "磁盘容量", ["显示磁盘容量", "容量显示方式", "容量数字位置", "盘符和容量同一行", "总容量", "实际容量", "百分比", "条外", "条内"];
-    Places, Visibility, "分组与可见项目", ["文件标签", "云盘", "网络存储", "独立分组", "小图标", "首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片"]
+    Places, Visibility, "分组与可见项目", ["文件标签", "云盘", "网络存储", "独立分组", "小图标", "首页", "收藏夹", "收藏项", "常用目录", "磁盘与位置", "常用位置", "隐藏", "主目录", "桌面", "下载", "图片", "音乐", "视频"]
         windows ["此电脑", "回收站", "便携设备", "文档"]
         macos ["废纸篓", "应用程序", "文稿"];
     Results, Search, "搜索结果位置", ["独立显示搜索结果", "独立结果", "停靠左侧", "停靠右侧", "停靠底部"];
@@ -93,7 +93,7 @@ sections! {
         windows ["允许多个 XFM 实例", "显示托盘图标", "关闭时最小化到托盘"]
         macos ["显示菜单栏图标", "关闭时隐藏到菜单栏"];
     External, Integration, "外部打开与呼出" / "外部文件夹打开方式", ["优先在当前活动面板打开"]
-        windows ["双击此电脑时", "呼出 XFM", "外部文件夹打开方式", "始终在新窗口打开", "在新标签页中打开外部文件夹", "已打开的目录直接切换到对应标签页", "显示 XFM 主界面", "新建此电脑标签页"]
+        windows ["按 Win+E 时", "双击此电脑时", "呼出 XFM", "外部文件夹打开方式", "始终在新窗口打开", "在新标签页中打开外部文件夹", "已打开的目录直接切换到对应标签页", "显示 XFM 主界面", "新建此电脑标签页"]
         macos ["外部目录在新标签页打开", "优先复用已打开的标签页"];
     Keys, Keys, "快捷键", ["重置快捷键", "空格", "已修改", "仅看已修改", "转让按键"];
     Backup, Backup, "备份内容", ["备份与还原","配置备份","备份目录","网络存储","文件标签","仅设置","分享设置","立即备份","选择备份目录"];
@@ -118,11 +118,7 @@ impl Group {
     }
 
     fn available(self) -> bool {
-        cfg!(windows)
-            || !matches!(
-                self,
-                Self::Storage | Self::MenuHealth | Self::View | Self::DevicePreview
-            )
+        cfg!(windows) || !matches!(self, Self::Storage | Self::MenuHealth | Self::DevicePreview)
     }
 
     fn hit(self, query: &str) -> Option<SearchHit> {
@@ -437,6 +433,13 @@ impl Settings {
     ) {
         self.navigate(g.category(), w, cx);
         self.nav.only = Some(g);
+        if g == Group::View {
+            if let Some(form) = &self.header_form {
+                form.update(cx, |form, cx| form.show_view(cx));
+            } else if let Some(owner) = self.owner.upgrade() {
+                self.header_target = Some((owner.read(cx).active, 3));
+            }
+        }
         if g == Group::MenuItems {
             let title = key.as_deref().unwrap_or(tr("菜单布局"));
             let tab = if [
@@ -683,6 +686,7 @@ mod tests {
         assert!(Group::Footer.hit("功能指引").is_some());
         assert!(Group::FileTags.hit("启用文件标签").is_some());
         assert!(Group::Places.hit("文件标签").is_some());
+        assert!(Group::View.category() == Category::Headers);
         assert!(Group::FolderView.category() == Category::Headers);
         assert!(Group::FolderView.hit("列头与视图").is_some());
         assert!(Group::FolderView.hit("列头设置").is_some());

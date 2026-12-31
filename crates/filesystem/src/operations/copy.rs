@@ -467,7 +467,7 @@ pub(super) fn run(
                 )?;
                 worker.publish(node, &parent, &target, None)?;
             } else {
-                worker.copy(node, &parent)?;
+                worker.copy(node, &parent, None)?;
             }
             if worker.report.skipped != before {
                 control.skipped_root(*index);
@@ -503,14 +503,19 @@ struct Copier<'a, F> {
     control: &'a TaskControl,
     verify_copy: bool,
     conflict: F,
-    answers: BTreeMap<ConflictKind, Decision>,
+    answers: BTreeMap<ConflictKind, Answer>,
     report: Report,
     buffer: Vec<u8>,
     available: Option<u64>,
 }
 
 impl<F: FnMut(&Conflict) -> Answer> Copier<'_, F> {
-    fn copy(&mut self, node: &Node, parent: &CheckedDirectory) -> Result<()> {
+    fn copy(
+        &mut self,
+        node: &Node,
+        parent: &CheckedDirectory,
+        merge_files: Option<Decision>,
+    ) -> Result<()> {
         self.control.check(&node.source)?;
         parent.check(self.ops)?;
         validate_component(node.name()).at(xfm_core::tr("目标名称无效"), &node.source)?;
@@ -526,15 +531,26 @@ impl<F: FnMut(&Conflict) -> Answer> Copier<'_, F> {
             ));
         }
         let kind = ConflictKind::between(node.stamp.kind, existing.kind);
-        let decision = if let Some(&decision) = self.answers.get(&kind) {
-            decision
+        // 子树规则优先于任务默认值, 不把目录内的覆盖授权扩展到同级文件或链接
+        let answer = if let (ConflictKind::Files, Some(action)) = (kind, merge_files) {
+            Answer::once(action)
+        } else if let Some(&answer) = self.answers.get(&kind) {
+            answer
         } else {
             let answer = (self.conflict)(&Conflict {
                 kind,
                 source: ConflictItem::new(node.source.clone(), node.stamp),
                 target: ConflictItem::new(original.clone(), existing),
             });
-            if !kind.allows(answer.decision) {
+            if !kind.allows(answer.decision)
+                || answer.merge_files.is_some_and(|action| {
+                    answer.decision != Decision::Merge
+                        || !matches!(
+                            action,
+                            Decision::Skip | Decision::KeepBoth | Decision::Replace
+                        )
+                })
+            {
                 return Err(OperationError::at(
                     xfm_core::tr("该类型无法使用此冲突操作"),
                     &original,
@@ -542,13 +558,14 @@ impl<F: FnMut(&Conflict) -> Answer> Copier<'_, F> {
                 ));
             }
             if answer.repeat {
-                self.answers.insert(kind, answer.decision);
+                self.answers.insert(kind, answer);
             }
-            answer.decision
+            answer
         };
         self.control.check(&original)?;
-        match decision {
+        match answer.decision {
             Decision::Skip => {
+                self.control.record_skip(&node.source, &original);
                 self.report.skipped += 1;
                 if self.verify_copy {
                     self.control.update(|p| {
@@ -591,8 +608,9 @@ impl<F: FnMut(&Conflict) -> Answer> Copier<'_, F> {
                 if into.id.0 != parent.id.0 {
                     self.available = self.ops.available_bytes(&into.path);
                 }
+                // 每次目录合并都以该目录的答复为准. 仅选择重复时才通过 answers 沿用外层授权
                 for child in &node.children {
-                    self.copy(child, &into)?;
+                    self.copy(child, &into, answer.merge_files)?;
                 }
                 if into.id.0 != parent.id.0 {
                     self.available = outer;

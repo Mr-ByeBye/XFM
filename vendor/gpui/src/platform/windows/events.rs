@@ -264,13 +264,23 @@ impl WindowsWindowInner {
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
-        let mut callback = self.state.borrow_mut().callbacks.should_close.take()?;
-        let should_close = callback();
-        self.state.borrow_mut().callbacks.should_close = Some(callback);
-        if should_close { None } else { Some(0) }
+        let guard = self.state.borrow_mut().callbacks.should_close.take();
+        if let Some(mut guard) = guard {
+            let allowed = guard();
+            self.state.borrow_mut().callbacks.should_close = Some(guard);
+            if !allowed {
+                return Some(0);
+            }
+        }
+        // 与窗口内部关闭共用 GPUI 的移除流程, 避免系统提前销毁拖放目标
+        let close = self.state.borrow_mut().callbacks.close.take()?;
+        close();
+        Some(0)
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        // 所有者销毁等路径可以跳过 WM_CLOSE
+        self.begin_destroy();
         let callback = {
             let mut lock = self.state.borrow_mut();
             lock.callbacks.close.take()

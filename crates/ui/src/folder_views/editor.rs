@@ -50,9 +50,24 @@ mod scope;
 mod target;
 
 impl Form {
+    pub(crate) fn show_view(&mut self, cx: &mut Context<Self>) {
+        self.page = 3;
+        self.scroll[2].set_offset(Default::default());
+        cx.notify();
+    }
+
+    fn global_view(&self, p: theme::Palette, cx: &mut Context<Self>) -> Div {
+        let Some(settings) = self.settings.upgrade() else {
+            return div();
+        };
+        let controls = settings.update(cx, |s, cx| s.view_key_controls(p, cx));
+        section(p, "视图与缩放 (全局, 立即生效)").child(controls)
+    }
+
     pub(crate) fn create(
         main: &Entity<Workspace>,
         owner_window: AnyWindowHandle,
+        settings: WeakEntity<crate::settings::Settings>,
         id: PaneId,
         page: usize,
         w: &mut Window,
@@ -130,6 +145,7 @@ impl Form {
                 git: git::Setup::new(git.0, git.1, platform, cx),
                 owner,
                 owner_window,
+                settings,
                 baseline: rule.clone(),
                 original: prefs.clone(),
                 pending: None,
@@ -152,6 +168,7 @@ impl Form {
     }
 }
 pub(crate) struct Form {
+    settings: WeakEntity<crate::settings::Settings>,
     git: git::Setup,
     owner_window: AnyWindowHandle,
     owner: WeakEntity<Workspace>,
@@ -275,17 +292,25 @@ impl Render for Form {
         let Some(main) = self.owner.upgrade() else {
             return div();
         };
+        let p = main.read(cx).palette;
+        let global = (self.page == 3 || self.rule.view.path.as_os_str().is_empty())
+            .then(|| self.global_view(p, cx));
         let ws = main.read(cx);
-        let p = ws.palette;
         let target = self.target_bar(ws, p, cx);
         if self.rule.view.path.as_os_str().is_empty() {
-            let empty = div().size_full().child(target);
+            let empty = div()
+                .id("empty-header-settings")
+                .size_full()
+                .overflow_y_scroll()
+                .child(target);
             let empty = empty.child(self.git_row(p, cx));
-            return empty.child(
-                div()
-                    .p_3()
-                    .text_color(p.muted)
-                    .child(tr("请先打开普通文件夹, 再设置文件夹视图")),
+            return div().size_full().child(
+                empty.children(global).child(
+                    div()
+                        .p_3()
+                        .text_color(p.muted)
+                        .child(tr("请先打开普通文件夹, 再设置文件夹视图")),
+                ),
             );
         }
         let mut tabs = row()
@@ -348,7 +373,7 @@ impl Render for Form {
             6 => self.menu_page(p, cx),
             1 => self.sort_page(p, cx),
             2 => self.group_page(ws, p, cx),
-            3 => self.mode_page(p, cx),
+            3 => self.mode_page(p, cx).children(global),
             4 => self.filters(p, cx),
             _ => self.rules(p, cx),
         };

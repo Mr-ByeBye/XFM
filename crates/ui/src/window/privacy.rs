@@ -186,6 +186,14 @@ impl Workspace {
         if !self.mask_zip(true, cx) {
             self.close_preview(cx);
         }
+        if mode == Mode::Unlock {
+            for pane in &mut self.panes {
+                pane.closed_batch = None;
+                for tab in &mut pane.tabs {
+                    tab.navigation.clear_ghost();
+                }
+            }
+        }
         #[cfg(windows)]
         self.sync_drop_state(w, false);
         #[cfg(target_os = "macos")]

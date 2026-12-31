@@ -265,7 +265,7 @@ impl Preview {
         };
         let name = format!(
             "{}-{edge}.png",
-            std::path::Path::new(&self.displayed_entry().name)
+            std::path::Path::new(self.displayed_entry().name())
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()

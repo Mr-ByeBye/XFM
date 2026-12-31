@@ -239,7 +239,7 @@ impl Workspace {
             }
             _ => state
                 .current(cx)
-                .map(|entry| entry.name.to_string_lossy().into_owned())
+                .map(|entry| entry.name().to_string_lossy().into_owned())
                 .unwrap_or_else(|| tr("预览窗格").to_owned()),
         };
         div()

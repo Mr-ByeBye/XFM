@@ -166,8 +166,7 @@ pub(super) fn read(
     }
     if keys.iter().any(|k| matches!(k, Unpacked | Ratio))
         && file
-            .extension
-            .as_ref()
+            .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
         && let Some((n, b)) = xfm_filesystem::columns::zip_sizes(&file.path)
     {
@@ -244,8 +243,7 @@ fn local_directory_requests_only_applicable_properties() {
     let mut d = Entry {
         kind: xfm_core::Kind::Directory,
         path: std::env::temp_dir(),
-        extension: None,
-        name: "sample".into(),
+        label: xfm_core::EntryLabel::custom("sample".into(), None),
         details: Default::default(),
         size: None,
         modified: None,

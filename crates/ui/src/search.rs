@@ -1162,9 +1162,8 @@ mod tests {
     #[test]
     fn sorting_filtered_matches_keeps_the_filter_and_original_snapshot() {
         let entries = ["match1", "other", "match2"].map(|name| Entry {
-            name: name.into(),
             path: name.into(),
-            extension: None,
+            label: Default::default(),
             kind: Kind::File,
             hidden: false,
             symlink: false,

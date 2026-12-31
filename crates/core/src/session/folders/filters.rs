@@ -108,14 +108,14 @@ impl FolderOptions {
 impl FolderFilter {
     pub fn accepts(&self, e: &Entry) -> bool {
         let show = if e.kind == Kind::Directory { 2 } else { 0 };
-        let name = e.name.to_string_lossy();
+        let name = e.name().to_string_lossy();
         let matches = |i: usize, empty: bool| {
             let mask = self.attributes[i];
             if mask == 0 && self.patterns[i].is_none() {
                 return empty;
             }
             if mask != 0 {
-                let a = e.details.attributes.unwrap_or_default();
+                let a = e.details.attributes().unwrap_or_default();
                 let flags = [
                     a.readonly,
                     a.hidden || e.hidden,

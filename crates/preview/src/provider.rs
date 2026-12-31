@@ -126,6 +126,8 @@ pub enum Output<I> {
 
 #[derive(Default)]
 pub struct PaneOptions {
+    pub restore_album: bool,
+    pub viewport: Option<(u32, u32)>,
     #[cfg(target_os = "macos")]
     pub native_view: bool,
     /// 仅交互预览允许准备暂停的播放器, 后台摘要与预取不打开媒体
@@ -149,8 +151,9 @@ enum Target {
     Photo(Arc<crate::album::Album>, usize, Option<PaneOptions>),
 }
 impl Target {
-    fn embedded(&self) -> bool {
-        matches!(self, Self::Pane(_) | Self::Photo(_, _, Some(_)))
+    fn still_only(&self) -> bool {
+        // 后台摘要和驿站缩略图只取首帧, 用户正在查看的窗格按原帧延时播放
+        matches!(self, Self::Pane(opts) if !opts.prepare_media)
     }
 }
 struct Request<I> {
@@ -222,6 +225,13 @@ impl<I> Drop for Provider<I> {
 }
 
 impl<I: Clone + Send + 'static> Provider<I> {
+    pub fn trim_idle(&self, all: bool) {
+        self.ahead.cancel();
+        if let Ok(mut cache) = self.workers.cache.try_lock() {
+            cache.shrink(all);
+        }
+    }
+
     pub fn start(platform: Arc<dyn Platform>, render: fn(RgbaImage) -> I) -> std::io::Result<Self> {
         let (tx, rx) = async_channel::bounded(1);
         let workers = Arc::new(Workers {
@@ -404,7 +414,7 @@ fn is_split_archive(path: &std::path::Path, ext: &str) -> bool {
                 .and_then(|stem| std::path::Path::new(stem).extension())
                 .is_some_and(|v| v.eq_ignore_ascii_case(std::ffi::OsStr::new("7z"))))
 }
-fn supported(ext: &str) -> bool {
+pub(crate) fn supported(ext: &str) -> bool {
     crate::embedded::supports(ext)
         || [
             "png", "bmp", "gif", "webp", "ico", "jpg", "jpeg", "jpe", "tif", "tiff", "svg", "avif",
@@ -417,11 +427,35 @@ fn supported(ext: &str) -> bool {
 pub fn is_image(entry: &Entry) -> bool {
     entry.kind == Kind::File
         && entry
-            .extension
-            .as_deref()
+            .extension()
             .and_then(|e| e.to_str())
             .is_some_and(supported)
 }
+// 不低于视口所需的物理像素, 给解码器的整数取整保留一档余量
+fn pane_edge((w, h): (u32, u32), (width, height): (u32, u32), limit: u32) -> u32 {
+    if w.max(h) <= limit || w.min(h) == 0 || width.min(height) == 0 {
+        return limit;
+    }
+    let ratio = (width as f64 / w as f64).min(height as f64 / h as f64);
+    let pixels = (w.max(h) as f64 * ratio).ceil() as u32;
+    pixels
+        .min(limit)
+        .max(512)
+        .saturating_add(2)
+        .next_multiple_of(128)
+        .min(limit)
+}
+
+#[test]
+fn fitted_pane_keeps_physical_resolution_and_small_originals() {
+    assert_eq!(pane_edge((155, 58), (440, 700), 1024), 1024);
+    assert_eq!(pane_edge((4000, 3000), (440, 770), 1024), 640);
+    assert!(pane_edge((3000, 4000), (880, 1540), 1600) >= 1174);
+    // 4:3 图片在 16:9 区域内等比适配, 实际只需 1440 x 1080
+    assert_eq!(pane_edge((4000, 3000), (1920, 1080), 1920), 1536);
+    assert_eq!(pane_edge((4000, 2250), (1920, 1080), 1920), 1920);
+}
+
 fn pixels_ok(w: u32, h: u32, max: u64) -> bool {
     w > 0 && h > 0 && w.max(h) <= 32768 && u64::from(w) * u64::from(h) <= max
 }
@@ -571,8 +605,7 @@ impl<I: Clone + Send + 'static> Request<I> {
     fn run(&self, platform: &dyn Platform, cache: &Mutex<Cache<I>>) {
         let entry = &self.file;
         let ext = entry
-            .extension
-            .as_ref()
+            .extension()
             .and_then(|v| v.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
@@ -976,7 +1009,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                 && expected.is_none()
                 && !entry
                     .details
-                    .attributes
+                    .attributes()
                     .is_some_and(|a| a.offline || a.link)
                 && self.text_session(platform, None).is_ok()
             {
@@ -1026,6 +1059,22 @@ impl<I: Clone + Send + 'static> Request<I> {
                     let cacheable =
                         local || (station.is_none() && access == PreviewAccess::Network);
                     let edge = if local
+                        && let Target::Pane(opts) = &self.target
+                        && let Some(area) = opts.viewport
+                        && large::supported(&ext)
+                        && let Some((size, orientation)) = large::fit_header(&data, &ext)
+                    {
+                        let edge =
+                            pane_edge(crate::album::displayed(size, orientation), area, self.edge);
+                        if edge < self.edge {
+                            let _ = self.out.send_blocking(Output::ImageDraft {
+                                image: None,
+                                source: size,
+                                edge,
+                            });
+                        }
+                        edge
+                    } else if local
                         && matches!(self.target, Target::FitImage(_))
                         && let Some((size, orientation)) = large::fit_header(&data, &ext)
                     {
@@ -1340,7 +1389,7 @@ impl<I: Clone + Send + 'static> Request<I> {
                     return Ok(());
                 }
                 let frame = frame.map_err(decode_error)?;
-                if self.target.embedded() {
+                if self.target.still_only() {
                     let _ = self.frame(bgra(frame.into_buffer()), (w, h), Duration::ZERO);
                     return Ok(());
                 }
@@ -1503,8 +1552,7 @@ mod tests {
             let entry = Entry {
                 kind,
                 path: std::env::temp_dir().join("clip.EXE"),
-                name: "clip.EXE".into(),
-                extension: Some("EXE".into()),
+                label: Default::default(),
                 symlink: false,
                 hidden: false,
                 size: None,
@@ -1526,8 +1574,8 @@ mod tests {
     pub(super) fn entry(ext: &str) -> Entry {
         Entry {
             path: format!("clip.{ext}").into(),
-            name: format!("clip.{ext}").into(),
-            extension: Some(ext.into()),
+            // 共享测试会用临时路径承载多种格式, 保留请求定义的名称和扩展名
+            label: xfm_core::EntryLabel::custom(format!("clip.{ext}").into(), Some(ext.into())),
             kind: Kind::File,
             symlink: false,
             hidden: false,
@@ -1624,6 +1672,13 @@ mod tests {
 
     #[test]
     fn gif_streams_frames_in_order_and_stops_on_close() {
+        check_animation(Target::Window(None));
+        check_animation(Target::Pane(PaneOptions {
+            prepare_media: true,
+            ..Default::default()
+        }));
+    }
+    fn check_animation(interactive: Target) {
         use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
         let mut data = Vec::new();
         {
@@ -1664,8 +1719,7 @@ mod tests {
             show_hidden: false,
             file: Entry {
                 path: "test.gif".into(),
-                name: "test.gif".into(),
-                extension: Some("gif".into()),
+                label: Default::default(),
                 kind: Kind::File,
                 symlink: false,
                 hidden: false,
@@ -1678,7 +1732,7 @@ mod tests {
         };
         let worker = std::thread::spawn(move || {
             request.animate(|| GifDecoder::new(Cursor::new(&data)).ok())?;
-            request.target = Target::Window(None);
+            request.target = interactive;
             request.animate(|| GifDecoder::new(Cursor::new(&data)).ok())
         });
         assert!(matches!(

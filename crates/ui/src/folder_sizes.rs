@@ -557,7 +557,6 @@ mod tests {
         let parent = std::env::temp_dir();
         let entries = ["a", "b", "c", "d", "e"].map(|name| Entry {
             path: parent.join(name),
-            name: name.into(),
             kind: if name == "e" {
                 Kind::File
             } else {
@@ -565,7 +564,7 @@ mod tests {
             },
             symlink: false,
             hidden: false,
-            extension: None,
+            label: Default::default(),
             modified: None,
             details: Default::default(),
             size: (name == "e").then_some(12),

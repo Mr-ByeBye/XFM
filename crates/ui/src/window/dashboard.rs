@@ -97,8 +97,10 @@ fn recent_entry(file: &xfm_core::FileUse) -> xfm_core::Entry {
     xfm_core::Entry {
         details: Default::default(),
         path: file.path.clone(),
-        name: file.path.file_name().unwrap_or_default().into(),
-        extension: file.path.extension().map(Into::into),
+        label: file.path.file_name().map_or_else(
+            || xfm_core::EntryLabel::custom(Default::default(), None),
+            |_| Default::default(),
+        ),
         kind: xfm_core::Kind::File,
         symlink: false,
         hidden: false,

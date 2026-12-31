@@ -455,7 +455,7 @@ impl Settings {
         let outlines = [TabOutlines::All, TabOutlines::Selected, TabOutlines::Off];
         div()
         .child(self.section(Group::Layout,p,cx,||div()
-            .child(setting_row(
+            .child(radio_row(
                     xfm_core::tr("面板布局"),
                     xfm_core::tr("切回双栏会恢复另一侧标签"),
                     p,
@@ -512,18 +512,14 @@ impl Settings {
                 })
         ))
         .child(self.section(Group::Tabs,p,cx,||{
-            div().child(setting_group(xfm_core::tr("标签页布局"))
-                 .child(RadioGroup::horizontal("tab-layout").w_full().flex_none()
-                    .children([xfm_core::tr("横向"),xfm_core::tr("竖向")])
-                    .selected_index(Some(usize::from(opts.vertical_tabs)))
-                    .on_click(cx.listener(|this,i,w,cx|this.apply(Change::VerticalTabs(*i==1),w,cx)))))
+            self.tab_opening(opts,p,cx)
                  .when(opts.vertical_tabs,|d|{
                     use xfm_core::TabSide::*;
                     let sides=[Auto,Left,Right];
                     let mut d=d;
                     for (i,title) in [xfm_core::tr("左栏标签位置"),xfm_core::tr("右栏标签位置")].into_iter().enumerate(){
-                        d=d.child(divider(p)).child(setting_group(title).child(
-                          RadioGroup::horizontal(("tab-side",i)).w_full().flex_none()
+                        d=d.child(divider(p)).child(radio_row(title, "", p,
+                          RadioGroup::horizontal(("tab-side",i))
                             .children([xfm_core::tr("自动"),xfm_core::tr("左侧"),xfm_core::tr("右侧")])
                             .selected_index(sides.iter().position(|s|*s==opts.tab_sides[i]))
                             .on_click(cx.listener(move |this,index,w,cx|{
@@ -533,26 +529,23 @@ impl Settings {
                     d.child(div().px(theme::INSET).text_color(p.muted).child(xfm_core::tr("自动时左右双栏靠外, 其他布局靠左, 拖动标签栏边缘可调整宽度")))
                  })
                  .child(divider(p))
-                 .child(setting_group(xfm_core::tr("标签页轮廓"))
-                        .child(RadioGroup::horizontal("tab-outlines")
-                            .w_full().flex_none()
+                 .child(radio_row(tr("标签页轮廓"), "", p,
+                        RadioGroup::horizontal("tab-outlines")
                             .children([xfm_core::tr("全部标签页"),xfm_core::tr("仅选中标签页"),xfm_core::tr("关闭")])
                             .selected_index(outlines.iter().position(|mode|*mode==opts.tab_outlines))
                             .on_click(cx.listener(move |this,index,w,cx|{
                                 if let Some(&mode)=outlines.get(*index){this.apply(Change::TabOutlines(mode),w,cx);}
                             }))))
-                    .when(!opts.vertical_tabs,|row|row.child(divider(p)).child(setting_group(xfm_core::tr("新建标签页按钮位置"))
-                        .child(RadioGroup::horizontal("tab-plus-position")
-                            .w_full().flex_none()
+                    .when(!opts.vertical_tabs,|row|row.child(divider(p)).child(radio_row(tr("新建标签页按钮位置"), "", p,
+                        RadioGroup::horizontal("tab-plus-position")
                             .children([xfm_core::tr("跟随最后一个标签页"),xfm_core::tr("始终固定在最右侧")])
                             .selected_index(Some(usize::from(!opts.tab_plus_at_end)))
                             .on_click(cx.listener(|this,index,w,cx|{
                                 this.apply(Change::TabPlusAtEnd(*index==0),w,cx);
                             })))))
                     .child(divider(p))
-                    .child(setting_group(xfm_core::tr("标签页关闭按钮"))
-                        .child(RadioGroup::horizontal("tab-close")
-                            .w_full().flex_none()
+                    .child(radio_row(tr("标签页关闭按钮"), "", p,
+                        RadioGroup::horizontal("tab-close")
                             .children([xfm_core::tr("始终显示"), xfm_core::tr("悬停时显示"), xfm_core::tr("始终隐藏")])
                             .selected_index(modes.iter().position(|mode|*mode==opts.tab_close))
                             .on_click(cx.listener(move |this,index,w,cx|{
@@ -561,7 +554,7 @@ impl Settings {
                     .child(divider(p))
             .child(self.view_switch(xfm_core::tr("双击关闭标签页"),xfm_core::tr("锁定的标签页和面板内的最后一页不会关闭"),visibility::OptionKey::DoubleClickClose,opts.double_click_close,p,cx))
         }))
-        .child(self.section(Group::Address,p,cx,||div().child(self.view_switch(xfm_core::tr("地址栏回车在新标签页打开"),xfm_core::tr("仅影响手动输入的新路径, 原地址回车仍刷新当前页"),visibility::OptionKey::AddressNewTab,opts.address_new_tab,p,cx))
+        .child(self.section(Group::Address,p,cx,||self.breadcrumb_settings(opts,p,cx).child(self.view_switch(xfm_core::tr("地址栏回车在新标签页打开"),xfm_core::tr("仅影响手动输入的新路径, 原地址回车仍刷新当前页"),visibility::OptionKey::AddressNewTab,opts.address_new_tab,p,cx))
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("地址栏路径补全"),xfm_core::tr("输入路径分隔符后列出子目录, 按 Tab 补全, 按 Enter 打开"),visibility::OptionKey::AddressCompletion,opts.address_completion,p,cx))
                     .child(divider(p))
@@ -571,7 +564,7 @@ impl Settings {
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("显示文件夹大小"),xfm_core::tr("后台统计本地文件夹, 大目录可能增加磁盘读取和 CPU 占用, 按大小排序会统计整个列表"),visibility::OptionKey::FolderSizes,opts.folder_sizes,p,cx))
                     .child(divider(p))
-                    .child(self.view_switch(xfm_core::tr("整行选择"),xfm_core::tr("关闭后, 列表和详情视图仅点击图标或名称选中, 可从右侧空白或其他列拖动框选"),visibility::OptionKey::FullRowSelection,opts.full_row_selection,p,cx))
+                    .child(self.view_switch(xfm_core::tr("整行选择"),xfm_core::tr("开启后可单击整行选中, 从名称右侧空白或其他列拖动可框选"),visibility::OptionKey::FullRowSelection,opts.full_row_selection,p,cx))
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("双击空白处返回上一级目录"),xfm_core::tr("在文件列表空白处双击鼠标左键, 和点击上级按钮效果相同"),visibility::OptionKey::DoubleClickUp,opts.double_click_up,p,cx))
                     .child(divider(p))
@@ -589,7 +582,6 @@ impl Settings {
                     .child(divider(p))
                     .child(self.view_switch(xfm_core::tr("照片流显示其他文件"),xfm_core::tr("同时显示非图片文件"),visibility::OptionKey::PhotoOthers,opts.photo_others,p,cx))
         ))
-        .when(cfg!(windows),|d|d.child(self.section(Group::View,p,cx,||self.view_key_controls(p,cx))))
     }
     fn operations(&self, p: Palette, cx: &Context<Self>, main: &Workspace) -> Div {
         let rename_policy = main.rename_policy;
@@ -612,9 +604,11 @@ impl Settings {
                     ),
                 ))
                 .child(divider(p))
-            .child(setting_group(xfm_core::tr("重命名遇到非法字符时")).child(
-                    RadioGroup::vertical("rename-policy")
-                        .flex_none()
+                .child(radio_row(
+                    tr("重命名遇到非法字符时"),
+                    "",
+                    p,
+                    RadioGroup::horizontal("rename-policy")
                         .child(
                             Radio::new("reject").small().label(xfm_core::tr("拒绝并提示")).child(
                                 div()
@@ -652,13 +646,15 @@ impl Settings {
             let desktop = &owner.read(cx).desktop;
             let preview = desktop.preview;
             div()
-                .child(setting_group(xfm_core::tr("粘贴图片或文字为文件"))
-                    .child(RadioGroup::horizontal("paste-content").w_full()
+                .child(radio_row(
+                    tr("粘贴图片或文字为文件"),
+                    tr("优先粘贴文件, 纯图片保存为 PNG, 文字保存为 UTF-8 TXT"),
+                    p,
+                    RadioGroup::horizontal("paste-content")
                         .children(["关闭", "自动", "询问"].map(|key| Radio::new(key).small().label(xfm_core::tr(key))))
                         .selected_index(Some(desktop.paste_content as usize))
-                        .on_click(cx.listener(|this, index, w, cx| this.apply(Change::PasteContent(*index as u8), w, cx))))
-                    .child(div().text_size(theme::SMALL_TEXT).text_color(p.muted)
-                        .child(xfm_core::tr("优先粘贴文件, 纯图片保存为 PNG, 文字保存为 UTF-8 TXT"))))
+                        .on_click(cx.listener(|this, index, w, cx| this.apply(Change::PasteContent(*index as u8), w, cx))),
+                ))
                 .child(divider(p))
                 .child(setting_row(
                     tr("复制后校验"),
@@ -694,8 +690,11 @@ impl Settings {
         .child(self.section(Group::ZipSave, p, cx, || {
             use xfm_core::ZipSaveMode::{Full, Quick};
             let modes = [Quick, Full];
-            div().p(theme::INSET).flex().flex_col().gap(theme::INSET)
-                .child(RadioGroup::horizontal("zip-save-mode").w_full().flex_none()
+            radio_row(
+                "",
+                tr("快速保存检查 ZIP 结构, 并解压核对新增和替换的文件\n完整校验还会回读并比对原样复制的数据, 大压缩包耗时更长"),
+                p,
+                RadioGroup::horizontal("zip-save-mode")
                     .child(Radio::new("zip-quick").small().label(tr("快速保存")))
                     .child(Radio::new("zip-full").small().label(tr("完整校验")))
                     .selected_index(modes.iter().position(|mode| *mode == main.desktop.zip_save_mode))
@@ -703,38 +702,29 @@ impl Settings {
                         if let Some(&mode) = modes.get(*index) {
                             this.apply(Change::ZipSaveMode(mode), w, cx);
                         }
-                    })))
-                .child(div().whitespace_normal().text_size(theme::SMALL_TEXT).text_color(p.muted)
-                    .child(tr("快速保存检查 ZIP 结构, 并解压核对新增和替换的文件\n完整校验还会回读并比对原样复制的数据, 大压缩包耗时更长")))
+                    })),
+            )
         }))
         .child(self.section(Group::Safety,p,cx,||div()
             .map(|rows| {
                     if let Some(owner) = self.owner.upgrade() {
                         let current = owner.read(cx).desktop.delete_mode;
                         let modes = xfm_core::DeleteMode::ALL;
-                        let group = setting_group(xfm_core::tr("默认删除方式"))
-                            .child(
-                                RadioGroup::horizontal("delete-mode")
-                                    .w_full()
-                                    .flex_none()
-                                    .children(modes.map(|mode| {
-                                        Radio::new(mode.label()).small().label(mode.label())
-                                    }))
-                                    .selected_index(modes.iter().position(|mode| *mode == current))
-                                    .on_click(cx.listener(move |this, index, window, cx| {
-                                        if let Some(&mode) = modes.get(*index) {
-                                            this.apply(Change::DeleteMode(mode), window, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_size(theme::SMALL_TEXT)
-                                    .text_color(p.muted)
-                                    .child(xfm_core::tr("远程删除始终确认, 无法回收时不会自动永久删除")),
-                            );
+                        let group = radio_row(
+                            tr("默认删除方式"),
+                            tr("远程删除始终确认, 无法回收时不会自动永久删除"),
+                            p,
+                            RadioGroup::horizontal("delete-mode")
+                                .children(modes.map(|mode| {
+                                    Radio::new(mode.label()).small().label(mode.label())
+                                }))
+                                .selected_index(modes.iter().position(|mode| *mode == current))
+                                .on_click(cx.listener(move |this, index, window, cx| {
+                                    if let Some(&mode) = modes.get(*index) {
+                                        this.apply(Change::DeleteMode(mode), window, cx);
+                                    }
+                                })),
+                        );
                         let rows = rows.child(group).child(divider(p));
                         let rows = rows.child(self.delete_prompts(main, p, cx)).child(divider(p));
                         let rows = rows.child(setting_row(xfm_core::tr("回收非空文件夹时确认"),xfm_core::tr("永久或快速删除非空文件夹, 以及无法判断是否为空时始终确认"),p,setting_switch("protect-folder", !owner.read(cx).desktop.allow_nonempty_without_prompt, Change::ProtectFolders, cx))).child(divider(p));

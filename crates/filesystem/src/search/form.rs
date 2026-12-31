@@ -80,8 +80,7 @@ impl<'a> Filter<'a> {
         let file = entry.kind == Kind::File;
         if c.kind != 0 || !self.extensions.is_empty() {
             let ext = entry
-                .extension
-                .as_deref()
+                .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();

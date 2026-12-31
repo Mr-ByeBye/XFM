@@ -5,8 +5,7 @@ use xfm_core::{Directory, Entry, Kind, Sort, SortKey};
 fn file(name: &str, kind: Kind, size: Option<u64>, hidden: bool) -> Entry {
     let path = PathBuf::from(name);
     Entry {
-        name: name.into(),
-        extension: path.extension().map(ToOwned::to_owned),
+        label: Default::default(),
         path,
         kind,
         size,
@@ -20,7 +19,7 @@ fn file(name: &str, kind: Kind, size: Option<u64>, hidden: bool) -> Entry {
 fn names(dir: &Directory, sort: Sort) -> Vec<&str> {
     dir.ordered(sort)
         .into_iter()
-        .map(|i| dir.entries[i].name.to_str().unwrap())
+        .map(|i| dir.entries[i].name().to_str().unwrap())
         .collect()
 }
 
@@ -33,11 +32,11 @@ fn detail_columns_sort_metadata_and_keep_missing_times_last() {
     newer.details.created = Some(UNIX_EPOCH + Duration::from_secs(10));
     older.details.accessed = newer.details.created;
     newer.details.accessed = older.details.created;
-    older.details.attributes = Some(Default::default());
-    newer.details.attributes = Some(xfm_core::Attributes {
+    older.details.set_attributes(Some(Default::default()));
+    newer.details.set_attributes(Some(xfm_core::Attributes {
         readonly: true,
         ..Default::default()
-    });
+    }));
     newer.path = PathBuf::from("z/b.txt");
     older.path = PathBuf::from("a/z.log");
     let dir = Directory {

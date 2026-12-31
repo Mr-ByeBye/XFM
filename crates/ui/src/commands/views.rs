@@ -11,9 +11,31 @@ use xfm_core::{DesktopPreferences, ViewKeys, Workspaces, tr};
 struct Choice {
     id: &'static str,
     mode: Option<Display>,
-    shift: &'static str,
-    alt: &'static str,
+    primary: &'static str,
+    secondary: &'static str,
 }
+
+// 保留已有的两档配置值和分栏浏览默认键. Mac 使用不占用 Command+2,
+// 也不依赖 Shift 将数字映射成符号的组合
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("ctrl-alt-", $key)
+        } else {
+            concat!("ctrl-shift-", $key)
+        }
+    };
+}
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("ctrl-cmd-", $key)
+        } else {
+            concat!("ctrl-alt-", $key)
+        }
+    };
+}
+pub(super) const COLUMN_KEY: &str = primary!("m");
 
 // GPUI 为每项命令注册独立的动作类型. 在一处维护按键,视图和动作的对应关系.
 macro_rules! view_commands {
@@ -22,16 +44,16 @@ macro_rules! view_commands {
         const CHOICES: &[Choice] = &[$(Choice {
             id: stringify!($action),
             mode: $mode,
-            shift: concat!("ctrl-shift-", $digit),
-            alt: concat!("ctrl-alt-", $digit),
+            primary: primary!($digit),
+            secondary: secondary!($digit),
         }),+, Choice {
             id: "ColumnBrowser",
             mode: None,
-            shift: "ctrl-shift-m",
-            alt: "ctrl-alt-m",
+            primary: COLUMN_KEY,
+            secondary: secondary!("m"),
         }];
         pub(super) fn bindings() -> Vec<KeyBinding> {
-            vec![$(KeyBinding::new(concat!("ctrl-shift-", $digit), $action, LIST)),+]
+            vec![$(KeyBinding::new(primary!($digit), $action, LIST)),+]
         }
         pub(super) fn attach(root: Stateful<Div>, cx: &mut Context<Workspace>) -> Stateful<Div> {
             root$(.on_action(cx.listener(|this, _: &$action, window, cx| {
@@ -109,19 +131,19 @@ impl Choice {
     fn proposed<'a>(&self, mode: ViewKeys, custom: &'a Overrides) -> &'a str {
         match mode {
             ViewKeys::Off => "",
-            ViewKeys::Shift => self.shift,
-            ViewKeys::Alt => self.alt,
-            // 旧版以 Alt 预设进入自定义时, 为新增的分栏命令沿用同一组修饰键.
+            ViewKeys::Shift => self.primary,
+            ViewKeys::Alt => self.secondary,
+            // 从第二档预设进入自定义时, 为新增的分栏命令沿用同一组修饰键
             ViewKeys::Custom
                 if self.id == "ColumnBrowser"
                     && !custom.contains_key(self.id)
                     && custom
                         .get("ResetViewZoom")
-                        .is_some_and(|s| s == "ctrl-alt-9") =>
+                        .is_some_and(|s| s == secondary!(9)) =>
             {
-                self.alt
+                self.secondary
             }
-            ViewKeys::Custom => custom.get(self.id).map_or(self.shift, String::as_str),
+            ViewKeys::Custom => custom.get(self.id).map_or(self.primary, String::as_str),
         }
     }
 }
@@ -133,7 +155,9 @@ pub(crate) fn switch_scheme(desktop: &mut DesktopPreferences, mode: ViewKeys) {
         && !desktop.shortcuts.keys().any(|id| is_view(id))
     {
         for c in CHOICES {
-            desktop.shortcuts.insert(c.id.to_owned(), c.alt.to_owned());
+            desktop
+                .shortcuts
+                .insert(c.id.to_owned(), c.secondary.to_owned());
         }
     }
     desktop.view_keys = mode;
@@ -180,9 +204,6 @@ pub(crate) fn resolve(
         {
             keys.insert(spec.id.clone(), String::new());
         }
-    }
-    if !cfg!(windows) {
-        return Resolved { keys, skipped };
     }
     // 先从命令表中移除未选用的方案, 再按优先级分配, 避免旧键继续拦截输入.
     for c in CHOICES {
@@ -409,5 +430,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+    use gpui::DummyKeyboardMapper;
+
+    #[test]
+    fn mac_view_keys_follow_catalog_presets_and_custom_overrides() {
+        let entries = shortcuts::catalog();
+        let spaces = Workspaces::default();
+        let mut prefs = DesktopPreferences::default();
+        let active = |d: &DesktopPreferences| resolve(&entries, d, &spaces, &DummyKeyboardMapper);
+        let defaults = active(&prefs);
+        assert_eq!(entries.iter().filter(|s| is_view(&s.id)).count(), 11);
+        for (c, digit) in CHOICES
+            .iter()
+            .zip(["1", "2", "3", "4", "5", "6", "7", "8", "0", "9", "m"])
+        {
+            let key = format!("ctrl-alt-{digit}");
+            let spec = entries.iter().find(|s| s.id == c.id).unwrap();
+            assert_eq!(spec.default, key);
+            assert_eq!(spec.value(&defaults.keys), key);
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.id == "ToggleDual")
+                .unwrap()
+                .value(&defaults.keys),
+            "cmd-2"
+        );
+        prefs
+            .shortcuts
+            .insert("QuickPreview".into(), "ctrl-alt-6".into());
+        assert_eq!(active(&prefs).keys["ViewDetails"], "");
+        assert_eq!(active(&prefs).skipped.len(), 1);
+        switch_scheme(&mut prefs, ViewKeys::Alt);
+        assert_eq!(active(&prefs).keys["ViewDetails"], "ctrl-cmd-6");
+        switch_scheme(&mut prefs, ViewKeys::Custom);
+        prefs.shortcuts.insert("ViewDetails".into(), "f8".into());
+        assert_eq!(active(&prefs).keys["ViewDetails"], "f8");
+        assert_eq!(active(&prefs).keys["ViewPhotos"], "ctrl-cmd-0");
+        switch_scheme(&mut prefs, ViewKeys::Off);
+        assert!(CHOICES.iter().all(|c| active(&prefs).keys[c.id].is_empty()));
+        switch_scheme(&mut prefs, ViewKeys::Custom);
+        assert_eq!(active(&prefs).keys["ViewDetails"], "f8");
     }
 }

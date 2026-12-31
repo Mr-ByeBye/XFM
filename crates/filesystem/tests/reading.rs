@@ -144,18 +144,15 @@ fn reads_chinese_names_spaces_and_metadata_without_scanning_children() {
         .iter()
         .find(|entry| entry.path == file)
         .unwrap();
-    assert_eq!(entry.name, "项目 说明.txt");
-    assert_eq!(
-        entry.extension.as_deref(),
-        Some(std::ffi::OsStr::new("txt"))
-    );
+    assert_eq!(entry.name(), "项目 说明.txt");
+    assert_eq!(entry.extension(), Some(std::ffi::OsStr::new("txt")));
     assert_eq!(entry.kind, Kind::File);
     assert_eq!(entry.size, Some(5));
     assert!(entry.modified.is_some());
     let meta = fs::metadata(&file).unwrap();
     assert_eq!(entry.details.created, meta.created().ok());
     assert_eq!(entry.details.accessed, meta.accessed().ok());
-    let attrs = entry.details.attributes.unwrap();
+    let attrs = entry.details.attributes().unwrap();
     assert_eq!(attrs.readonly, meta.permissions().readonly());
     assert!(!attrs.directory);
     let folder = listing
@@ -163,8 +160,8 @@ fn reads_chinese_names_spaces_and_metadata_without_scanning_children() {
         .iter()
         .find(|entry| entry.kind == Kind::Directory)
         .unwrap();
-    assert_eq!(folder.name, "素材");
-    assert!(folder.details.attributes.unwrap().directory);
+    assert_eq!(folder.name(), "素材");
+    assert!(folder.details.attributes().unwrap().directory);
     assert_eq!(folder.size, None);
     assert!(
         listing
@@ -181,7 +178,7 @@ fn hidden_policy_is_propagated_to_entries() {
     let listing =
         read_directory(&TestPlatform, dir.path(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(listing.entries[0].hidden);
-    assert!(listing.entries[0].details.attributes.unwrap().hidden);
+    assert!(listing.entries[0].details.attributes().unwrap().hidden);
 }
 
 #[test]
@@ -236,19 +233,19 @@ fn preserves_non_utf8_names_and_identifies_links_without_recursive_reads() {
         read_directory(&TestPlatform, dir.path(), &AtomicBool::new(false), |_| {}).unwrap();
     assert_eq!(listing.entries.len(), 2 + usize::from(accepts_raw_name));
     if accepts_raw_name {
-        assert!(listing.entries.iter().any(|entry| entry.name == raw));
+        assert!(listing.entries.iter().any(|entry| entry.name() == raw));
     }
     assert!(
         listing
             .entries
             .iter()
-            .any(|entry| entry.name == "loop" && entry.symlink && entry.kind == Kind::Directory)
+            .any(|entry| entry.name() == "loop" && entry.symlink && entry.kind == Kind::Directory)
     );
     assert!(
         listing
             .entries
             .iter()
-            .any(|entry| entry.name == "broken" && entry.symlink && entry.kind == Kind::Unknown)
+            .any(|entry| entry.name() == "broken" && entry.symlink && entry.kind == Kind::Unknown)
     );
 }
 

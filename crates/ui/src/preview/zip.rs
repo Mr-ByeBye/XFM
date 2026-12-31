@@ -342,7 +342,9 @@ impl Preview {
         let op = match key {
             "f2" if m == Default::default() => Rename,
             "delete" if m == Default::default() => Remove,
-            "escape" | "space" if self.pane.is_none() && self.zip_pending() => {
+            "escape" | "space"
+                if self.pane.is_none() && !self.inside_folder() && self.zip_pending() =>
+            {
                 self.guard_zip(w, cx);
                 cx.stop_propagation();
                 return true;

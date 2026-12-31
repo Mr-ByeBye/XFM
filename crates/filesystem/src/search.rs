@@ -172,7 +172,7 @@ fn scan(
                 pending.push(entry.path.clone())
             }
             if let Some(f) = &filter
-                && (!names.is_match(&entry.name.to_string_lossy())
+                && (!names.is_match(&entry.name().to_string_lossy())
                     || !f.matches(entry, q.tags.as_ref()))
             {
                 continue;
@@ -196,7 +196,7 @@ fn scan(
                     && !query.is_empty()
                     && read(entry, query, q.case_sensitive) == Some(true)
             } else {
-                filter.is_some() || names.is_match(&entry.name.to_string_lossy())
+                filter.is_some() || names.is_match(&entry.name().to_string_lossy())
             };
             if matched {
                 hits.push(entry.clone());

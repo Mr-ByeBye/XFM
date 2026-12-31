@@ -153,10 +153,35 @@ impl Workspace {
                 cx.notify();
             }
             #[cfg(windows)]
-            xfm_platform::ExternalTarget::Computer => {
+            xfm_platform::ExternalTarget::Computer | xfm_platform::ExternalTarget::WinE => {
                 use gpui_component::WindowExt;
-                if !w.has_active_dialog(cx) {
-                    self.show_computer(w, cx);
+                use xfm_core::OpenLocation;
+                // 首次启动时 Root 尚未挂到窗口, 此时没有需要避让的弹窗
+                if self.privacy.active()
+                    || (w.root::<Root>().flatten().is_some() && w.has_active_dialog(cx))
+                {
+                    return;
+                }
+                let source = matches!(target, xfm_platform::ExternalTarget::WinE);
+                let choice = self.desktop.view.external.entry(source);
+                match choice {
+                    OpenLocation::Computer => self.open_place(false, w, cx),
+                    OpenLocation::Dashboard if self.desktop.dashboard.enabled => {
+                        self.open_virtual_place(xfm_core::DASHBOARD, w, cx)
+                    }
+                    _ => {
+                        if let Some(path) = choice.path(self.home(), self.desktop.dashboard.enabled)
+                        {
+                            let id = self.active;
+                            if let Some(index) = existing(&self.pane(id).tabs, path) {
+                                let group = self.pane(id).tabs[index].group.clone();
+                                self.panes[id.index()].collapsed_groups.remove(&group);
+                                self.switch_tab(id, index, w, cx);
+                            } else {
+                                self.new_tab_at(id, path.to_owned(), w, cx)
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -32,6 +32,7 @@ actions!(
         ToggleDual,
         HorizontalTabs,
         VerticalTabs,
+        LevelTabs,
         LinkBrowse,
         ToggleCompare,
         CompareQuick,
@@ -339,15 +340,7 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
         Key::new("", BrowseTrash, APPLICATION),
         #[cfg(windows)]
         Key::new("", BrowseComputer, APPLICATION),
-        Key::new(
-            if cfg!(windows) {
-                "ctrl-shift-m"
-            } else {
-                "ctrl-alt-m"
-            },
-            ColumnBrowser,
-            NAVIGATION,
-        ),
+        Key::new(views::COLUMN_KEY, ColumnBrowser, NAVIGATION),
         Key::new("", EditZip, APPLICATION),
     ]);
     if cfg!(target_os = "macos") {
@@ -371,11 +364,9 @@ fn default_bindings(windows_style: bool) -> Vec<KeyBinding> {
         Key::new("menu", ListContextMenu, LIST),
         Key::new("shift-menu", ExtendedListMenu, LIST),
     ]);
-    if cfg!(windows) {
-        #[cfg(windows)]
-        bindings.extend(tab_keys());
-        bindings.extend(views::bindings());
-    }
+    #[cfg(windows)]
+    bindings.extend(tab_keys());
+    bindings.extend(views::bindings());
     bindings
 }
 

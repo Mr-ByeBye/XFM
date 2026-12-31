@@ -1,5 +1,6 @@
 pub(crate) mod bin;
 
+pub(crate) mod batch;
 pub(crate) mod cloud;
 pub(crate) mod collection;
 mod compare;
@@ -254,8 +255,9 @@ pub(crate) fn set_application_menus(cx: &App, station: bool, tags: bool) {
                 MenuItem::submenu(Menu {
                     name: xfm_core::tr("标签页布局").into(),
                     items: vec![
-                        MenuItem::action(xfm_core::tr("横向"), HorizontalTabs),
-                        MenuItem::action(xfm_core::tr("竖向"), VerticalTabs),
+                        MenuItem::action(xfm_core::tr("横排连线"), HorizontalTabs),
+                        MenuItem::action(xfm_core::tr("竖向树形"), VerticalTabs),
+                        MenuItem::action(xfm_core::tr("双层分组"), LevelTabs),
                     ],
                 }),
                 MenuItem::action(xfm_core::tr("新建工作区"), NewWorkspace),
@@ -393,8 +395,7 @@ pub fn new_root(
             if this.privacy.enabled() {
                 if let Some(target) = navigation {
                     this.privacy.queue(target);
-                }
-                if computer {
+                } else if computer {
                     this.privacy.queue(xfm_platform::ExternalTarget::Computer);
                 }
                 this.privacy.defer_start(initial, restore_tabs);
@@ -404,7 +405,7 @@ pub fn new_root(
                 this.open_target(target, window, cx);
             } else if computer {
                 this.start_browser(None, window, cx);
-                this.show_computer(window, cx);
+                this.open_target(xfm_platform::ExternalTarget::Computer, window, cx);
             } else if restore_tabs && let Some(path) = initial {
                 this.start_browser(None, window, cx);
                 this.open_external(path, window, cx);
@@ -487,6 +488,8 @@ impl PaneId {
 
 pub struct Pane {
     pub(crate) tree_default: bool,
+    pub(crate) closed_batch: Option<std::rc::Rc<batch::Closed>>,
+    pub(crate) line: crate::tab_strip::line::State,
     pub(crate) collapsed_groups: std::collections::BTreeSet<String>,
     pub tabs: Vec<DirectoryTab>,
     pub current: usize,
@@ -504,10 +507,30 @@ pub struct Pane {
 }
 
 impl Pane {
+    // 组内显示顺序跟随同组成员的相对位置. 临时页不写入已保存组的快照, 0 区别于旧配置的无编号成员
+    fn insert_new(&mut self, mut tab: DirectoryTab, adjacent: bool) {
+        let at = if adjacent {
+            if !self.tab().group.is_empty() {
+                tab.group.clone_from(&self.tab().group);
+                tab.group_member = Some(0);
+                self.collapsed_groups.remove(&tab.group);
+            }
+            self.current + 1
+        } else {
+            self.tabs.len()
+        };
+        self.tabs.insert(at, tab);
+        self.current = at;
+    }
+
     // 显式关闭或移走最后一页时, 不把原本的折叠标记当作保留入口
     pub(crate) fn forget_empty_group(&mut self, name: &str) {
-        if self.collapsed_groups.contains(name) && !self.tabs.iter().any(|t| t.group == name) {
-            self.collapsed_groups.remove(name);
+        if !name.is_empty() {
+            self.line.invalidate();
+            if !self.tabs.iter().any(|t| t.group == name) {
+                self.collapsed_groups.remove(name);
+                self.line.rename(name, "");
+            }
         }
     }
 
@@ -518,10 +541,11 @@ impl Pane {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let state = state.prepare(home);
+        let mut state = state.prepare(home);
         let address = address_bar::new_input(&state.tabs[state.current].path, window, cx);
         let next_id = state.tabs.len();
         Self {
+            line: crate::tab_strip::line::State::from_pane(&mut state, 0),
             tree_default: state.tree_default,
             tabs: state
                 .tabs
@@ -530,6 +554,7 @@ impl Pane {
                 .map(|(id, saved)| DirectoryTab::restored(id, saved, fallback))
                 .collect(),
             current: state.current,
+            closed_batch: None,
             collapsed_groups: state.collapsed_groups,
             address,
             filter: cx.new(|cx| {
@@ -727,6 +752,7 @@ pub struct Workspace {
     pub(crate) tab_targets: [crate::tab_strip::Targets; 2],
     pub(crate) folder_picker: Option<Entity<address_bar::Picker>>,
     pub(crate) tab_finder: Option<Entity<crate::tab_strip::Finder>>,
+    pub(crate) group_peek: Option<Box<crate::tab_strip::line::Peek>>,
     pub(crate) tab_drag: Option<crate::tab_strip::TabDrag>,
     #[cfg(windows)]
     pub(crate) caption: crate::title_bar::CaptionState,
@@ -760,7 +786,7 @@ pub struct Workspace {
     pub file_scrollbar: bool,
     stack_bounds: crate::file_drag::ListBounds,
     pub(crate) sidebar_bounds: crate::file_drag::ListBounds,
-    drag: Option<(ResizeDrag, Pixels)>,
+    drag: Option<split::Motion>,
     pub(crate) pending_rename: Option<gpui::Task<()>>,
     pub(crate) last_blank: Option<(PaneId, usize, PathBuf)>,
     pub marquee: Option<crate::list_input::Marquee>,
@@ -926,6 +952,7 @@ impl Workspace {
             }
         }
         for pane in &mut panes {
+            pane.sync_line(&desktop.view);
             #[cfg(windows)]
             {
                 pane.remote_search = session.store.as_ref().is_some_and(|store| store.writable())
@@ -950,6 +977,10 @@ impl Workspace {
                 .map(|store| store.instance_profile().0.to_owned()),
             desktop.preview.thumbnails,
         );
+        let executor = cx.background_executor().clone();
+        cx.background_executor()
+            .spawn(thumbnails.idle_cleanup(move |wait| executor.timer(wait)))
+            .detach();
         let zip_profile = session
             .store
             .as_ref()
@@ -981,6 +1012,12 @@ impl Workspace {
         }
         let mut subscriptions = vec![
             cx.observe_window_activation(window, move |this, window, cx| {
+                if !window.is_window_active() {
+                    this.drag = None;
+                    if this.group_peek.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 #[cfg(windows)]
                 this.browser
                     .platform
@@ -1108,6 +1145,7 @@ impl Workspace {
             menus: Default::default(),
             menu_programs,
             tab_targets: Default::default(),
+            group_peek: None,
             tab_drag: None,
             folder_picker: None,
             tab_finder: None,
@@ -1477,10 +1515,28 @@ impl Workspace {
     }
 
     pub fn new_tab(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_from(id, false, window, cx)
+    }
+
+    pub(crate) fn new_tab_from(
+        &mut self,
+        id: PaneId,
+        double_click: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = self
-            .home_directory
-            .clone()
-            .unwrap_or_else(|| self.pane(id).tab().path().to_path_buf());
+            .desktop
+            .view
+            .tab_opening
+            .target(
+                double_click,
+                self.pane(id).tab().path(),
+                self.home_directory.as_deref(),
+                &self.system_home,
+                self.desktop.dashboard.enabled,
+            )
+            .to_owned();
         self.new_tab_at(id, path, window, cx);
     }
 
@@ -1527,11 +1583,10 @@ impl Workspace {
         tab.listing = pane.tab().new_tab_listing();
         tab.apply_tree_default(pane.tree_default);
         let needs_read = tab.listing.is_none();
-        pane.tabs.push(tab);
         pane.next_id += 1;
         self.leave_locked_path(id);
         let pane = &mut self.panes[id.index()];
-        pane.current = pane.tabs.len() - 1;
+        pane.insert_new(tab, self.desktop.view.tab_opening.adjacent);
         pane.sync_address(window, cx);
         pane.sync_filter(window, cx);
         self.follow_tab_pair(id, from_pair, window, cx);
@@ -1564,10 +1619,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.switch_group_member(id, index, false, window, cx)
+    }
+
+    pub(crate) fn switch_group_member(
+        &mut self,
+        id: PaneId,
+        index: usize,
+        keep_folded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(target) = self.pane(id).tabs.get(index).map(|tab| tab.id)
             && self.leave_rename_before(window, cx, move |this, w, cx| {
                 if let Some(index) = this.pane(id).tabs.iter().position(|tab| tab.id == target) {
-                    this.switch_tab(id, index, w, cx);
+                    this.switch_group_member(id, index, keep_folded, w, cx);
                 }
             })
         {
@@ -1586,6 +1652,15 @@ impl Workspace {
             pane.current = index;
             pane.sync_address(window, cx);
             pane.sync_filter(window, cx);
+        }
+        if self.desktop.view.tab_layout() == xfm_core::TabLayout::Line && index < pane.tabs.len() {
+            pane.line.select(
+                &pane.tabs[index],
+                self.desktop.view.single_tab_group,
+                keep_folded,
+            );
+        } else if index < pane.tabs.len() {
+            pane.select_group_tab(&self.desktop.view, keep_folded);
         }
         if changed {
             self.follow_tab_pair(id, from_pair, window, cx);
@@ -1731,19 +1806,7 @@ impl Workspace {
                 | ResizeDrag::Preview { .. }
                 | ResizeDrag::Tools { .. }
         );
-        let vertical = matches!(
-            drag,
-            ResizeDrag::Stacked { .. }
-                | ResizeDrag::Station
-                | ResizeDrag::Preview {
-                    side: xfm_core::ToolPosition::Bottom,
-                    ..
-                }
-                | ResizeDrag::Tools {
-                    side: xfm_core::ToolPosition::Bottom,
-                    ..
-                }
-        );
+        let vertical = drag.vertical();
         // 文件拖动经过分隔线时只绘制原来的线, 不创建会拦截鼠标的命中区域
         let interactive = self.file_drag.is_none() && !cx.has_active_drag();
         let handle = div()
@@ -1819,14 +1882,7 @@ impl Workspace {
                         cx.stop_propagation();
                         return;
                     }
-                    this.drag = Some((
-                        drag,
-                        if vertical {
-                            event.position.y
-                        } else {
-                            event.position.x
-                        },
-                    ));
+                    this.drag = Some(split::Motion::new(drag, event.position));
                     cx.stop_propagation();
                 }),
             )
@@ -1838,10 +1894,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, start)) = self.drag else {
+        let Some((target, delta)) = self.drag.as_mut().and_then(|drag| drag.advance(position))
+        else {
             return;
         };
-        let delta = f32::from(position.x - start);
         match target {
             ResizeDrag::Tools {
                 side,
@@ -1854,10 +1910,7 @@ impl Workspace {
                 match side {
                     Left => self.toolbar_settings.tools_left_width = resized(delta),
                     Right => self.toolbar_settings.results_width = resized(-delta),
-                    Bottom => {
-                        self.toolbar_settings.results_height =
-                            resized(f32::from(start - position.y))
-                    }
+                    Bottom => self.toolbar_settings.results_height = resized(-delta),
                     Auto => return,
                 }
             }
@@ -1873,7 +1926,7 @@ impl Workspace {
                 match side {
                     Left => prefs.width = resized(delta),
                     Right => prefs.width = resized(-delta),
-                    Bottom => prefs.height = resized(f32::from(start - position.y)),
+                    Bottom => prefs.height = resized(-delta),
                     Auto => return,
                 }
             }
@@ -1905,7 +1958,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(bounds) = self.sidebar_bounds.get() {
-                    if start == position.y
+                    if delta == 0.
                         && (!self.desktop.view.station_expanded()
                             || self.desktop.view.station_height.is_none())
                     {
@@ -1925,7 +1978,7 @@ impl Workspace {
             ResizeDrag::Stacked { split } => {
                 if let Some(bounds) = self.stack_bounds.get() {
                     let total = f32::from(bounds.size.height);
-                    let extent = total * split + f32::from(position.y - start);
+                    let extent = total * split + delta;
                     self.stacked_split = split::ratio(extent, total, 112.).clamp(0.1, 0.9);
                 }
             }
@@ -1969,8 +2022,22 @@ impl Workspace {
             .when_some(tooltip.into(), |button, text| button.tooltip(text))
     }
 
-    pub(crate) fn set_tab_layout(&mut self, vertical: bool, w: &Window, cx: &mut Context<Self>) {
-        self.desktop.view.vertical_tabs = vertical;
+    pub(crate) fn set_tab_layout(
+        &mut self,
+        layout: xfm_core::TabLayout,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.desktop.view.set_tab_layout(layout);
+        if layout == xfm_core::TabLayout::Levels {
+            w.push_notification(
+                gpui_component::notification::Notification::info(xfm_core::tr(
+                    "仅有标签组的分栏显示两层, 其他分栏显示一层",
+                ))
+                .id1::<xfm_core::TabLayout>(0),
+                cx,
+            );
+        }
         self.remember(w);
         cx.notify();
     }
@@ -1993,6 +2060,21 @@ impl Workspace {
     }
 
     fn panel(
+        &self,
+        id: PaneId,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel = self.panel_layout(id, width, window, cx);
+        if let Some(peek) = &self.group_peek {
+            peek.drop_panel(id, panel, &self.tab_targets[id.index()])
+        } else {
+            panel
+        }
+    }
+
+    fn panel_layout(
         &self,
         id: PaneId,
         width: f32,
@@ -2185,6 +2267,7 @@ impl Workspace {
                 .text_size(theme::SMALL_TEXT)
                 .text_color(p.muted)
                 .gap(theme::INSET)
+                .when(!busy && id!=PaneId::Results,|d|d.children(crate::tab_strip::line::footer(self,id,width,cx)))
                 .when(stats && (!busy || width>=500.),|d|d.child(self.count_bar(id,if busy {285.} else {width},cx)))
                 .when(!busy,|d|d.child(self.panel_selection(id)))
                 .children(task).children(notice)
@@ -2506,6 +2589,18 @@ impl Render for Workspace {
         self.sync_mac_caption(window, cx);
         self.load_home_icons(window, cx);
         let drag_action = self.drag_action_label(window);
+        if self.privacy.active()
+            || self
+                .group_peek
+                .as_ref()
+                .is_some_and(|peek| !peek.valid(self))
+            || self.tab_finder.is_some()
+        {
+            self.group_peek = None;
+        }
+        for pane in &mut self.panes[..2] {
+            pane.sync_line(&self.desktop.view);
+        }
         let compact_footer = window.viewport_size().width < px(1120.);
         let task_status = operations::task_status(self, None, compact_footer, cx);
         let footer_crowded =
@@ -2721,6 +2816,13 @@ impl Render for Workspace {
         let root = root
             .id("xfm-workspace")
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                if let Some(peek) = this.group_peek.take() {
+                    cx.notify();
+                    if event.keystroke.key == "escape" && peek.visible() {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape"
                     && !w.has_active_dialog(cx)
                     && this.close_queue(cx)
@@ -2748,6 +2850,7 @@ impl Render for Workspace {
             .font_family(theme::FONT)
             .text_size(theme::BODY_TEXT)
             .text_color(p.text)
+            .child(split::capture(cx))
             .on_modifiers_changed(cx.listener(
                 |this, _: &gpui::ModifiersChangedEvent, _window, cx| {
                     if this.file_drag.is_some() {
@@ -2761,7 +2864,6 @@ impl Render for Workspace {
                 #[cfg(windows)]
                 this.move_maximized_caption(event, window, cx);
                 if event.pressed_button == Some(MouseButton::Left) {
-                    this.resize_to(event.position, window, cx);
                     this.move_tab_drag(event.position, cx);
                     this.move_file_drag(event.position, window, cx);
                     this.move_marquee(event.position, window, cx);
@@ -2770,7 +2872,6 @@ impl Render for Workspace {
                 {
                     this.move_file_drag(event.position, window, cx);
                 } else {
-                    this.drag = None;
                     this.cancel_tab_drag(cx);
                     if this.file_drag.is_some()
                         || this.preview_press.is_some()
@@ -2799,16 +2900,11 @@ impl Render for Workspace {
                     {
                         this.caption.drag_origin = None;
                     }
-                    this.resize_to(event.position, window, cx);
-                    let resizing = this.drag.take().is_some();
                     this.move_tab_drag(event.position, cx);
                     this.finish_tab_drag(window, cx);
                     this.move_file_drag(event.position, window, cx);
                     this.finish_file_drag(event.position, window, cx);
                     this.finish_marquee(event, window, cx);
-                    if resizing {
-                        this.remember(window);
-                    }
                 }),
             );
         #[cfg(any(windows, target_os = "macos"))]
@@ -2843,7 +2939,9 @@ impl Render for Workspace {
                     {
                         this.caption.drag_origin = None;
                     }
-                    let resizing = this.drag.take().is_some();
+                    if this.drag.is_some() {
+                        return;
+                    }
                     if cfg!(windows) && this.tab_drag.is_some() {
                         this.move_tab_drag(event.position, cx);
                         this.finish_tab_drag(window, cx)
@@ -2852,9 +2950,6 @@ impl Render for Workspace {
                     }
                     this.cancel_file_drag(cx);
                     this.finish_marquee(event, window, cx);
-                    if resizing {
-                        this.remember(window);
-                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &NewDirectoryTab, window, cx| {
@@ -2928,10 +3023,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|v, _: &RedoFile, w, cx| v.replay_history(true, w, cx)))
             .on_action(cx.listener(|v, _: &FileHistory, w, cx| v.show_history(w, cx)))
             .on_action(cx.listener(|this, _: &HorizontalTabs, window, cx| {
-                this.set_tab_layout(false, window, cx)
+                this.set_tab_layout(xfm_core::TabLayout::Line, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LevelTabs, window, cx| {
+                this.set_tab_layout(xfm_core::TabLayout::Levels, window, cx)
             }))
             .on_action(cx.listener(|this, _: &VerticalTabs, window, cx| {
-                this.set_tab_layout(true, window, cx)
+                this.set_tab_layout(xfm_core::TabLayout::Tree, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleDual, window, cx| {
                 this.set_dual_layout(!this.dual, window, cx);
@@ -3208,6 +3306,7 @@ impl Render for Workspace {
                     .child(self.footer_buttons(cx)),
             )
             .children(self.queue_panel(window, cx))
+            .children(crate::tab_strip::line::popup(self, window, cx))
             .children(self.tab_drag_image(window))
             .children(self.file_drag_image(window, cx))
             .children(

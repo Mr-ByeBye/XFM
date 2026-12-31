@@ -184,8 +184,7 @@ impl Preview {
             && self.pdf.is_none()
             && self
                 .displayed_entry()
-                .extension
-                .as_deref()
+                .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|ext| {
                     !matches!(

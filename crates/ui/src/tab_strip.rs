@@ -1,6 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 mod customize;
 mod finder;
+pub(crate) mod line;
 pub(crate) use finder::Finder;
 fn tab_symbol(tab: &DirectoryTab) -> &'static str {
     let root = crate::tab::volume_root(tab.path());
@@ -35,6 +36,7 @@ fn tab_symbol(tab: &DirectoryTab) -> &'static str {
 mod detach;
 pub(crate) mod groups;
 mod pair;
+mod tree;
 mod viewport;
 use xfm_core::{TabButton, TabClose, TabColor, TabOutlines};
 
@@ -65,14 +67,48 @@ fn path_lock_icon(tab_locked: bool) -> &'static str {
 #[derive(Default)]
 pub(crate) struct HitAreas {
     vertical: bool,
+    levels: Option<Box<groups::LevelRow>>,
     strip: Option<Bounds<Pixels>>,
     tree_button: Option<Bounds<Pixels>>,
+    sticky: Option<(usize, usize, Bounds<Pixels>)>,
     open_menu: Option<gpui::Subscription>,
     tabs: Vec<TabEdges>,
-    groups: Vec<(usize, Bounds<Pixels>)>,
+    groups: Vec<GroupHit>,
+    blocks: Vec<StripBlock>,
+    grips: Vec<line::Grip>,
     scroll: ScrollHandle,
     active_tab: Option<usize>,
     viewport: viewport::State,
+}
+
+#[derive(Clone, Copy)]
+struct StripBlock {
+    first: usize,
+    group: Option<usize>,
+    tab: Option<usize>,
+    position: xfm_core::GroupPosition,
+}
+
+struct GroupHit {
+    index: usize,
+    area: Bounds<Pixels>,
+    expanded_members: usize,
+}
+
+impl GroupHit {
+    fn bounds(&self, top: Pixels) -> Bounds<Pixels> {
+        let mut area = self.area;
+        if self.expanded_members > 0
+            && let Some(y) = tree::sticky_y(
+                area.top(),
+                area.bottom() + theme::TAB_HEIGHT * self.expanded_members as f32,
+                top,
+            )
+        {
+            area.origin.y = y;
+        }
+        area
+    }
 }
 
 struct TabEdges {
@@ -97,14 +133,35 @@ pub(crate) struct TabDrag {
     cursor: Point<Pixels>,
     edge_scroll: Option<gpui::Task<()>>,
     moved: bool,
+    push: line::Push,
     destination: Option<Insertion>,
 }
 
 impl HitAreas {
+    // 双层的未分组入口也能在文件拖动时临时显示, 仅有组头的范围可触发
+    pub(crate) fn file_group_at(&self, cursor: Point<Pixels>) -> Option<Option<usize>> {
+        if let Some(row) = &self.levels {
+            return row.item(cursor).map(|(key, _)| key);
+        }
+        if !self.scroll.bounds().contains(&cursor) {
+            return None;
+        }
+        self.header_at(cursor).map(|(index, _)| Some(index))
+    }
+
     fn group_at(&self, cursor: Point<Pixels>) -> Option<usize> {
-        self.groups
+        self.grips
             .iter()
-            .find_map(|(index, area)| area.contains(&cursor).then_some(*index))
+            .find_map(|g| g.target(cursor))
+            .or_else(|| self.header_at(cursor).map(|(index, _)| index))
+    }
+    // 边缘拖动会在重绘之前重新命中, 与吸顶绘制共用同一坐标计算
+    fn header_at(&self, cursor: Point<Pixels>) -> Option<(usize, Bounds<Pixels>)> {
+        let top = self.scroll.bounds().top();
+        self.groups.iter().find_map(|group| {
+            let b = group.bounds(top);
+            b.contains(&cursor).then_some((group.index, b))
+        })
     }
 
     fn insertion_edge(&self, before: Option<usize>) -> Option<Pixels> {
@@ -126,7 +183,9 @@ impl HitAreas {
 impl HitAreas {
     pub(crate) fn tab_at(&self, cursor: Point<Pixels>) -> Option<usize> {
         self.strip.filter(|strip| strip.contains(&cursor))?;
-        if !self.scroll.bounds().contains(&cursor) {
+        if !self.scroll.bounds().contains(&cursor)
+            || (self.vertical && self.group_at(cursor).is_some())
+        {
             return None;
         }
         let offset = self.axis(cursor);
@@ -155,11 +214,24 @@ impl Workspace {
             return;
         }
         drag.cursor = cursor;
+        if drag.push.track(drag.origin, cursor) {
+            drag.destination = None;
+            drag.track_edge(false, cx);
+            cx.notify();
+            return;
+        }
         drag.destination = [PaneId::Left, PaneId::Right]
             .into_iter()
             .filter(|pane| self.dual || *pane == self.active)
             .find_map(|pane| {
                 let areas = self.tab_targets[pane.index()].borrow();
+                if let Some(target) = areas
+                    .levels
+                    .as_ref()
+                    .and_then(|row| row.drop_at(pane, cursor))
+                {
+                    return Some(target);
+                }
                 areas.strip.filter(|bounds| bounds.contains(&cursor))?;
                 let viewport = areas.scroll.bounds();
                 if !viewport.contains(&cursor) {
@@ -199,7 +271,20 @@ impl Workspace {
             return;
         };
         if drag.moved {
-            if let Some(to) = drag.destination {
+            if drag.push.captured() && !drag.outside(window) {
+                if drag.push.ready()
+                    && self.desktop.view.tab_layout() == xfm_core::TabLayout::Line
+                    && let Some(name) = self
+                        .pane(drag.source)
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == drag.id)
+                        .map(|t| t.group.clone())
+                    && !self.pane(drag.source).line.folded(&name)
+                {
+                    line::toggle(self, drag.source, &name, window, cx);
+                }
+            } else if let Some(to) = drag.destination {
                 self.move_directory_tab(drag.source, drag.id, to, window, cx);
             } else if drag.outside(window) {
                 self.detach_tab(drag.source, drag.id, window, cx);
@@ -298,6 +383,7 @@ impl Workspace {
                 groups::transfer(&mut tab, &mut self.tab_groups, &group);
                 target.collapsed_groups.remove(&group);
             }
+            groups::protect_existing_member(&mut tab, &target.tabs);
             let insert = to
                 .before
                 .and_then(|id| target.tabs.iter().position(|tab| tab.id == id))
@@ -467,12 +553,81 @@ pub(crate) fn render(
         .filter(|target| target.pane == id);
     let close_enabled = pane.tabs.len() > 1;
     let close_mode = workspace.desktop.view.tab_close;
-    let slots = groups::slots(
+    let layout = workspace.desktop.view.tab_layout();
+    let levels = layout == xfm_core::TabLayout::Levels;
+    let expanded = std::collections::BTreeSet::new();
+    let linked = layout == xfm_core::TabLayout::Line;
+    let preview = workspace.drag_group(id);
+    let folded = |name: &str| pane.collapsed_groups.contains(name) && preview != Some(name);
+    let mut slots = groups::mapped(
         &pane.tabs,
         &workspace.tab_groups,
-        &pane.collapsed_groups,
+        if levels {
+            &expanded
+        } else {
+            &pane.collapsed_groups
+        },
         pane.current,
+        linked.then_some(&pane.line),
+        preview,
     );
+    let tree_groups = vertical && groups::has_group(&slots);
+    if tree_groups && folded(&pane.tab().group) {
+        slots.retain(|s| *s != groups::Slot::Tab(pane.current));
+    }
+    let mut spans = Vec::new();
+    if linked && groups::has_group(&slots) {
+        line::collect(id, &slots, workspace, &mut spans);
+    }
+    targets.borrow_mut().grips.clear();
+    let mut sections = spans.iter().filter(|s| !s.stack).peekable();
+    let level_bar = if levels && groups::has_group(&slots) {
+        let shown = preview.unwrap_or(&pane.tab().group);
+        let bar = groups::level_row(id, workspace, &slots, shown, cx);
+        slots.retain(|s| matches!(*s,groups::Slot::Tab(i) if pane.tabs[i].group==shown));
+        Some(bar)
+    } else {
+        targets.borrow_mut().levels = None;
+        None
+    };
+    // 每个组只生成一个排序目标, 展开成员不形成额外插入点
+    {
+        let mut a = targets.borrow_mut();
+        let a = &mut *a;
+        a.blocks.clear();
+        if !workspace.tab_groups.is_empty() {
+            if let Some(row) = &a.levels {
+                for (first, &group) in row.keys.iter().enumerate() {
+                    a.blocks.push(StripBlock {
+                        first,
+                        group,
+                        tab: group.is_none().then_some(row.ungrouped).flatten(),
+                        position: group
+                            .map(|i| workspace.tab_groups[i].position)
+                            .unwrap_or_default(),
+                    });
+                }
+            } else {
+                for (first, s) in slots.iter().enumerate() {
+                    let (group, tab) = match *s {
+                        groups::Slot::Group(i, _) | groups::Slot::Stack(i, ..) => (Some(i), None),
+                        groups::Slot::Tab(i) if pane.tabs[i].group.is_empty() => {
+                            (None, Some(pane.tabs[i].id))
+                        }
+                        _ => continue,
+                    };
+                    a.blocks.push(StripBlock {
+                        first,
+                        group,
+                        tab,
+                        position: group
+                            .map(|i| workspace.tab_groups[i].position)
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
     let outlines = workspace.desktop.view.tab_outlines;
     let active = workspace.active == id;
     let joined = workspace.united_pane(id);
@@ -492,11 +647,52 @@ pub(crate) fn render(
     );
     let overflow = targets.borrow().viewport.overflow;
     let follow = !vertical && workspace.desktop.view.tab_plus_at_end && !overflow.show;
+    let rendered = if vertical {
+        viewport::tree_rows(slots.len(), scroll.bounds().size.height, scroll.offset().y)
+    } else {
+        0..slots.len()
+    };
+    // 悬停展开后尽量露出整组, 超出视口时从第一个成员开始
+    let reveal = preview.and_then(|name| {
+        if levels {
+            return Some((0, slots.len().checked_sub(1)?));
+        }
+        slots
+            .iter()
+            .enumerate()
+            .find_map(|(first, slot)| match *slot {
+                groups::Slot::Group(i, n) if workspace.tab_groups[i].name == name => {
+                    Some((first, first + n))
+                }
+                _ => None,
+            })
+    });
     let mut keys = Vec::with_capacity(slots.len());
+    // 同组标签在显示序列中一定连续, 每组只解析一次颜色
+    // 双层模式已经移除了组头, 成员标签使用普通标签样式
+    let mut section = None;
     let items = slots.iter().copied().enumerate().map(|(position, slot)| {
+        let spacer=|| div().id(("tree-spacer",position)).flex_none().w_full().h(theme::TAB_HEIGHT);
+        if let Some(span) = sections.next_if(|s| s.first == position) {
+            section = Some((workspace.tab_groups[span.index].name.as_str(), span.tint));
+            keys.push(viewport::Key::Group(span.index));
+            return line::handle(span);
+        }
         let index = match slot {
+            groups::Slot::Stack(i, count, representative) => {
+                let tab = &pane.tabs[representative];
+                keys.push(viewport::Key::Stack(i, tab.id));
+                let adjacent = matches!(slots[..position].last(), Some(groups::Slot::Stack(..)));
+                return line::stack(id, i, count, representative, adjacent, workspace, cx);
+            }
             groups::Slot::Group(i, count) => {
-                keys.push(viewport::Key::Group(i));
+                section = workspace.tab_groups.get(i)
+                    .map(|g| (g.name.as_str(), groups::color(p, g.color)));
+                keys.push(if vertical {
+                    let name=&workspace.tab_groups[i].name;
+                    viewport::Key::Tree(i,count,folded(name),&pane.tab().group==name)
+                }else{viewport::Key::Group(i)});
+                if !rendered.contains(&position){return spacer()}
                 return groups::chip(id, i, count, workspace, cx);
             }
             groups::Slot::Tab(i) => i,
@@ -504,14 +700,17 @@ pub(crate) fn render(
         let tab = &pane.tabs[index];
         let tab_id = tab.id;
         keys.push(viewport::Key::Tab(tab_id));
+        if !rendered.contains(&position){return spacer()}
         let selected = index == pane.current;
-        let first = position == 0 || matches!(slots[position - 1], groups::Slot::Group(..));
-        let last = !matches!(slots.get(position + 1), Some(groups::Slot::Tab(_)));
-        let group_color = workspace
-            .tab_groups
-            .iter()
-            .find(|g| !tab.group.is_empty() && g.name == tab.group)
-            .map(|g| groups::color(p, g.color));
+        let same_group = |slot: Option<&groups::Slot>| {
+            matches!(slot, Some(groups::Slot::Tab(i)) if pane.tabs[*i].group == tab.group)
+        };
+        let first = position == 0 || !same_group(slots.get(position - 1));
+        let last = !same_group(slots.get(position + 1));
+        let group_color = section
+            .filter(|(name, _)| !tab.group.is_empty() && *name == tab.group)
+            .map(|(_, tint)| tint);
+        let group_stripe = !vertical && group_color.is_some();
         let color = p.tab_color(tab.color);
         let can_close = close_enabled && !tab.locked;
         let hover_close = close_mode == TabClose::Hover && can_close;
@@ -524,6 +723,10 @@ pub(crate) fn render(
             .xsmall()
             .disabled(!can_close)
             .on_click(cx.listener(move |this, _, window, cx| {
+                // 悬停关闭键占用文件夹图标, 从这里起拖再回到原处时不能按单击关页
+                if this.tab_drag.as_ref().is_some_and(|drag| drag.moved) {
+                    return;
+                }
                 cx.stop_propagation();
                 if let Some(i) = this.pane(id).tabs.iter().position(|t| t.id == tab_id) {
                     this.close_tab(id, i, window, cx);
@@ -588,7 +791,8 @@ pub(crate) fn render(
         .h(theme::TAB_HEIGHT)
         .pl(px(if left { 7. } else { 8. }))
         .pr(px(end_padding - if right { 1. } else { 0. }))
-        .border_t_1()
+        // 横排组线代替上边框, 用等高内边距保持标签内容的位置
+        .map(|d| if group_stripe { d.pt(px(1.)) } else { d.border_t_1() })
         .pb(px(1.))
         .border_color(if outlined {
             joined
@@ -600,12 +804,12 @@ pub(crate) fn render(
         .when(left, |d| d.border_l_1())
         .when(right, |d| d.border_r_1())
         .when(
-            outlined
+            group_color.is_none() && outlined
                 && (first || outlines == TabOutlines::Selected || (selected && joined.is_some())),
             |d| d.rounded_tl(theme::RADIUS),
         )
         .when(
-            outlined
+            group_color.is_none() && outlined
                 && (last || outlines == TabOutlines::Selected || (selected && joined.is_some())),
             |d| d.rounded_tr(theme::RADIUS),
         )
@@ -613,7 +817,7 @@ pub(crate) fn render(
             d.rounded_none()
                 .border_0()
                 .when(outlined, |b| b.border_b_1())
-                .pl(px(if group_color.is_some() { 17. } else { 8. }))
+                .pl(px(if group_color.is_some() { 24. } else { 8. }))
                 .pr(px(end_padding))
         })
         .text_color(if selected { p.text } else { p.muted })
@@ -621,21 +825,26 @@ pub(crate) fn render(
         .when(!selected && file_target != Some(tab_id), |d| {
             d.hover(|h| h.bg(p.hover))
         })
-        .when(selected, |d| {
-            d.bg(selected_bg).child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .map(|line| {
-                        if vertical {
-                            line.bottom_0().w(px(3.))
-                        } else {
-                            line.right_0().h(px(2.))
-                        }
-                    })
-                    .bg(indicator),
-            )
+        .when_some(group_color, |d, tint| {
+            let line = div().absolute().bg(tint);
+            d.child(if vertical {
+                line.left(px(14.)).top_0().bottom(-px(1.)).w(px(2.))
+            } else {
+                line.top_0()
+                    .left(if left { -px(1.) } else { px(0.) })
+                    .right(if right { -px(1.) } else { px(0.) })
+                    .h(line::stripe_height(selected))
+            })
+        })
+        .when(selected, |d| d.bg(selected_bg))
+        // 横排组内的选中标记已合入组线, 单层和双层的标签底边均留给地址栏衔接
+        .when(selected && !group_stripe, |d| {
+            let line = div().absolute().left_0().bg(indicator);
+            d.child(if vertical {
+                line.top_0().bottom_0().w(px(3.))
+            } else {
+                line.top_0().right_0().h(px(2.))
+            })
         })
         .when(file_target == Some(tab_id), |d| {
             d.bg(p.selected).border_color(p.accent)
@@ -712,9 +921,6 @@ pub(crate) fn render(
                         d.max_w(px(232.))
                     }
                 })
-                .when_some(group_color, |label, color| {
-                    label.border_b_1().border_color(color)
-                })
                 .truncate()
                 .when(tab.color != TabColor::Default, |label| {
                     label.text_color(color)
@@ -761,6 +967,7 @@ pub(crate) fn render(
                     cursor: event.position,
                     edge_scroll: None,
                     moved: false,
+                    push: line::Push::start(group_stripe),
                     destination: None,
                 });
             }),
@@ -796,7 +1003,7 @@ pub(crate) fn render(
                 .h_full()
                 .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
                     if click.click_count() == 2 {
-                        this.new_tab(id, window, cx);
+                        this.new_tab_from(id, true, window, cx);
                     }
                 })),
         )
@@ -828,11 +1035,13 @@ pub(crate) fn render(
             strip_button("tab-list", "tab-list", 14., cx)
                 .xsmall()
                 .w(px(20.))
-                .tooltip(xfm_core::tr("查找标签页"))
+                .when(show_tips && workspace.tab_finder.is_none(), |b| {
+                    b.tooltip(xfm_core::tr("查找标签页"))
+                })
                 .on_click(cx.listener(move |this, _, w, cx| this.find_tab(id, w, cx))),
         )
         .context_menu(move |menu, w, cx| customize::groups(menu, id, None, &switcher, w, cx));
-    div()
+    let strip = div()
         .id(("tab-strip", id.index()))
         .relative()
         .map(|d| {
@@ -859,6 +1068,9 @@ pub(crate) fn render(
             )
         })
         .child(row)
+        .when(linked && groups::has_group(&slots), |d| {
+            d.child(line::overlay(id, spans, workspace, cx))
+        })
         .child(
             canvas(
                 move |bounds, window, _| {
@@ -866,7 +1078,16 @@ pub(crate) fn render(
                     let mut areas = strip_targets.borrow_mut();
                     areas.strip = Some(bounds);
                     areas.tree_button = None;
-                    if areas.measure(&keys, current, follow) {
+                    let view = areas.scroll.bounds();
+                    let resized = vertical && !rendered.is_empty() && {
+                        let now = viewport::tree_rows(
+                            keys.len(),
+                            view.size.height,
+                            areas.scroll.offset().y,
+                        );
+                        now.start < rendered.start || now.end > rendered.end
+                    };
+                    if areas.measure(&keys, current, follow, reveal) || resized {
                         window.on_next_frame(move |_, cx| cx.notify(owner));
                     }
                 },
@@ -877,6 +1098,10 @@ pub(crate) fn render(
             .left_0()
             .size_full(),
         )
+        .when(tree_groups, |d| {
+            d.child(tree::sticky(id, targets.clone(), cx.weak_entity()))
+                .child(line::overlay(id, Vec::new(), workspace, cx))
+        })
         .child(
             div()
                 .flex_none()
@@ -1033,22 +1258,28 @@ pub(crate) fn render(
             };
             let menu = customize::groups(menu, id, tab_id, &view, window, cx);
             let workspace = entity.read(cx);
+            let scope = tab_id
+                .and_then(|key| workspace.pane(id).tabs.iter().find(|t| t.id == key))
+                .map(|t| t.group.as_str())
+                .filter(|name| !name.is_empty());
+            let menu = crate::window::batch::actions(menu, id, scope, workspace, &view);
             let Some(tab_id) = tab_id else {
                 let menu = menu.submenu(xfm_core::tr("标签页布局"), window, cx, {
                     let owner = view.clone();
                     move |mut menu, _, _| {
-                        for (v, label) in
-                            [(false, xfm_core::tr("横向")), (true, xfm_core::tr("竖向"))]
-                        {
+                        for (v, label) in [
+                            (xfm_core::TabLayout::Line, xfm_core::tr("横排连线")),
+                            (xfm_core::TabLayout::Tree, xfm_core::tr("竖向树形")),
+                            (xfm_core::TabLayout::Levels, xfm_core::tr("双层分组")),
+                        ] {
                             let owner = owner.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label).checked(vertical == v).on_click(
+                            menu =
+                                menu.item(PopupMenuItem::new(label).checked(layout == v).on_click(
                                     move |_, w, cx| {
                                         let _ =
                                             owner.update(cx, |ws, cx| ws.set_tab_layout(v, w, cx));
                                     },
-                                ),
-                            );
+                                ));
                         }
                         menu
                     }
@@ -1160,7 +1391,21 @@ pub(crate) fn render(
                         });
                     }),
             )
-        })
+        });
+    if let Some(bar) = level_bar {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .relative()
+            .child(bar)
+            .child(strip)
+            .child(line::overlay(id, Vec::new(), workspace, cx))
+            .into_any_element()
+    } else {
+        strip.into_any_element()
+    }
 }
 
 #[cfg(test)]

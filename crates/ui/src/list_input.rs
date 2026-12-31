@@ -36,10 +36,13 @@ fn in_list_content(bounds: Bounds<Pixels>, position: Point<Pixels>) -> bool {
     bounds.contains(&position) && position.x < bounds.right() - px(12.)
 }
 
-fn begin_box_selection(blank: bool, dragging_item: bool) -> bool {
-    // Windows 整行选择开启时每一列均可起拖, 关闭时由 item_hit 界定名称与空白.
-    // 排队失败,目录正在加载等原因导致的起拖失败不能被解释为框选.
-    if cfg!(windows) { blank } else { !dragging_item }
+fn begin_box_selection(box_origin: bool, dragging_item: bool) -> bool {
+    // Windows 不能把加载中或排队失败导致的文件起拖失败解释成框选
+    if cfg!(windows) {
+        box_origin
+    } else {
+        !dragging_item
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -287,6 +290,8 @@ impl Workspace {
         let index = tab.hit_index(event.position.x - bounds.left(), relative);
         let entry = tab.visible().and_then(|list| list.entry(index));
         let blank = entry.is_none() || !self.item_hit(pane, event.position);
+        // 整行可点击时, 从名称外起拖仍然框选. 松手前未移动则按正常行点击处理
+        let row_gap = !blank && self.row_drag_gap(pane, event.position);
         let active = self.file_target();
         if let Some(edit) = self
             .operations
@@ -316,8 +321,8 @@ impl Workspace {
                     path: entry.path.clone(),
                     mode: selection_mode(event.modifiers),
                 };
-                let drag =
-                    (!event.modifiers.shift && !additive(event.modifiers)).then(|| entry.clone());
+                let drag = (!row_gap && !event.modifiers.shift && !additive(event.modifiers))
+                    .then(|| entry.clone());
                 window.prevent_default();
                 cx.stop_propagation();
                 self.commit_rename_to(Some(next), window, cx);
@@ -338,7 +343,7 @@ impl Workspace {
         let tab = self.pane(pane).tab();
         // 正在读首屏或刷新时不会创建拖动候选, 只为实际命中的左键按下保留预览目标
         let reading_press = if !blank
-            && (tab.preview.is_some() || tab.navigation.pending().is_some())
+            && (row_gap || tab.preview.is_some() || tab.navigation.pending().is_some())
             && let Some(entry) = tab.preview_listing().and_then(|list| list.entry(index))
         {
             Some(crate::file_drag::PreviewPress::new(
@@ -380,12 +385,13 @@ impl Workspace {
                         )));
             let entry = tab.visible().and_then(|list| list.entry(index));
             // Windows 支持先按 Ctrl / Shift 再起拖. 未超过阈值仍交给单击多选.
-            let begin_file_drag = !blank
+            let box_origin = blank || row_gap;
+            let begin_file_drag = !box_origin
                 && can_start
                 && entry
                     .cloned()
                     .is_some_and(|entry| self.start_file_drag(pane, entry, event.position));
-            if begin_box_selection(blank, begin_file_drag) {
+            if begin_box_selection(box_origin, begin_file_drag) {
                 self.marquee = Some(Marquee {
                     target: Target::Files(pane, self.pane(pane).tab().id),
                     origin: event.position,
@@ -570,7 +576,7 @@ impl Workspace {
                 .visible()
                 .and_then(|list| list.entry(list.row_for(path)?))
         {
-            let name = entry.name.to_string_lossy();
+            let name = entry.name().to_string_lossy();
             message = format!("{name}, {message}");
         }
         self.browser.platform.mac_announce(&message, false);

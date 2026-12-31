@@ -1,6 +1,6 @@
 use gpui::{
     App, AppContext as _, Context, Corner, DismissEvent, Entity, IntoElement, MouseDownEvent,
-    ParentElement as _, Pixels, Point, Render, Styled, Subscription, Window, anchored, deferred,
+    ParentElement as _, Pixels, Point, Render, Styled, Subscription, WeakEntity, Window, anchored, deferred,
     div, prelude::FluentBuilder as _, px,
 };
 use rust_i18n::t;
@@ -13,7 +13,7 @@ use crate::{
 
 /// Context menu for mouse right clicks.
 pub(crate) struct MouseContextMenu {
-    editor: Entity<InputState>,
+    editor: WeakEntity<InputState>,
     menu: Entity<PopupMenu>,
     mouse_position: Point<Pixels>,
     open: bool,
@@ -34,8 +34,6 @@ impl InputState {
             self.move_to(offset, None, cx);
         }
 
-        self.context_menu = Some(ContextMenu::MouseContext(self.mouse_context_menu.clone()));
-
         let is_code_editor = self.mode.is_code_editor();
         if is_code_editor {
             self.handle_hover_definition(offset, window, cx);
@@ -48,7 +46,13 @@ impl InputState {
         let has_paste = is_enable && Self::paste_available(cx);
 
         let action_context = self.focus_handle.clone();
-        self.mouse_context_menu.update(cx, |this, cx| {
+        // 首次右键时再创建菜单, 只由输入框持有菜单, 避免窗口关闭后相互保活
+        let menu = match &self.context_menu {
+            Some(ContextMenu::MouseContext(menu)) => menu.clone(),
+            _ => MouseContextMenu::new(cx.weak_entity(), window, cx),
+        };
+        self.context_menu = Some(ContextMenu::MouseContext(menu.clone()));
+        menu.update(cx, |this, cx| {
             this.mouse_position = event.position;
             this.menu.update(cx, |menu, cx| {
                 let new_menu = PopupMenu::new(cx)
@@ -88,7 +92,7 @@ impl InputState {
 
 impl MouseContextMenu {
     pub(crate) fn new(
-        editor: Entity<InputState>,
+        editor: WeakEntity<InputState>,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -119,9 +123,9 @@ impl MouseContextMenu {
     #[inline]
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
-        self.editor.update(cx, |this, cx| {
-            this.focus(window, cx);
-        });
+        if let Some(editor) = self.editor.upgrade() {
+            editor.update(cx, |this, cx| this.focus(window, cx));
+        }
     }
 }
 

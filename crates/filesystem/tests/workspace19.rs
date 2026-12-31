@@ -69,7 +69,7 @@ fn folder_build_matches_unicode_wildcards_in_each_supported_scope() {
         )
         .unwrap();
         assert_eq!(hits.entries.len(), 1);
-        assert_eq!(hits.entries[0].name, "合同.mp4")
+        assert_eq!(hits.entries[0].name(), "合同.mp4")
     }
 }
 #[test]

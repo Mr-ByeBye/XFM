@@ -32,12 +32,11 @@ fn transferable(entry: &Entry, to_window: bool) -> bool {
         && !entry.symlink
         && !entry
             .details
-            .attributes
+            .attributes()
             .is_some_and(|a| a.offline || a.link)
         && !(to_window
             && entry
-                .extension
-                .as_deref()
+                .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case("gif") || s.eq_ignore_ascii_case("webp")))
 }
@@ -211,9 +210,8 @@ mod tests {
     fn only_static_network_snapshots_are_reused_when_reopening() {
         let mut item = Entry {
             path: "test.jpg".into(),
-            name: "test.jpg".into(),
             size: Some(100),
-            extension: Some("JPG".into()),
+            label: xfm_core::EntryLabel::custom("test.jpg".into(), Some("JPG".into())),
             kind: Kind::File,
             modified: None,
             hidden: false,
@@ -224,10 +222,10 @@ mod tests {
         item.symlink = true;
         assert!(!transferable(&item, false));
         item.symlink = false;
-        item.extension = Some("WebP".into());
+        item.label = xfm_core::EntryLabel::custom("test.jpg".into(), Some("WebP".into()));
         assert!(transferable(&item, false));
         assert!(!transferable(&item, true));
-        item.extension = Some("pdf".into());
+        item.label = xfm_core::EntryLabel::custom("test.jpg".into(), Some("pdf".into()));
         assert!(!transferable(&item, false));
     }
 }

@@ -561,11 +561,17 @@ impl MacWindowState {
         }
     }
 
+    fn restore_bounds(&self) -> Bounds<Pixels> {
+        // setFrameTopLeftPoint 使用外框位置, initWithContentRect 使用内容尺寸
+        // 保存时保持相同口径, 避免每次恢复都叠加一次系统标题栏高度
+        Bounds::new(self.bounds().origin, self.content_size())
+    }
+
     fn window_bounds(&self) -> WindowBounds {
         if self.is_fullscreen() {
             WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
         } else {
-            WindowBounds::Windowed(self.bounds())
+            WindowBounds::Windowed(self.restore_bounds())
         }
     }
 }
@@ -1952,7 +1958,7 @@ extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
 extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.fullscreen_restore_bounds = lock.bounds();
+    lock.fullscreen_restore_bounds = lock.restore_bounds();
 
     let min_version = NSOperatingSystemVersion::new(15, 3, 0);
 

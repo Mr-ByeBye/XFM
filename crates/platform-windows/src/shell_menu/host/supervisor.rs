@@ -241,7 +241,7 @@ impl Host {
         let (epoch, cached) = idle::take(priority, origin);
         if let Some(mut host) = cached
             && host.blocked == blocked
-            && !menu_memory_low()
+            && !xfm_platform::Platform::is_memory_low(&crate::Windows)
             && host.child.try_wait()?.is_none()
         {
             watch.reused = true;
@@ -359,7 +359,7 @@ fn run_host(
     ) && !watch.aggregate
         && !cancel.load(Ordering::Acquire)
         && owns(parent, std::process::id())
-        && !menu_memory_low()
+        && !xfm_platform::Platform::is_memory_low(&crate::Windows)
         // 临时编号只对当前弹窗有意义, 不能据此复用其他程序的 DLL
         && !matches!(priority,Some(PinnedHandler::Registered(_)))
     {
@@ -977,15 +977,4 @@ mod tests {
         assert!(read::<Event>(&mut &bytes[..], MAX_REPLY).is_err());
         assert!(read::<Event>(&mut &u32::MAX.to_le_bytes()[..], MAX_REPLY).is_err());
     }
-}
-
-fn menu_memory_low() -> bool {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut info = MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: 系统同步填充本线程持有的定长结构, 查询失败时释放空闲菜单进程
-    unsafe { GlobalMemoryStatusEx(&mut info) }.is_err()
-        || info.ullAvailPhys.min(info.ullAvailPageFile) < 512 * 1024 * 1024
 }

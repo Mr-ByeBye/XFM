@@ -93,7 +93,7 @@ impl Preview {
             && !self
                 .entry
                 .details
-                .attributes
+                .attributes()
                 .is_some_and(|a| a.offline || a.link)
             && !matches!(self.origin, Origin::Station(StationSource::Clipboard(_)))
     }

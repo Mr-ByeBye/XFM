@@ -58,33 +58,48 @@ impl<I> Payload<I> {
     }
 }
 
-pub(super) struct Cache<I>(VecDeque<(Key, Payload<I>)>);
+pub(super) struct Cache<I>(VecDeque<(Key, Payload<I>, bool)>);
 impl<I> Cache<I> {
     pub fn new() -> Self {
         Self(VecDeque::new())
     }
     pub fn get(&mut self, key: Option<&Key>) -> Option<&Payload<I>> {
         let key = key?;
-        let pos = self.0.iter().position(|(k, _)| k == key)?;
+        let pos = self.0.iter().position(|(k, _, _)| k == key)?;
         // 三项缓存中直接交换首尾会颠倒另外两项的访问顺序.
         if pos != 0 {
             let hit = self.0.remove(pos)?;
             self.0.push_front(hit);
         }
-        Some(&self.0.front()?.1)
+        let hit = self.0.front_mut()?;
+        hit.2 = false;
+        Some(&hit.1)
     }
     pub fn insert(&mut self, key: Key, item: Payload<I>) {
         let size = item.size();
         if size > LIMIT {
             return;
         }
-        self.0.retain(|(k, _)| k != &key);
+        self.0.retain(|(k, _, _)| k != &key);
         while self.0.len() >= COUNT
-            || self.0.iter().map(|(_, v)| v.size()).sum::<usize>() > LIMIT - size
+            || self.0.iter().map(|(_, v, _)| v.size()).sum::<usize>() > LIMIT - size
         {
             self.0.pop_back();
         }
-        self.0.push_front((key, item));
+        self.0.push_front((key, item, false));
+    }
+
+    pub fn prefetch(&mut self, key: Key, item: Payload<I>) {
+        if item.size() <= LIMIT {
+            self.insert(key, item);
+            if let Some(entry) = self.0.front_mut() {
+                entry.2 = true;
+            }
+        }
+    }
+
+    pub fn shrink(&mut self, all: bool) {
+        self.0.retain(|(_, _, ahead)| !all && !ahead);
     }
 }
 
@@ -126,6 +141,19 @@ mod tests {
         );
         assert!(Key::image(false, "png", 1500, &[1]).is_none());
         assert!(Key::document(false, "md", &[1]).is_none());
+    }
+    #[test]
+    fn idle_trim_retains_only_used_frames_until_deep_trim() {
+        let mut c = Cache::new();
+        c.insert(key(1), frame(256));
+        c.prefetch(key(2), frame(256));
+        c.prefetch(key(3), frame(256));
+        assert!(c.get(Some(&key(2))).is_some());
+        c.shrink(false);
+        assert_eq!(c.0.len(), 2);
+        assert!(c.get(Some(&key(3))).is_none());
+        c.shrink(true);
+        assert!(c.0.is_empty());
     }
     #[test]
     fn reuse_evicts_least_recent_and_bounds_payload() {

@@ -65,7 +65,16 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if weak
-                    .update(cx, |this, cx| this.check_portable_devices(false, cx))
+                    .update(cx, |this, cx| {
+                        this.check_portable_devices(false, cx);
+                        if !this.privacy.active()
+                            && this.desktop.view.drive_label != xfm_core::DriveLabel::Letter
+                            && this.browser.drives.label_epoch
+                                != this.browser.platform.device_epoch()
+                        {
+                            this.refresh_drive_labels(cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;

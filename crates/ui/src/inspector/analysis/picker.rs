@@ -432,8 +432,7 @@ mod tests {
                 Directory {
                     entries: vec![Entry {
                         path: path.clone(),
-                        name: "Test".into(),
-                        extension: None,
+                        label: Default::default(),
                         kind,
                         hidden: false,
                         symlink,

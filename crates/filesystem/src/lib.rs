@@ -71,11 +71,7 @@ fn entry_details(meta: &fs::Metadata, hidden: bool) -> xfm_core::EntryDetails {
             ..attributes
         }
     };
-    xfm_core::EntryDetails {
-        created: meta.created().ok(),
-        accessed: meta.accessed().ok(),
-        attributes: Some(attributes),
-    }
+    xfm_core::EntryDetails::new(meta.created().ok(), meta.accessed().ok(), attributes)
 }
 
 pub fn resolve_typed(base: &Path, input: &str) -> io::Result<PathBuf> {
@@ -178,7 +174,6 @@ fn read_standard(
         };
 
         let path = item.path();
-        let name = item.file_name();
         let metadata = item.metadata().ok();
         let file_type = metadata
             .as_ref()
@@ -206,14 +201,13 @@ fn read_standard(
                 .as_ref()
                 .map(|meta| entry_details(meta, hidden))
                 .unwrap_or_default(),
-            extension: path.extension().map(ToOwned::to_owned),
+            label: Default::default(),
             size: metadata
                 .as_ref()
                 .filter(|meta| meta.is_file())
                 .map(fs::Metadata::len),
             modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
             path,
-            name,
             kind,
             symlink,
         });

@@ -61,7 +61,7 @@ impl Listing {
                 .collect();
             order.sort_by_key(|&i| {
                 entries[i]
-                    .name
+                    .name()
                     .to_str()
                     .and_then(|s| pos.get(s))
                     .copied()
@@ -157,8 +157,7 @@ fn rules_preserve_source_rows_and_append_new_entries() {
                     .iter()
                     .map(|s| Entry {
                         path: PathBuf::from(s),
-                        name: (*s).into(),
-                        extension: None,
+                        label: Default::default(),
                         kind: xfm_core::Kind::File,
                         details: Default::default(),
                         symlink: false,

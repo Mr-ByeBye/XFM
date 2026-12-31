@@ -3,11 +3,12 @@ use crate::{marks::COLORS, tab::path_title, tab_strip::groups::color};
 use gpui_component::button::{Button, ButtonVariants};
 
 pub(super) struct State {
-    pub groups: Vec<TabGroup>,
-    pub index: usize,
+    pub name: String,
+    pub parent: gpui::AnyWindowHandle,
+    saved: bool,
 }
 
-// 组管理窗口使用独立快照, 编辑操作按组名核对主窗口中的记录
+// 管理器不保留全量快照. 只保存选择, 列表每次从主窗口的当前注册表读取
 pub(super) fn open(
     main: &Workspace,
     id: PaneId,
@@ -17,16 +18,12 @@ pub(super) fn open(
 ) {
     let p = main.palette;
     let owner = cx.weak_entity();
-    let index = main
-        .tab_groups
-        .iter()
-        .position(|g| g.name == selected.unwrap_or(&main.pane(id).tab().group))
-        .unwrap_or_default();
-    let state = cx.new(|_| State {
-        groups: main.tab_groups.clone(),
-        index,
-    });
     let parent = w.window_handle();
+    let state = cx.new(|_| State {
+        name: selected.unwrap_or(&main.pane(id).tab().group).to_owned(),
+        parent,
+        saved: false,
+    });
     crate::tool_window::open(
         "group-manager",
         "管理标签页组",
@@ -37,26 +34,61 @@ pub(super) fn open(
         move |_, cx| {
             crate::tool_window::content(
                 move |w, cx| {
+                    let Some(workspace) = owner.upgrade() else {
+                        return div();
+                    };
+                    let main = workspace.read(cx);
+                    if main.privacy.active() {
+                        return div();
+                    }
                     let current = state.read(cx);
-                    let header = div()
+                    let occupied = main.open_groups(id);
+                    let groups = &main.tab_groups;
+                    let open_count = groups
+                        .iter()
+                        .filter(|g| occupied.contains_key(g.name.as_str()))
+                        .count();
+                    let mut header = div()
                         .id("group-title")
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .child(icon("folder").text_color(p.accent))
                         .child(xfm_core::tr("管理标签页组"))
-                        .child(
-                            div()
-                                .text_color(p.muted)
-                                .text_size(theme::SMALL_TEXT)
-                                .child(xfm_core::i18n::render(
-                                    "{} 个组",
-                                    &[format!("{}", current.groups.len())],
-                                )),
+                        .child(div().flex_1());
+                    for (saved, label, count) in [
+                        (false, xfm_core::tr("已打开"), open_count),
+                        (true, xfm_core::tr("未打开"), groups.len() - open_count),
+                    ] {
+                        let state = state.clone();
+                        header = header.child(
+                            Button::new(label)
+                                .small()
+                                .label(format!("{label}  {count}"))
+                                .when(saved == current.saved, |b| b.primary())
+                                .on_click(move |_, w, cx| {
+                                    state.update(cx, |s, cx| {
+                                        if s.saved != saved {
+                                            s.saved = saved;
+                                            s.name.clear();
+                                            cx.notify();
+                                        }
+                                    });
+                                    w.refresh();
+                                }),
                         );
+                    }
+                    let visible = groups
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| occupied.contains_key(g.name.as_str()) != current.saved);
+                    let selected = visible
+                        .clone()
+                        .find(|(_, g)| g.name == current.name)
+                        .or_else(|| visible.clone().next());
                     let height = (w.viewport_size().height - px(115.)).max(px(164.));
                     let dialog = div().flex().flex_col().gap(px(9.)).child(header);
-                    let Some(group) = current.groups.get(current.index) else {
+                    let Some((index, group)) = selected else {
                         return dialog.child(
                             div()
                                 .h(height)
@@ -64,7 +96,13 @@ pub(super) fn open(
                                 .items_center()
                                 .justify_center()
                                 .text_color(p.muted)
-                                .child(xfm_core::tr("暂无标签页组, 右键标签页即可新建")),
+                                .child(if current.saved {
+                                    xfm_core::tr("没有未打开的标签页组")
+                                } else if groups.is_empty() {
+                                    xfm_core::tr("暂无标签页组, 右键标签页即可新建")
+                                } else {
+                                    xfm_core::tr("当前没有打开的组, 可从未打开列表恢复")
+                                }),
                         );
                     };
                     let mut list = div()
@@ -77,8 +115,12 @@ pub(super) fn open(
                         .border_r_1()
                         .border_color(p.border)
                         .p(px(5.));
-                    for (i, g) in current.groups.iter().enumerate() {
-                        let active = i == current.index;
+                    for (i, g) in visible {
+                        let active = i == index;
+                        let row_name = g.name.clone();
+                        let count = occupied
+                            .get(g.name.as_str())
+                            .map_or(g.tabs.len(), |(_, n)| *n);
                         let state = state.clone();
                         list = list.child(
                             div()
@@ -104,11 +146,11 @@ pub(super) fn open(
                                     div()
                                         .text_color(p.muted)
                                         .text_size(theme::SMALL_TEXT)
-                                        .child(g.tabs.len().to_string()),
+                                        .child(count.to_string()),
                                 )
                                 .on_click(move |_, w, cx| {
                                     state.update(cx, |s, cx| {
-                                        s.index = i;
+                                        s.name.clone_from(&row_name);
                                         cx.notify();
                                     });
                                     w.refresh();
@@ -122,7 +164,6 @@ pub(super) fn open(
                             group.color == tint || (group.color == TabColor::Default && i == 0);
                         let name = group.name.clone();
                         let owner = owner.clone();
-                        let state = state.clone();
                         swatches = swatches.child(
                             div()
                                 .id(("tint", i))
@@ -149,10 +190,6 @@ pub(super) fn open(
                                                 main.tab_groups.iter_mut().find(|g| g.name == name)
                                             {
                                                 g.color = tint;
-                                                state.update(cx, |s, cx| {
-                                                    s.groups[s.index].color = tint;
-                                                    cx.notify();
-                                                });
                                                 main.remember(w);
                                                 cx.notify();
                                             }
@@ -179,9 +216,66 @@ pub(super) fn open(
                                 .truncate()
                                 .child(group.name.clone()),
                         )
+                        .child(
+                            div()
+                                .text_size(theme::SMALL_TEXT)
+                                .text_color(p.muted)
+                                .child(format!("{}  {}", xfm_core::tr("已保存"), group.tabs.len())),
+                        )
                         .child(swatches);
+                    use xfm_core::GroupPosition;
+                    let mut placement = div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::GAP)
+                        .px(theme::INSET)
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(p.muted)
+                                .child(xfm_core::tr("分组位置")),
+                        );
+                    for (key, label, position) in [
+                        ("free", "自由排列", GroupPosition::Free),
+                        ("start", "固定在前", GroupPosition::Start),
+                        ("end", "固定在后", GroupPosition::End),
+                    ] {
+                        let owner = owner.clone();
+                        let name = group.name.clone();
+                        placement = placement.child(
+                            Button::new(key)
+                                .small()
+                                .label(xfm_core::tr(label))
+                                .when(group.position == position, |b| b.primary())
+                                .on_click(move |_, w, cx| {
+                                    let _ = crate::tool_window::with_main(
+                                        parent,
+                                        &owner,
+                                        cx,
+                                        |main, w, cx| {
+                                            if let Some(g) =
+                                                main.tab_groups.iter_mut().find(|g| g.name == name)
+                                                && g.position != position
+                                            {
+                                                g.position = position;
+                                                for target in &main.tab_targets {
+                                                    target.borrow_mut().active_tab = None;
+                                                }
+                                                main.remember(w);
+                                                cx.notify();
+                                            }
+                                        },
+                                    );
+                                    w.refresh();
+                                }),
+                        );
+                    }
                     let mut contents = div()
-                        .id(("group-folders", current.index))
+                        .id(("group-folders", index))
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll();
@@ -236,7 +330,12 @@ pub(super) fn open(
                                                 .truncate()
                                                 .text_size(theme::SMALL_TEXT)
                                                 .text_color(p.muted)
-                                                .child(tab.path.display().to_string()),
+                                                .child(
+                                                    xfm_filesystem::operation_display_path(
+                                                        &tab.path,
+                                                    )
+                                                    .into_owned(),
+                                                ),
                                         ),
                                 )
                                 .when(i == group.current, |b| {
@@ -266,6 +365,7 @@ pub(super) fn open(
                                 .flex_col()
                                 .bg(p.canvas)
                                 .child(title)
+                                .child(placement)
                                 .child(contents),
                         );
                     let mut footer = div()
@@ -275,6 +375,9 @@ pub(super) fn open(
                         .items_center()
                         .gap(theme::GAP)
                         .w_full();
+                    let target = occupied
+                        .get(group.name.as_str())
+                        .map_or(id, |(pane, _)| *pane);
                     for (label, edit) in [
                         (xfm_core::tr("重命名"), Edit::Rename(group.name.clone())),
                         (
@@ -288,7 +391,13 @@ pub(super) fn open(
                         footer = footer.child(Button::new(label).label(label).on_click(
                             move |_, w, cx| {
                                 let _ = owner.update(cx, |main, cx| {
-                                    main.prompt_tab(id, edit.clone(), Some(state.clone()), w, cx)
+                                    main.prompt_tab(
+                                        target,
+                                        edit.clone(),
+                                        Some(state.clone()),
+                                        w,
+                                        cx,
+                                    )
                                 });
                             },
                         ));
@@ -299,15 +408,27 @@ pub(super) fn open(
                         footer.child(div().flex_1()).child(
                             Button::new("group-open")
                                 .primary()
-                                .label(xfm_core::tr("打开组"))
+                                .label(if current.saved {
+                                    xfm_core::tr("打开组")
+                                } else {
+                                    xfm_core::tr("切换到此组")
+                                })
                                 .on_click(move |_, w, cx| {
-                                    w.remove_window();
-                                    let _ = crate::tool_window::with_main(
+                                    let opened = crate::tool_window::with_main(
                                         parent,
                                         &open,
                                         cx,
-                                        |main, w, cx| main.open_tab_group(id, &name, w, cx),
+                                        |main, w, cx| {
+                                            let pane = [id, id.other()]
+                                                .into_iter()
+                                                .find(|&slot| main.has_group_in(slot, &name))
+                                                .unwrap_or(id);
+                                            main.open_tab_group(pane, &name, w, cx)
+                                        },
                                     );
+                                    if opened.is_some() {
+                                        w.remove_window();
+                                    }
                                 }),
                         ),
                     )

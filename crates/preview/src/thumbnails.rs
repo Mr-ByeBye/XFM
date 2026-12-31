@@ -13,6 +13,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use xfm_core::ThumbnailSettings;
 use xfm_filesystem::preview::thumbs::{self, Catalog, Key};
@@ -23,6 +24,9 @@ mod jobs;
 pub use jobs::{Quality, Tile};
 type Bitmap = (RgbaImage, (u32, u32));
 const MIB: usize = 1024 * 1024;
+const HOT_BYTES: usize = 4 * MIB;
+const COOL: Duration = Duration::from_secs(30);
+const EXPIRE: Duration = Duration::from_secs(120);
 
 fn key(path: &Path, stamp: FileStamp, remote: bool) -> Key {
     let mut hash = Sha256::new();
@@ -70,12 +74,14 @@ struct Ram {
     files: HashMap<Key, (u64, Shared)>,
     bytes: usize,
     clock: u64,
+    last_use: Option<Instant>,
 }
 impl Ram {
     fn get(&mut self, key: &Key) -> Option<Shared> {
         let (t, b) = self.files.get_mut(key)?;
         self.clock = self.clock.wrapping_add(1);
         *t = self.clock;
+        self.last_use = Some(Instant::now());
         Some(b.clone())
     }
     fn insert(&mut self, k: Key, img: Shared, cap: usize) {
@@ -102,6 +108,32 @@ impl Ram {
         self.clock = self.clock.wrapping_add(1);
         self.files.insert(k, (self.clock, img));
         self.bytes += size;
+        self.last_use = Some(Instant::now());
+    }
+
+    fn reclaim(&mut self, now: Instant, low: bool) -> Option<Duration> {
+        let idle = now.saturating_duration_since(self.last_use?);
+        if low || idle >= EXPIRE {
+            *self = Self::default();
+            return None;
+        }
+        if idle < COOL {
+            return Some(COOL - idle);
+        }
+        if self.bytes > HOT_BYTES {
+            // 一次按最近使用顺序收缩, 避免逐项扫描整张表
+            let mut ages: Vec<_> = self.files.iter().map(|(k, (t, _))| (*t, *k)).collect();
+            ages.sort_unstable_by_key(|entry| entry.0);
+            for (_, key) in ages {
+                if self.bytes <= HOT_BYTES {
+                    break;
+                }
+                if let Some((_, img)) = self.files.remove(&key) {
+                    self.bytes -= img.0.len();
+                }
+            }
+        }
+        Some(EXPIRE - idle)
     }
 }
 
@@ -151,6 +183,7 @@ pub struct Store {
     options: Mutex<ThumbnailSettings>,
     generation: Arc<AtomicU64>,
     ram: Mutex<Ram>,
+    wake: (Sender<()>, Receiver<()>),
     failed: Arc<AtomicBool>,
     clearing: AtomicBool,
     writer: OnceLock<Option<Sender<Write>>>,
@@ -168,6 +201,7 @@ impl Store {
             options: Mutex::new(settings.bounded()),
             generation: Default::default(),
             ram: Default::default(),
+            wake: async_channel::bounded(1),
             failed: Default::default(),
             clearing: Default::default(),
             writer: Default::default(),
@@ -178,6 +212,33 @@ impl Store {
     }
     pub fn disk_error(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+    // 缓存由工作区共享, 不能随预览窗口关闭而取消回收. 等待时只持弱引用
+    pub fn idle_cleanup<F: Future<Output = ()>, D: Fn(Duration) -> F>(
+        self: &Arc<Self>,
+        delay: D,
+    ) -> impl Future<Output = ()> + use<F, D> {
+        let weak = Arc::downgrade(self);
+        let wake = self.wake.1.clone();
+        async move {
+            while wake.recv().await.is_ok() {
+                while let Some(wait) = weak.upgrade().and_then(|store| {
+                    let low = store.platform.is_memory_low();
+                    store.ram.lock().ok()?.reclaim(Instant::now(), low)
+                }) {
+                    // 重新超过热缓存预算时提前唤醒, 后续命中只更新时间
+                    futures_lite::future::or(delay(wait), async {
+                        let _ = wake.recv().await;
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+    pub fn release_pressure(&self) {
+        if let Ok(mut ram) = self.ram.try_lock() {
+            *ram = Ram::default();
+        }
     }
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -301,7 +362,12 @@ impl Store {
             && let Ok(mut cache) = self.ram.lock()
             && self.generation() == token
         {
+            let before = cache.bytes;
             cache.insert(k, img.clone(), settings.memory_mib as usize * MIB);
+            if (before == 0 && cache.bytes != 0) || (before <= HOT_BYTES && cache.bytes > HOT_BYTES)
+            {
+                let _ = self.wake.0.try_send(());
+            }
         }
         // 丢弃写入队列积压的图, 禁止把磁盘压缩延迟传给浏览线程.
         if save
@@ -356,6 +422,31 @@ mod tests {
         ram.insert([3; 32], frame(128), cap);
         assert_eq!(ram.bytes, cap);
         assert!(ram.get(&[2; 32]).is_none());
+    }
+    #[test]
+    fn idle_reclaim_preserves_recent_hits_and_resets_after_reuse() {
+        let mut ram = Ram::default();
+        for id in 0..10 {
+            ram.insert([id; 32], frame(512), 8 * MIB);
+        }
+        let visible = ram.get(&[0; 32]).unwrap();
+        let used = ram.last_use.unwrap();
+        assert_eq!(ram.reclaim(used, false), Some(COOL));
+        assert_eq!(ram.bytes, 5 * MIB);
+        assert_eq!(ram.reclaim(used + COOL, false), Some(EXPIRE - COOL));
+        assert_eq!(ram.bytes, HOT_BYTES);
+        assert!(ram.files.contains_key(&[0; 32]));
+        assert!(!ram.files.contains_key(&[1; 32]));
+        assert!(ram.get(&[9; 32]).is_some());
+        let last = ram.last_use.unwrap();
+        assert_eq!(ram.reclaim(last, false), Some(COOL));
+        assert_eq!(ram.reclaim(last + EXPIRE, false), None);
+        assert!(ram.files.is_empty());
+        assert_eq!(ram.bytes, 0);
+        assert_eq!(long(&visible), 512);
+        ram.insert([0; 32], visible, MIB);
+        assert_eq!(ram.reclaim(Instant::now(), true), None);
+        assert_eq!(ram.bytes, 0);
     }
     #[test]
     fn version_identity_and_access_scope_are_in_cache_key() {

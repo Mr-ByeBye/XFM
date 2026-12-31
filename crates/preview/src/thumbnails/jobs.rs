@@ -75,7 +75,7 @@ impl Store {
                 return;
             }
             let image = album.images.get(index).and_then(|entry| {
-                let ext = entry.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+                let ext = entry.extension()?.to_str()?.to_ascii_lowercase();
                 if !album.remote && crate::font::supports(&entry.path) {
                     return album.read_child(
                         store.platform.as_ref(),
@@ -100,7 +100,8 @@ impl Store {
                     max,
                     cancelled,
                     |file, stamp| {
-                        store.resolve(
+                        store.resolve_tile(
+                            true,
                             file,
                             Input {
                                 path: &entry.path,
@@ -124,6 +125,15 @@ impl Store {
     }
     pub(super) fn resolve(
         &self,
+        file: &mut File,
+        input: Input<'_>,
+        cancel: impl Fn() -> bool,
+    ) -> Option<Tile> {
+        self.resolve_tile(false, file, input, cancel)
+    }
+    fn resolve_tile(
+        &self,
+        wall: bool,
         file: &mut File,
         input: Input<'_>,
         cancel: impl Fn() -> bool,
@@ -181,7 +191,8 @@ impl Store {
         if cancel() {
             return None;
         }
-        if share && final_size {
+        // 大图由照片墙持有, 默认不再向共享缓存复制第二份. 开启磁盘缓存时保留写入流程
+        if share && final_size && (!wall || settings.disk || bitmap.0.len() <= 128 * 1024) {
             self.remember(k, Arc::new(bitmap.clone()), settings, token, true);
         }
         Some(Tile {
@@ -295,7 +306,7 @@ impl Store {
         if !crate::is_image(&entry) || !(1..=512).contains(&edge) {
             return None;
         }
-        let ext = entry.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+        let ext = entry.extension()?.to_str()?.to_ascii_lowercase();
         let queue = self.queues.fast.get_or_init(|| workers(3)).as_ref()?;
         let (tx, rx) = async_channel::bounded(1);
         let generation = self.generation();
@@ -366,8 +377,7 @@ mod tests {
         let bytes: Arc<[u8]> = data.into_inner().into();
         let entry = xfm_core::Entry {
             path: "virtual/clipboard.png".into(),
-            name: "clipboard.png".into(),
-            extension: Some("png".into()),
+            label: Default::default(),
             kind: xfm_core::Kind::File,
             symlink: false,
             hidden: false,

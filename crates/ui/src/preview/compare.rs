@@ -10,8 +10,7 @@ use xfm_core::{Kind, tr};
 use xfm_preview::document::compare::{Diff, LIMIT};
 
 fn ext(item: &Entry) -> String {
-    item.extension
-        .as_deref()
+    item.extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -32,7 +31,10 @@ pub(super) fn eligible(left: &Entry, right: &Entry) -> bool {
     let usable = |item: &Entry| {
         !item.symlink
             && item.path.is_absolute()
-            && !item.details.attributes.is_some_and(|a| a.link || a.offline)
+            && !item
+                .details
+                .attributes()
+                .is_some_and(|a| a.link || a.offline)
     };
     if !usable(left) || !usable(right) || left.kind != right.kind {
         return false;
@@ -537,7 +539,7 @@ impl Render for Pair {
             .border_color(p.border);
         for side in self.order() {
             let entry = &self.side[side].read(cx).entry;
-            let label = entry.name.to_string_lossy().into_owned();
+            let label = entry.name().to_string_lossy().into_owned();
             header = header.child(
                 div()
                     .flex()

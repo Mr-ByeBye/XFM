@@ -141,6 +141,7 @@ const REVEAL: usize = 0x58464d28;
 const HOME: usize = 0x58464d29;
 const DRIVES: usize = 0x58464d2a;
 const TRASH: usize = 0x58464d2b;
+const WIN_E: usize = 0x58464d2c;
 const HOTKEY_A: i32 = 0x5841;
 const HOTKEY_B: i32 = 0x5842;
 const MAX_UNITS: usize = 32767;
@@ -149,6 +150,7 @@ fn forward(window: HWND, target: &ExternalTarget) -> bool {
     let (code, mut data): (usize, Vec<u16>) = match target {
         ExternalTarget::Folder(path) => (OPEN_FOLDER, path.as_os_str().encode_wide().collect()),
         ExternalTarget::Computer => (OPEN_COMPUTER, vec![0]),
+        ExternalTarget::WinE => (WIN_E, vec![0]),
         ExternalTarget::Navigate(path) => (NAVIGATE, path.as_os_str().encode_wide().collect()),
         ExternalTarget::Tab(path) => (NEW_TAB, path.as_os_str().encode_wide().collect()),
         ExternalTarget::Reveal(path) => (REVEAL, path.as_os_str().encode_wide().collect()),
@@ -211,6 +213,7 @@ fn decode_target(code: usize, data: &[u16]) -> Option<ExternalTarget> {
     match code {
         OPEN_FOLDER => decode_path(data).map(ExternalTarget::Folder),
         OPEN_COMPUTER if data == [0] => Some(ExternalTarget::Computer),
+        WIN_E if data == [0] => Some(ExternalTarget::WinE),
         NAVIGATE => decode_path(data).map(ExternalTarget::Navigate),
         NEW_TAB => decode_path(data).map(ExternalTarget::Tab),
         REVEAL => decode_path(data)
@@ -340,7 +343,7 @@ unsafe extern "system" fn events(
             return LRESULT(0);
         } else if msg == WM_COPYDATA && lp.0 != 0 {
             let packet = &*(lp.0 as *const COPYDATASTRUCT);
-            if matches!(packet.dwData, OPEN_FOLDER..=TRASH) {
+            if matches!(packet.dwData, OPEN_FOLDER..=WIN_E) {
                 let n = packet.cbData as usize;
                 if packet.lpData.is_null() || !n.is_multiple_of(2) || n > MAX_UNITS * 2 {
                     return LRESULT(0);
@@ -370,7 +373,9 @@ fn computer_is_an_explicit_request_only() {
         decode_target(OPEN_COMPUTER, &[0]),
         Some(ExternalTarget::Computer)
     );
+    assert_eq!(decode_target(WIN_E, &[0]), Some(ExternalTarget::WinE));
     for data in [&[][..], &[1], &[0, 0]] {
+        assert!(decode_target(WIN_E, data).is_none());
         assert!(decode_target(OPEN_COMPUTER, data).is_none());
     }
     assert!(decode_target(OPEN_FOLDER, &[0]).is_none());

@@ -27,7 +27,7 @@ use crate::input::movement::MoveDirection;
 use crate::input::{
     HoverDefinition, Lsp, Position,
     element::RIGHT_MARGIN,
-    popovers::{ContextMenu, DiagnosticPopover, HoverPopover, MouseContextMenu},
+    popovers::{ContextMenu, DiagnosticPopover, HoverPopover},
     search::{self, SearchPanel},
     text_wrapper::LineLayout,
 };
@@ -312,7 +312,6 @@ pub struct InputState {
     diagnostic_popover: Option<Entity<DiagnosticPopover>>,
     /// Completion/CodeAction context menu
     pub(super) context_menu: Option<ContextMenu>,
-    pub(super) mouse_context_menu: Entity<MouseContextMenu>,
     /// A flag to indicate if we are currently inserting a completion item.
     pub(super) completion_inserting: bool,
     pub(super) hover_popover: Option<Entity<HoverPopover>>,
@@ -369,7 +368,6 @@ impl InputState {
         ];
 
         let text_style = window.text_style();
-        let mouse_context_menu = MouseContextMenu::new(cx.entity(), window, cx);
 
         Self {
             focus_handle: focus_handle.clone(),
@@ -406,7 +404,6 @@ impl InputState {
             lsp: Lsp::default(),
             diagnostic_popover: None,
             context_menu: None,
-            mouse_context_menu,
             completion_inserting: false,
             hover_popover: None,
             hover_definition: HoverDefinition::default(),
@@ -786,6 +783,11 @@ impl InputState {
         self.text_wrapper.set_default_text(&self.text);
         self._pending_update = true;
         self
+    }
+
+    /// 组词期间弹窗不得把输入法的确认键当作表单提交
+    pub fn is_composing(&self) -> bool {
+        self.ime_marked_range.is_some()
     }
 
     /// Return the value of the input field.

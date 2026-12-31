@@ -530,7 +530,10 @@ impl Workspace {
                                         .px_2()
                                         .when(i % 2 == 0, |d| d.bg(p.alternate))
                                         .truncate()
-                                        .child(source.display().to_string()),
+                                        .child(
+                                            xfm_filesystem::operation_display_path(source)
+                                                .into_owned(),
+                                        ),
                                 )
                             })
                             .collect()
@@ -542,7 +545,7 @@ impl Workspace {
                         .child(operation_field(
                             p,
                             "目标",
-                            plan.parent.display().to_string(),
+                            xfm_filesystem::operation_display_path(&plan.parent).into_owned(),
                         ))
                         .child(
                             div()

@@ -101,15 +101,12 @@ fn clipboard_text(data: &PhotoInfo, key: Option<&str>) -> Option<String> {
 }
 
 fn supports_exif(item: &Entry) -> bool {
-    item.extension
-        .as_deref()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "jpe" | "tif" | "tiff" | "png" | "webp"
-            )
-        })
+    item.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "jpe" | "tif" | "tiff" | "png" | "webp"
+        )
+    })
 }
 
 impl Preview {
@@ -469,7 +466,7 @@ impl Preview {
 
         let item = self.displayed_entry();
         let name = if full {
-            item.name.to_string_lossy().into_owned()
+            item.name().to_string_lossy().into_owned()
         } else {
             "EXIF".to_owned()
         };

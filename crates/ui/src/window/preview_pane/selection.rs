@@ -195,6 +195,15 @@ pub(in crate::window) struct PaneState {
     pub(super) viewer: Option<Entity<Preview>>,
     source: Option<Source>,
     pending: Option<Task<()>>,
+    last_change: Option<std::time::Instant>,
+}
+
+fn selection_delay(single: bool, since: Option<Duration>) -> u32 {
+    if single && since.is_none_or(|d| d >= Duration::from_millis(150)) {
+        16
+    } else {
+        80
+    }
 }
 
 impl PaneState {
@@ -246,6 +255,19 @@ impl Workspace {
     pub(crate) fn pane_preview_item<'a>(&self, cx: &'a App) -> Option<&'a Preview> {
         self.preview_pane.current(cx)?;
         Some(self.preview_pane.viewer.as_ref()?.read(cx))
+    }
+
+    pub(crate) fn refresh_preview_folder(
+        &self,
+        path: &std::path::Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(v) = &self.preview_pane.viewer
+            && self.preview_pane.current(cx).is_some()
+        {
+            v.update(cx, |v, cx| v.refresh_folder(path, w, cx));
+        }
     }
 
     pub(crate) fn keep_locked_preview(&self) -> bool {
@@ -436,7 +458,10 @@ impl Workspace {
         self.preview_pane.zip_prompted = None;
         if let Some(viewer) = &self.preview_pane.viewer {
             let single = matches!(self.preview_pane.content, Content::Single);
-            viewer.update(cx, |v, cx| v.pane_preferences(self, single, win, cx));
+            viewer.update(cx, |v, cx| {
+                v.pane_preferences(self, single, win, cx);
+                v.hover_folder(self.preview_drag_path(), cx);
+            });
         }
         if self.preview_pane.locked || self.file_drag.is_some() {
             return;
@@ -577,7 +602,16 @@ impl Workspace {
             self.preview_pane.content = Content::Waiting;
         }
         self.preview_pane.source = Some(next);
-        let wait = cx.background_executor().timer(Duration::from_millis(80));
+        let now = std::time::Instant::now();
+        let since = self
+            .preview_pane
+            .last_change
+            .replace(now)
+            .map(|prev| now.duration_since(prev));
+        let delay = selection_delay(paths.len() == 1 && !retain, since);
+        let wait = cx
+            .background_executor()
+            .timer(Duration::from_millis(delay.into()));
         // 替换 Task 会取消等待和旧的回填. 只在停下后查找行或统计多选, 不在绘制路径遍历大目录.
         self.preview_pane.pending = Some(cx.spawn_in(win, async move |weak, cx| {
             wait.await;
@@ -593,7 +627,7 @@ impl Workspace {
                     this.preview_pane.source = None;
                     return;
                 }
-                this.finish_pane_selection(resolved, win, cx);
+                this.finish_pane_selection(resolved, delay, win, cx);
                 cx.notify();
             });
         }));
@@ -602,6 +636,7 @@ impl Workspace {
     fn finish_pane_selection(
         &mut self,
         resolved: Resolved,
+        waited: u32,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -632,7 +667,7 @@ impl Workspace {
                     same_file(prev, &file)
                         // 本地分块阅读器自行核对追加,重写和轮转. 列表刷新不能将它重置到第一行.
                         || (prev.path == file.path && prev.kind == file.kind && !file.symlink
-                            && prev.details.attributes == file.details.attributes
+                            && prev.details.attributes() == file.details.attributes()
                             && self.pane_preview_item(cx).is_some_and(|v| v.live_text()))
                 }) {
                     return;
@@ -644,7 +679,7 @@ impl Workspace {
                     let from = Origin::List(origin.0, origin.1);
                     // 共享目录首次读取后可能收到同一选择的新元数据. 沿用阅读位置,
                     // 手动授权随原目录 ID 一同校验, 不给同名替换的目录自动授权.
-                    let position = self
+                    let mut position = self
                         .pane_preview_item(cx)
                         .filter(|v| {
                             file.kind == Kind::Directory
@@ -662,6 +697,7 @@ impl Workspace {
                                 .map(|s| s.position)
                         })
                         .unwrap_or_default();
+                    position.waited = waited;
                     viewer.update(cx, |v, cx| {
                         v.show_in_pane(from, *file, hidden, position, win, cx)
                     });
@@ -677,11 +713,18 @@ mod tests {
     use super::*;
     use xfm_core::{Directory, SelectionMode};
 
+    #[test]
+    fn isolated_selections_start_early_bursts_and_totals_wait() {
+        assert_eq!(selection_delay(true, None), 16);
+        assert_eq!(selection_delay(true, Some(Duration::from_millis(49))), 80);
+        assert_eq!(selection_delay(false, None), 80);
+        assert_eq!(selection_delay(true, Some(Duration::from_millis(200))), 16);
+    }
+
     fn file(name: &str, bytes: Option<u64>) -> Entry {
         Entry {
             path: name.into(),
-            name: name.into(),
-            extension: None,
+            label: Default::default(),
             kind: Kind::File,
             size: bytes,
             details: Default::default(),
@@ -897,7 +940,7 @@ mod tests {
         let Follow::Check(next, paths) = follow(PaneId::Left, &tab, &refreshed, Some(&old)) else {
             panic!()
         };
-        assert!(matches!(resolve(&refreshed, &paths), Resolved::One(f) if f.name == "a"));
+        assert!(matches!(resolve(&refreshed, &paths), Resolved::One(f) if f.name() == "a"));
         assert!(matches!(
             follow(PaneId::Left, &tab, &refreshed, Some(&next)),
             Follow::Keep

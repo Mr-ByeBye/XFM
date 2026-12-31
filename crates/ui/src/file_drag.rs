@@ -25,6 +25,7 @@ mod application;
 mod intent;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+mod preview_folder;
 mod tabs;
 
 #[cfg(windows)]
@@ -554,6 +555,7 @@ struct ActiveDrag {
     cursor: Point<Pixels>,
     paths: Arc<Vec<PathBuf>>,
     hover: Option<intent::Hover>,
+    folder: Option<crate::preview::FolderTarget>,
     tabs: tabs::DragTabs,
     #[cfg(target_os = "macos")]
     directories: Vec<bool>,
@@ -570,6 +572,7 @@ impl ActiveDrag {
                 cursor,
                 paths: Arc::new(vec![file.path.clone()]),
                 hover: None,
+                folder: None,
                 tabs: Default::default(),
                 #[cfg(target_os = "macos")]
                 directories: vec![matches!(file.kind, Kind::Directory | Kind::Application)],
@@ -614,6 +617,7 @@ impl ActiveDrag {
                 .map(|entry| matches!(entry.kind, Kind::Directory | Kind::Application))
                 .collect(),
             hover: None,
+            folder: None,
             tabs: Default::default(),
             files: selected
                 .iter()
@@ -801,7 +805,7 @@ impl Workspace {
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(file.name.to_string_lossy().into_owned()),
+                    .child(file.name().to_string_lossy().into_owned()),
             )
     }
 
@@ -969,6 +973,13 @@ impl Workspace {
             }
         }
         self.track_drag_tab(cursor, window, cx);
+        let folder = self
+            .file_drag
+            .as_ref()
+            .and_then(|d| self.preview_drop_at(d, cursor, window, cx));
+        if let Some(active) = self.file_drag.as_mut().and_then(|d| d.active.as_mut()) {
+            active.folder = folder;
+        }
         self.probe_drop(cursor, window, cx);
         cx.notify();
     }
@@ -1231,6 +1242,11 @@ impl Workspace {
             self.menus.cancel_press();
             return;
         }
+        if drag.active.as_ref().is_some_and(|a| a.folder.is_some()) {
+            self.finish_preview_drop(drag, cursor, window, cx);
+            cx.notify();
+            return;
+        }
         if drag.right
             || (cfg!(windows)
                 && (window.modifiers().alt
@@ -1334,46 +1350,61 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let move_files = match drag
+            let Some(intent) = drag
                 .active
                 .as_ref()
                 .map(|a| a.intent(window.modifiers(), &parent))
-            {
-                Some(intent::Intent::Auto(hint)) => {
-                    if let Some(active) = drag.active {
-                        self.auto_drop(active.into_paths(), parent, hint, window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-                Some(intent::Intent::Shortcut) => {
-                    self.shell_menu_feedback(xfm_core::tr(intent::SHORTCUT), cx);
-                    return;
-                }
-                Some(intent::Intent::Copy) => false,
-                Some(intent::Intent::Move) => true,
-                None => return,
+            else {
+                return;
             };
-            if move_files {
+            self.submit_drag(drag, pane, parent, intent, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_drag(
+        &mut self,
+        drag: FileDrag,
+        pane: PaneId,
+        parent: PathBuf,
+        intent: intent::Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let move_files = match intent {
+            intent::Intent::Auto(hint) => {
                 if let Some(active) = drag.active {
-                    self.confirm_move(active.into_paths(), parent, None, window, cx);
+                    self.auto_drop(active.into_paths(), parent, hint, window, cx);
                 }
                 cx.notify();
                 return;
             }
-            let title = if pane == drag.source.pane {
-                xfm_core::i18n::render("复制到{}", &[parent.display().to_string()])
-            } else {
-                let direction = format!(
-                    "{} -> {}",
-                    drag.source.pane.label(self.stacked),
-                    pane.label(self.stacked)
-                );
-                xfm_core::i18n::render("复制 {title}", &[direction])
-            };
-            if let Some(operation) = drag.copy_to(parent) {
-                self.start_file_task(operation, title, window, cx);
+            intent::Intent::Shortcut => {
+                self.shell_menu_feedback(xfm_core::tr(intent::SHORTCUT), cx);
+                return;
             }
+            intent::Intent::Copy => false,
+            intent::Intent::Move => true,
+        };
+        if move_files {
+            if let Some(active) = drag.active {
+                self.confirm_move(active.into_paths(), parent, None, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let title = if pane == drag.source.pane {
+            xfm_core::i18n::render("复制到{}", &[parent.display().to_string()])
+        } else {
+            let direction = format!(
+                "{} -> {}",
+                drag.source.pane.label(self.stacked),
+                pane.label(self.stacked)
+            );
+            xfm_core::i18n::render("复制 {title}", &[direction])
+        };
+        if let Some(operation) = drag.copy_to(parent) {
+            self.start_file_task(operation, title, window, cx);
         }
         cx.notify();
     }
@@ -1574,6 +1605,9 @@ impl Workspace {
             return None;
         }
         let source = self.live_drag_source(drag)?;
+        if let Some(folder) = &drag.active.as_ref()?.folder {
+            return Some((source.pane, folder.path.clone()));
+        }
         if drag.active.as_ref()?.tabs.over.is_some() {
             let target = self.folder_tab_at(cursor)?;
             return drag
@@ -1876,8 +1910,7 @@ mod tests {
             },
             file: Entry {
                 path: "from/report.txt".into(),
-                name: "report.txt".into(),
-                extension: Some("txt".into()),
+                label: Default::default(),
                 kind: Kind::File,
                 symlink: false,
                 hidden: false,
@@ -1894,14 +1927,11 @@ mod tests {
         let mut tab = DirectoryTab::new(1, "from".into());
         let mut folder = pending_drag().file;
         folder.kind = Kind::Directory;
-        folder.name = "目录".into();
-        folder.path = tab.path().join(&folder.name);
-        folder.extension = None;
+        folder.path = tab.path().join("目录");
         let mut entries = vec![folder];
         for n in (1..=11).rev() {
             let mut file = pending_drag().file;
-            file.name = format!("文件 {n}.txt").into();
-            file.path = tab.path().join(&file.name);
+            file.path = tab.path().join(format!("文件 {n}.txt"));
             entries.push(file);
         }
         tab.listing = Some(Listing::new(
@@ -1934,10 +1964,10 @@ mod tests {
         entry.symlink = true;
         assert_eq!(transfer_directory(root, Some(&entry), true), None);
         entry.symlink = false;
-        entry.details.attributes = Some(xfm_core::Attributes {
+        entry.details.set_attributes(Some(xfm_core::Attributes {
             link: true,
             ..Default::default()
-        });
+        }));
         assert_eq!(transfer_directory(root, Some(&entry), true), None);
         entry.details = Default::default();
         assert_eq!(
@@ -2056,7 +2086,7 @@ mod tests {
         ] {
             drag.update_cursor(cursor, &tab);
             let active = drag.active.as_ref().unwrap();
-            assert_eq!(active.preview[0].name, "report.txt");
+            assert_eq!(active.preview[0].name(), "report.txt");
             assert_eq!(active.cursor, cursor);
         }
     }

@@ -21,6 +21,12 @@ pub struct FileJob {
 }
 
 impl FileTask {
+    pub fn enable_review(&self) {
+        self.control.enable_review()
+    }
+    pub fn take_review(&self) -> (Vec<(std::path::PathBuf, std::path::PathBuf)>, usize) {
+        self.control.take_review()
+    }
     pub fn enable_copy_verification(&self) {
         self.control.enable_copy_verification();
     }

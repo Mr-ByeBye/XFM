@@ -197,7 +197,8 @@ impl Preview {
             .text_color(p.text)
             .text_size(theme::BODY_TEXT)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::inspector_key));
+            .on_key_down(cx.listener(Self::inspector_key))
+            .children(self.folder_bar(p, cx));
         let album = self.album_single();
         let pos = if album {
             self.wall

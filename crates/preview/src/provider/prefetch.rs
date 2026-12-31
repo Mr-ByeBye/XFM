@@ -52,12 +52,11 @@ fn candidate(entry: &Entry) -> bool {
         && !entry.symlink
         && !entry
             .details
-            .attributes
+            .attributes()
             .is_some_and(|a| a.offline || a.link)
         && matches!(entry.size, Some(n) if n > 0 && n <= IMAGE_INPUT_LIMIT as u64)
         && entry
-            .extension
-            .as_deref()
+            .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| {
                 ["png", "jpg", "jpeg", "jpe", "bmp"]
@@ -121,6 +120,9 @@ impl<I: Clone + Send + 'static> Provider<I> {
                 .spawn(move || {
                     while let Ok(batch) = rx.recv_blocking() {
                         let stale = || latest.load(Ordering::Acquire) != batch.revision;
+                        if state.platform.is_memory_low() {
+                            continue;
+                        }
                         for file in &batch.files {
                             if stale() {
                                 break;
@@ -163,7 +165,7 @@ impl<I: Clone + Send + 'static> Workers<I> {
         render: fn(RgbaImage) -> I,
         stale: impl Fn() -> bool,
     ) {
-        let Some(ext) = file.extension.as_deref().and_then(|v| v.to_str()) else {
+        let Some(ext) = file.extension().and_then(|v| v.to_str()) else {
             return;
         };
         let ext = ext.to_ascii_lowercase();
@@ -235,7 +237,7 @@ impl<I: Clone + Send + 'static> Workers<I> {
             && !stale()
             && cache.get(Some(&key)).is_none()
         {
-            cache.insert(
+            cache.prefetch(
                 key,
                 Payload::Image {
                     frame,

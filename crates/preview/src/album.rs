@@ -24,6 +24,16 @@ const BLOCK: usize = 64 * 1024;
 const MAX_EDGE: u32 = 1024;
 type Bitmap = (RgbaImage, (u32, u32));
 
+pub fn local_media(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            crate::provider::supported(ext)
+                || (cfg!(windows) && crate::media::is_video(&ext.to_ascii_lowercase()))
+        })
+        || crate::font::supports(path)
+}
+
 pub fn scan(
     platform: &dyn Platform,
     folder: &Entry,
@@ -92,7 +102,7 @@ pub fn thumbnail(
     if !crate::is_image(item) {
         return None;
     }
-    let ext = item.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+    let ext = item.extension()?.to_str()?.to_ascii_lowercase();
     let limit = limit(&ext, album.remote, limit_mib);
     let edge = edge.min(MAX_EDGE);
     album.read_child(platform, index, limit, &cancel, |file, stamp| {
@@ -114,7 +124,7 @@ pub fn photo_header(
     if !crate::is_image(item) {
         return None;
     }
-    let ext = item.extension.as_deref()?.to_str()?.to_ascii_lowercase();
+    let ext = item.extension()?.to_str()?.to_ascii_lowercase();
     album.read_child(
         platform,
         index,
@@ -313,8 +323,7 @@ pub fn video(item: &Entry) -> bool {
     cfg!(windows)
         && item.kind == xfm_core::Kind::File
         && item
-            .extension
-            .as_deref()
+            .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|s| crate::media::is_video(&s.to_ascii_lowercase()))
 }

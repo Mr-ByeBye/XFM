@@ -75,8 +75,12 @@ pub(super) fn prepare(mut session: WindowSession, measure: bool) -> Option<Launc
     let except = first.as_deref() == Some("--except".as_ref());
     let detached = first.as_deref() == Some("--detach-tab".as_ref());
     let shell = detached || except || first.as_deref() == Some("--open".as_ref());
-    let computer = first.as_deref() == Some("--this-pc".as_ref());
+    let win_e = first.as_deref() == Some("--win-e".as_ref());
+    let computer = first.as_deref() == Some("--this-pc".as_ref()) || win_e;
     session.computer = computer;
+    if win_e {
+        session.navigation = Some(xfm_platform::ExternalTarget::WinE);
+    }
     let path = if login || computer {
         None
     } else if shell {
@@ -121,7 +125,9 @@ pub(super) fn prepare(mut session: WindowSession, measure: bool) -> Option<Launc
             if reuse
                 && xfm_platform_windows::Instance::for_profile(root).activate_existing(
                     true,
-                    if computer {
+                    if win_e {
+                        Some(xfm_platform::ExternalTarget::WinE)
+                    } else if computer {
                         Some(xfm_platform::ExternalTarget::Computer)
                     } else {
                         initial_path

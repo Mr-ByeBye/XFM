@@ -418,6 +418,7 @@ impl Shape {
 }
 #[derive(Default)]
 pub struct Book {
+    pub(crate) picture_budget: std::sync::OnceLock<u32>,
     pub paper: Option<Paper>,
     pub layouts: Vec<(usize, Slide)>,
     pub notes: Vec<Range<usize>>,
@@ -488,15 +489,17 @@ impl Book {
         if pixels == 0 || pixels > 16_000_000 || w.max(h) > 16384 {
             return None;
         }
-        let variants = self
-            .layouts
-            .iter()
-            .flat_map(|(_, s)| &s.shapes)
-            .filter(|s| s.picture.is_some() && s.flip != [false; 2])
-            .map(|s| (s.picture, s.flip))
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let budget = (16_000_000 / (self.pictures.len() + variants).max(1)).min(4_000_000);
+        let budget = *self.picture_budget.get_or_init(|| {
+            let variants = self
+                .layouts
+                .iter()
+                .flat_map(|(_, s)| &s.shapes)
+                .filter(|s| s.picture.is_some() && s.flip != [false; 2])
+                .map(|s| (s.picture, s.flip))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            (16_000_000 / (self.pictures.len() + variants).max(1)).min(4_000_000) as u32
+        });
         let scale = (budget as f32 / pixels as f32)
             .sqrt()
             .min(3200. / w.max(h) as f32)

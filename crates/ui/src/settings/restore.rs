@@ -32,16 +32,18 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
             v.native_icon_extensions = source.native_icon_extensions;
         }
         Category::Panels => {
-            d.view_zoom_wheel = defaults.view_zoom_wheel;
-            #[cfg(windows)]
-            {
-                d.view_keys = defaults.view_keys;
-                d.shortcuts
-                    .retain(|id, _| !crate::commands::views::is_view(id));
-            }
             v.computer_exclusive = source.computer_exclusive;
             v.tab_close = source.tab_close;
             v.vertical_tabs = source.vertical_tabs;
+            v.level_tabs = source.level_tabs;
+            v.single_tab_group = source.single_tab_group;
+            v.single_tree_group = source.single_tree_group;
+            v.tab_opening = source.tab_opening;
+            v.ghost_crumbs = source.ghost_crumbs;
+            #[cfg(windows)]
+            {
+                v.drive_label = source.drive_label;
+            }
             v.tab_sides = source.tab_sides;
             v.tab_widths = source.tab_widths;
             v.tab_outlines = source.tab_outlines;
@@ -145,7 +147,12 @@ fn reset_preferences(d: &mut DesktopPreferences, page: Category) {
         // 索引需要调用 Workspace 的切换逻辑,不能提前改偏好.
         Category::Search | Category::About => {}
         Category::Toolbar => d.quick_tools.footer = defaults.quick_tools.footer,
-        Category::Headers => {}
+        Category::Headers => {
+            d.view_zoom_wheel = defaults.view_zoom_wheel;
+            d.view_keys = defaults.view_keys;
+            d.shortcuts
+                .retain(|id, _| !crate::commands::views::is_view(id));
+        }
         Category::Menu => {
             v.menu_color_icons = source.menu_color_icons;
             v.hide_menu_icons = source.hide_menu_icons;
@@ -364,7 +371,7 @@ impl Settings {
                     Category::Dashboard => {
                         tr("仅恢复首页布局和筛选, 保留目录组合, 固定项和记录设置")
                     }
-                    Category::Panels => tr("含显示方式快捷键和树形列表, 保留按目录记忆的视图"),
+                    Category::Panels => tr("含树形列表, 保留按目录记忆的视图"),
                     Category::Keys => tr("仅恢复当前快捷键分类, 保留其他分类和工作区绑定"),
                     Category::Integration => tr("保留启动密码"),
                     Category::Search => tr("还原范围和位置, 停用网络索引, 保留原索引文件"),
@@ -421,21 +428,11 @@ impl Settings {
         use xfm_core::DeleteMode;
 
         let pending = self.confirm.filter(|c| matches!(c, Confirm::Skip(_)));
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(theme::INSET)
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("删除前确认")),
-            )
-            .when_some(pending, |d, action| {
-                d.child(self.confirmation_warning(action, main, p))
-            });
         // 确认前保留开关的实际状态. 窄窗口中两个操作按钮作为整体换行
         let controls = div()
+            .flex_none()
+            .min_w_0()
+            .max_w_full()
             .flex()
             .items_center()
             .flex_wrap()
@@ -470,12 +467,27 @@ impl Settings {
             .when_some(pending, |d, action| {
                 d.child(self.confirmation_buttons(action, false, cx))
             });
+        let Some(action) = pending else {
+            return setting_row_content(tr("删除前确认"), "", p, controls);
+        };
         div()
             .flex()
             .flex_col()
             .gap(theme::INSET)
             .p(theme::INSET)
-            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::INSET)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("删除前确认")),
+                    )
+                    .child(self.confirmation_warning(action, main, p)),
+            )
             .child(controls)
     }
 
@@ -655,6 +667,17 @@ mod tests {
     }
 
     #[test]
+    fn zoom_reset_follows_the_view_page() {
+        let mut prefs = DesktopPreferences::default();
+        let initial = prefs.view_zoom_wheel;
+        prefs.view_zoom_wheel = !initial;
+        reset_preferences(&mut prefs, Category::Panels);
+        assert_ne!(prefs.view_zoom_wheel, initial);
+        reset_preferences(&mut prefs, Category::Headers);
+        assert_eq!(prefs.view_zoom_wheel, initial);
+    }
+
+    #[test]
     fn page_restore_does_not_reset_shared_unrelated_fields() {
         let mut prefs = DesktopPreferences {
             quick_preview: false,
@@ -672,7 +695,8 @@ mod tests {
         reset_preferences(&mut prefs, Category::Panels);
         assert!(!prefs.view.full_row_selection && prefs.backup.enabled);
         assert!(!prefs.view.double_click_up);
-        #[cfg(windows)]
+        assert_eq!(prefs.shortcuts["ViewDetails"], "f9");
+        reset_preferences(&mut prefs, Category::Headers);
         assert!(!prefs.shortcuts.contains_key("ViewDetails"));
         assert_eq!(prefs.shortcuts["QuickPreview"], "f8");
         reset_preferences(&mut prefs, Category::Backup);

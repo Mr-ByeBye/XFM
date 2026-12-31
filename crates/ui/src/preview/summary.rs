@@ -18,7 +18,7 @@ fn title(entry: &Entry, p: Palette) -> Div {
                     div()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(entry.name.to_string_lossy().into_owned()),
+                        .child(entry.name().to_string_lossy().into_owned()),
                 )
                 .child(
                     div()
@@ -34,10 +34,14 @@ use crate::icons::icon;
 use gpui::{Context, uniform_list};
 use std::{ops::Range, sync::Arc};
 use xfm_platform::FileId;
+mod navigation;
+pub(crate) use navigation::FolderTarget;
+pub(super) use navigation::Parent;
 
 #[derive(Default)]
 pub(super) struct Tree {
     rows: Vec<Row>,
+    nav: Option<Box<navigation::Navigation>>,
     show_hidden: bool,
     count: usize,
 }
@@ -47,7 +51,7 @@ struct Row {
     item: Item,
 }
 enum Item {
-    Entry(Box<Entry>, Option<FileId>),
+    Entry(Arc<Entry>, Option<FileId>),
     Note(&'static str),
     Loading(Arc<()>),
 }
@@ -68,7 +72,7 @@ fn children(items: Vec<Entry>, depth: usize, hidden: bool, more: bool) -> Vec<Ro
         .into_iter()
         .map(|entry| Row {
             depth,
-            item: Item::Entry(Box::new(entry), None),
+            item: Item::Entry(Arc::new(entry), None),
         })
         .chain(note.map(|text| Row {
             depth,
@@ -86,6 +90,7 @@ impl Tree {
             ..
         } = &mut value
         {
+            self.nav = Some(Box::default());
             self.count = items.len();
             self.show_hidden = show_hidden;
             self.rows = children(std::mem::take(items), 0, *hidden, *more);
@@ -184,20 +189,8 @@ impl Preview {
             cx.notify();
             return;
         }
-        let Ok(platform) = self
-            .owner
-            .read_with(cx, |owner, _| owner.browser.platform.clone())
-        else {
-            return;
-        };
-        let mut ancestors = vec![(self.entry.path.clone(), *id)];
-        for row in &tree.rows[..i] {
-            if let Item::Entry(parent, Some(id)) = &row.item {
-                ancestors.truncate(row.depth + 1);
-                ancestors.push((parent.path.clone(), *id));
-            }
-        }
-        ancestors.truncate(depth);
+        let platform = self.platform.clone();
+        let ancestors = tree.ancestors(&self.entry.path, *id, i);
         let entry = entry.clone();
         let show_hidden = tree.show_hidden;
         let token = Arc::new(());
@@ -236,18 +229,21 @@ impl Preview {
 
 fn folder_row(tree: &Tree, i: usize, p: Palette, cx: &Context<Preview>) -> gpui::AnyElement {
     let row = &tree.rows[i];
+    let depth = row.depth.saturating_sub(tree.level());
     let line = div()
         .w_full()
         .h(theme::ROW)
         .flex()
         .items_center()
         .gap(theme::GAP)
-        .pl(px(row.depth as f32 * 15.));
+        .pl(px(depth as f32 * 15. + 4.))
+        .pr(px(16.))
+        .overflow_hidden();
     let entry = match &row.item {
         Item::Entry(entry, _) => entry,
         other => {
             return line
-                .when(row.depth > 0, |d| d.pl(px(row.depth as f32 * 15. + 18.)))
+                .pl(px(depth as f32 * 15. + 22.))
                 .text_color(p.muted)
                 .child(match other {
                     Item::Note(text) => *text,
@@ -256,34 +252,67 @@ fn folder_row(tree: &Tree, i: usize, p: Palette, cx: &Context<Preview>) -> gpui:
                 .into_any_element();
         }
     };
-    let link = entry.symlink || entry.details.attributes.is_some_and(|a| a.link);
+    let link = entry.symlink || entry.details.attributes().is_some_and(|a| a.link);
     let folder = !link && entry.kind == xfm_core::Kind::Directory;
     let detail = if link {
         xfm_core::tr("链接").into()
     } else {
         entry.size.map(format_size).unwrap_or_default()
     };
+    let shown = entry.clone();
     line.id(("folder-item", i))
-        .child(div().flex_none().w(px(14.)).when(folder, |d| {
-            d.child(
-                icon(if tree.expanded(i) { "down" } else { "chevron" })
-                    .size(px(13.))
-                    .text_color(p.muted),
-            )
-        }))
+        .when(tree.selected(entry), |d| d.bg(p.selected))
+        .when(tree.highlight(entry), |d| {
+            d.bg(p.selected).border_1().border_color(p.accent)
+        })
+        .child(
+            div()
+                .id(("folder-arrow", i))
+                .flex_none()
+                .w(px(16.))
+                .h_full()
+                .flex()
+                .items_center()
+                .when(folder, |d| {
+                    let expected = shown.clone();
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(p.inactive_selected))
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            cx.stop_propagation();
+                            if let Some(at) = this.folders.shown_index(&expected) {
+                                this.focus.focus(win);
+                                this.toggle_folder(at, cx);
+                            }
+                        }))
+                        .child(
+                            icon(if tree.expanded(i) { "down" } else { "chevron" })
+                                .size(px(13.))
+                                .text_color(p.muted),
+                        )
+                }),
+        )
         .child(file::entry(entry, p).size(px(16.)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(entry.name.to_string_lossy().into_owned()),
+                .child(entry.name().to_string_lossy().into_owned()),
         )
-        .child(div().flex_none().text_color(p.muted).child(detail))
-        .when(folder, |d| {
+        .child(
+            div()
+                .flex_none()
+                .ml(px(6.))
+                .text_color(p.muted)
+                .child(detail),
+        )
+        .when(!link, |d| {
             d.cursor_pointer()
                 .hover(|d| d.bg(p.hover))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(i, cx)))
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    cx.stop_propagation();
+                    this.open_row(&shown, win, cx)
+                }))
         })
         .into_any_element()
 }
@@ -337,29 +366,47 @@ pub(super) fn view(
         .gap(theme::INSET);
     if let Summary::Folder { more, hidden, .. } = value {
         let tree = &preview.folders;
-        let info = if *more {
+        let visible = tree.visible();
+        let info = if tree.level() > 0 {
+            let count = tree.rows[visible.clone()]
+                .iter()
+                .filter(|r| r.depth == tree.level() && matches!(r.item, Item::Entry(..)))
+                .count();
+            xfm_core::i18n::render("{} 项", &[count.to_string()])
+        } else if *more {
             xfm_core::i18n::render("首层仅显示部分项目 ({} 项)", &[format!("{}", tree.count)])
         } else if *hidden {
             xfm_core::i18n::render("首层 {} 项可见", &[format!("{}", tree.count)])
         } else {
             xfm_core::i18n::render("首层共 {} 项", &[format!("{}", tree.count)])
         };
+        let start = visible.start;
         let list = uniform_list(
             ("folder-preview", serial),
-            tree.rows.len(),
+            visible.len(),
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 range
+                    .map(|i| i + start)
                     .filter(|i| *i < this.folders.rows.len())
                     .map(|i| folder_row(&this.folders, i, p, cx))
                     .collect::<Vec<_>>()
             }),
         )
+        .when_some(tree.scroll(), |list, scroll| list.track_scroll(scroll))
         .flex_1()
         .min_h_0()
         .border_t_1()
         .border_color(p.line);
         if preview.pane.is_some() {
-            return (div().flex().flex_col().size_full().child(list), info);
+            return (
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(list)
+                    .children(preview.folder_drop_bar(p, cx)),
+                info,
+            );
         }
         return (content.h_full().child(title(entry, p)).child(list), info);
     }

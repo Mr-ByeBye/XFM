@@ -87,7 +87,7 @@ impl Index<usize> for Entries<'_> {
 pub(crate) fn expandable(file: &Entry) -> bool {
     file.kind == Kind::Directory
         && !file.symlink
-        && !file.details.attributes.is_some_and(|a| a.link)
+        && !file.details.attributes().is_some_and(|a| a.link)
 }
 
 impl Listing {
@@ -670,8 +670,7 @@ mod tests {
         let mut item = Entry {
             details: Default::default(),
             path: "folder".into(),
-            name: "folder".into(),
-            extension: None,
+            label: Default::default(),
             kind: Kind::Directory,
             symlink: false,
             hidden: false,
@@ -682,12 +681,12 @@ mod tests {
         item.symlink = true;
         assert!(!expandable(&item));
         item.symlink = false;
-        item.details.attributes = Some(xfm_core::Attributes {
+        item.details.set_attributes(Some(xfm_core::Attributes {
             link: true,
             ..Default::default()
-        });
+        }));
         assert!(!expandable(&item));
-        item.details.attributes = None;
+        item.details.set_attributes(None);
         item.kind = Kind::File;
         assert!(!expandable(&item));
     }

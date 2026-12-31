@@ -32,6 +32,7 @@ pub(crate) fn install(
 pub(crate) struct DialogDrag {
     key: &'static str,
     centered: bool,
+    right: Cell<bool>,
     dark: bool,
     offset: Cell<Point<Pixels>>,
     grab: Cell<Option<Point<Pixels>>>,
@@ -53,6 +54,25 @@ impl DialogDrag {
             offset: Cell::new(point(px(x as f32), px(y as f32))),
             ..Default::default()
         })
+    }
+
+    pub(crate) fn layout(
+        key: &'static str,
+        side_key: &'static str,
+        mode: xfm_core::TabLayout,
+        cx: &gpui::App,
+    ) -> Rc<Self> {
+        if mode != xfm_core::TabLayout::Levels {
+            return Self::named(key, true, cx);
+        }
+        let drag = Self::named(side_key, false, cx);
+        drag.right.set(
+            !cx.global::<Memory>()
+                .offsets
+                .borrow()
+                .contains_key(side_key),
+        );
+        drag
     }
 
     #[cfg(test)]
@@ -77,7 +97,11 @@ impl DialogDrag {
         let top = self.base_y(size.height, height);
         let pos = self.offset.get();
         point(
-            pos.x.clamp(-limit, limit),
+            if self.right.get() {
+                limit
+            } else {
+                pos.x.clamp(-limit, limit)
+            },
             (top + pos.y).clamp(px(6.), (size.height - height - px(38.)).max(px(6.))),
         )
     }
@@ -117,6 +141,8 @@ impl DialogDrag {
             .h(px(40.))
             .pl(px(18.))
             .pr(px(42.))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .when(inset, |h| h.mx(-px(18.)).mt(-px(12.)))
             .rounded_tl(px(6.))
             .rounded_tr(px(6.))
@@ -129,6 +155,9 @@ impl DialogDrag {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .cursor_move()
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                drag.right.set(false);
+                drag.offset
+                    .set(point(pos.x, pos.y - drag.base_y(size.height, height)));
                 drag.grab.set(Some(
                     event.position - point(pos.x, pos.y - drag.base_y(size.height, height)),
                 ));
@@ -188,6 +217,7 @@ impl DialogDrag {
         dialog
             .w(width)
             .when(inset, |d| d.px(px(18.)).pt(px(12.)).pb(px(16.)))
+            .max_h((size.height - pos.y - px(54.)).max(px(128.)))
             .text_size(crate::theme::BODY_TEXT)
             .rounded(px(7.))
             .ml(pos.x)

@@ -17,6 +17,7 @@ mod menu_health;
 #[cfg(windows)]
 pub(crate) use menu_health::MenuHealth;
 mod navigation;
+mod opening;
 mod pages;
 #[cfg(windows)]
 mod profile;
@@ -159,7 +160,11 @@ enum Change {
     ViewKeys(xfm_core::ViewKeys),
     TabClose(xfm_core::TabClose),
     TabOutlines(xfm_core::TabOutlines),
-    VerticalTabs(bool),
+    TabLayout(xfm_core::TabLayout),
+    OpenEntry(opening::Entry, xfm_core::OpenLocation),
+    Adjacent(bool),
+    #[cfg(windows)]
+    DriveLabel(xfm_core::DriveLabel),
     TabSide(usize, xfm_core::TabSide),
     TabPlusAtEnd(bool),
     TreeDefault(PaneId, bool),
@@ -257,6 +262,7 @@ pub struct Settings {
     nav: navigation::Navigation,
     confirm: Option<Confirm>,
     choosing_home: bool,
+    location_error: Option<opening::Entry>,
     home_error: bool,
     thumbnail_notice: Option<&'static str>,
     language_guide: bool,
@@ -426,6 +432,7 @@ impl Workspace {
                         nav: navigation::Navigation::new(window, cx),
                         confirm: None,
                         choosing_home: false,
+                        location_error: None,
                         home_error: false,
                         thumbnail_notice: None,
                         language_guide: false,
@@ -842,7 +849,7 @@ impl Settings {
                         | Change::RestorePage(
                             Category::Keys
                                 | Category::Preview
-                                | Category::Panels
+                                | Category::Headers
                                 | Category::Integration
                         )
                 );
@@ -892,8 +899,17 @@ impl Settings {
                     Change::View(key, checked) => key.apply(workspace, checked, cx),
                     Change::TabClose(mode) => workspace.desktop.view.tab_close = mode,
                     Change::TabOutlines(mode) => workspace.desktop.view.tab_outlines = mode,
-                    Change::VerticalTabs(vertical) => {
-                        workspace.desktop.view.vertical_tabs = vertical
+                    Change::TabLayout(mode) => workspace.desktop.view.set_tab_layout(mode),
+                    Change::OpenEntry(source, target) => {
+                        source.set(&mut workspace.desktop.view, target)
+                    }
+                    Change::Adjacent(value) => workspace.desktop.view.tab_opening.adjacent = value,
+                    #[cfg(windows)]
+                    Change::DriveLabel(value) => {
+                        workspace.desktop.view.drive_label = value;
+                        if value != xfm_core::DriveLabel::Letter {
+                            workspace.refresh_drive_labels(cx)
+                        }
                     }
                     Change::TabSide(i, side) => workspace.desktop.view.tab_sides[i] = side,
                     Change::TabPlusAtEnd(follow) => workspace.desktop.view.tab_plus_at_end = follow,
@@ -1240,6 +1256,14 @@ impl Settings {
     }
 
     fn choose_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_destination(None, window, cx)
+    }
+    fn choose_destination(
+        &mut self,
+        entry: Option<opening::Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.choosing_home = true;
         self.home_error = false;
         cx.notify();
@@ -1247,7 +1271,14 @@ impl Settings {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(xfm_core::tr("选择 XFM 主目录").into()),
+            prompt: Some(
+                if entry.is_some() {
+                    xfm_core::tr("选择目录...")
+                } else {
+                    xfm_core::tr("选择 XFM 主目录")
+                }
+                .into(),
+            ),
         });
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -1269,8 +1300,18 @@ impl Settings {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.choosing_home = false;
                 match selection {
-                    Ok(Some(path)) => this.apply(Change::Home(Some(path)), window, cx),
+                    Ok(Some(path)) => this.apply(
+                        match entry {
+                            Some(entry) => {
+                                Change::OpenEntry(entry, xfm_core::OpenLocation::Directory(path))
+                            }
+                            None => Change::Home(Some(path)),
+                        },
+                        window,
+                        cx,
+                    ),
                     Ok(None) => {}
+                    Err(()) if entry.is_some() => this.location_error = entry,
                     Err(()) => this.home_error = true,
                 }
                 cx.notify();
@@ -1306,6 +1347,7 @@ impl Render for Settings {
                 self.header_form = Some(crate::folder_views::Form::create(
                     &owner,
                     self.owner_window,
+                    cx.weak_entity(),
                     id,
                     page,
                     window,
@@ -1467,6 +1509,21 @@ pub(crate) fn setting_row(
     setting_row_content(label, hint, p, div().flex_none().child(control))
 }
 
+// 单选组按内容宽度靠右, 窄窗口下允许整组换行, 组内再按选项换行
+fn radio_row(
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    p: Palette,
+    radios: RadioGroup,
+) -> Div {
+    setting_row_content(
+        label,
+        hint,
+        p,
+        div().flex_none().max_w_full().min_w_0().child(radios),
+    )
+}
+
 // 一组控件允许在行内换行时, 直接使用该组作为布局子项, 让它拿到可用宽度
 fn setting_row_content(
     label: impl Into<SharedString>,
@@ -1474,6 +1531,7 @@ fn setting_row_content(
     p: Palette,
     control: Div,
 ) -> Div {
+    let label = label.into();
     let hint = hint.into();
     div()
         .w_full()
@@ -1495,7 +1553,9 @@ fn setting_row_content(
                 .items_center()
                 .gap_x(theme::INSET)
                 .gap_y(px(3.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(label.into()))
+                .when(!label.is_empty(), |row| {
+                    row.child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                })
                 .when(!hint.is_empty(), |row| {
                     row.child(
                         div()
